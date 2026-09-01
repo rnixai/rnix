@@ -1049,7 +1049,7 @@ func (m dashboardModel) renderStepTimeline(width, height int) string {
 
 		if hasError && width >= 80 {
 			if cached := m.timeline.StepDetailCache[s.Step]; cached != nil && cached.ToolError != "" {
-				errLine := strings.SplitN(cached.ToolError, "\n", 2)[0]
+				errLine, _, _ := strings.Cut(cached.ToolError, "\n")
 				// errPreviewW: remaining width after summary (avoid double-counting)
 				errPreviewW := max(summaryW-2, 10)
 				if summaryPart != "" {

@@ -68,7 +68,7 @@ func TestRenderDashboardTitle_ModelWidthSync(t *testing.T) {
 	m.selectedUUID = "u7"
 	for _, w := range []int{50, 70, 90, 120} {
 		m.width = w
-		firstLine := strings.SplitN(m.renderDashboardTitle(), "\n", 2)[0]
+		firstLine, _, _ := strings.Cut(m.renderDashboardTitle(), "\n")
 		if got := lipgloss.Width(firstLine); got > w {
 			t.Errorf("width=%d: title first line visible width %d exceeds terminal width (leftPlain/model 未同步?): %q", w, got, firstLine)
 		}

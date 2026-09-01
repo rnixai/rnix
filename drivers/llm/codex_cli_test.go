@@ -462,8 +462,7 @@ func TestCodexCliDriver_Stream_TurnFailed(t *testing.T) {
 	for _, e := range events {
 		if e.Type == "error" && e.Err != nil {
 			hasError = true
-			var llmErr *LLMError
-			if errors.As(e.Err, &llmErr) {
+			if llmErr, ok := errors.AsType[*LLMError](e.Err); ok {
 				if !strings.Contains(llmErr.Error(), "context length") {
 					t.Errorf("expected context length in error, got: %v", llmErr)
 				}

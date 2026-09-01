@@ -488,8 +488,7 @@ func (f *WebFile) Write(ctx context.Context, data []byte) error {
 		// chain (classifyStatus -> ErrCode -> breaker exemption) collapses back
 		// to ErrDriver the moment any layer wraps with %w, and searxng.go's
 		// wrapBackendError already has that shape.
-		var drvErr *types.DriverError
-		if errors.As(err, &drvErr) {
+		if drvErr, ok := errors.AsType[*types.DriverError](err); ok {
 			return drvErr
 		}
 		return &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}

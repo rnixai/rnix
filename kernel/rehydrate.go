@@ -517,8 +517,7 @@ func isAlreadyMountedErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	var de *types.DriverError
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*types.DriverError](err); ok {
 		return de.Code == types.ErrAlreadyMounted
 	}
 	return false

@@ -161,8 +161,7 @@ func (s *Server) handleKill(conn net.Conn, rawPayload json.RawMessage) {
 	attr := kernel.KillAttribution{Origin: origin, Requester: req.Requester}
 	if err := s.kern.KillWithOrigin(pid, req.Signal, attr); err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -206,8 +205,7 @@ func (s *Server) handleSignalTree(conn net.Conn, rawPayload json.RawMessage) {
 	affected, err := s.kern.SignalTreeWithOrigin(pid, req.Signal, attr)
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -229,8 +227,7 @@ func (s *Server) handlePauseSubtree(conn net.Conn, rawPayload json.RawMessage) {
 	affected, err := s.kern.SuspendSubtree(req.PID)
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -253,8 +250,7 @@ func (s *Server) handleResumeSubtree(conn net.Conn, rawPayload json.RawMessage) 
 	affected, skipped, err := s.kern.ResumeSubtree(req.PID)
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -279,8 +275,7 @@ func (s *Server) handleSuspend(conn net.Conn, rawPayload json.RawMessage) {
 
 	if err := s.kern.Suspend(pid); err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -348,8 +343,7 @@ func (s *Server) handleResume(conn net.Conn, rawPayload json.RawMessage) {
 	})
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -444,8 +438,7 @@ func (s *Server) handleResumeWatch(conn net.Conn, rawPayload json.RawMessage) {
 	})
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})

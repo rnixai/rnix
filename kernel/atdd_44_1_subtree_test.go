@@ -298,8 +298,7 @@ func TestATDD_44_1_025_ResumeSubtree_ErrorTypeIsSyscallError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for PID 0")
 	}
-	var se *SyscallError
-	if !errors.As(err, &se) {
+	if _, ok := errors.AsType[*SyscallError](err); !ok {
 		t.Fatalf("expected *SyscallError, got %T", err)
 	}
 }

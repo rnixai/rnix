@@ -165,8 +165,7 @@ func isCancellation(err error) bool {
 // ErrInternal when the error is not a DriverError. The fallback keeps internal errors
 // clustered per device path rather than per arbitrary error chain.
 func extractErrCode(err error) string {
-	var de *types.DriverError
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*types.DriverError](err); ok {
 		return string(de.Code)
 	}
 	return string(types.ErrInternal)

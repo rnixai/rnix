@@ -269,8 +269,7 @@ func isErrNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	var se *SyscallError
-	if errors.As(err, &se) {
+	if se, ok := errors.AsType[*SyscallError](err); ok {
 		return se.Code == types.ErrNotFound
 	}
 	return false

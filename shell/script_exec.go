@@ -186,13 +186,11 @@ func (e *ScriptExecutor) Execute(ctx context.Context, script *Script) (*ScriptRe
 	err := e.executeBlock(ctx, script.Statements, result, &stageNum, totalStages)
 	result.Elapsed = time.Since(start)
 
-	var exitErr *ErrScriptExit
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*ErrScriptExit](err); ok {
 		result.LastExitCode = exitErr.Code
 		return result, nil
 	}
-	var returnErr *ErrFnReturn
-	if errors.As(err, &returnErr) {
+	if _, ok := errors.AsType[*ErrFnReturn](err); ok {
 		return nil, fmt.Errorf("return outside function")
 	}
 	if err != nil {
@@ -326,8 +324,7 @@ func isFlowControl(err error) bool {
 	if err == nil {
 		return false
 	}
-	var fnReturn *ErrFnReturn
-	if errors.As(err, &fnReturn) {
+	if _, ok := errors.AsType[*ErrFnReturn](err); ok {
 		return true
 	}
 	var exit *ErrScriptExit
@@ -783,8 +780,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 		}
 
 		returnValue := ""
-		var returnErr *ErrFnReturn
-		if errors.As(fnErr, &returnErr) {
+		if returnErr, ok := errors.AsType[*ErrFnReturn](fnErr); ok {
 			returnValue = returnErr.Value
 			fnErr = nil
 		}

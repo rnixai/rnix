@@ -195,7 +195,7 @@ func TestRenderProcessTable_WidthAdaptation_Narrow(t *testing.T) {
 		{PID: 1, State: types.StateRunning, Skills: []string{"x"}, TokensUsed: 100, CreatedAt: time.Now()},
 	}
 	RenderProcessTable(r, procs, false, false)
-	header := strings.Split(buf.String(), "\n")[0]
+	header, _, _ := strings.Cut(buf.String(), "\n")
 
 	// Width 40: only PID + STATE
 	if !strings.Contains(header, "PID") {
@@ -221,7 +221,7 @@ func TestRenderProcessTable_WidthAdaptation_60(t *testing.T) {
 		{PID: 1, State: types.StateRunning, Skills: []string{"x"}, TokensUsed: 100, CreatedAt: time.Now()},
 	}
 	RenderProcessTable(r, procs, false, false)
-	header := strings.Split(buf.String(), "\n")[0]
+	header, _, _ := strings.Cut(buf.String(), "\n")
 
 	if !strings.Contains(header, "SKILL") {
 		t.Fatal("SKILL should show at width 60")
@@ -240,7 +240,7 @@ func TestRenderProcessTable_WidthAdaptation_80(t *testing.T) {
 		{PID: 1, State: types.StateRunning, Skills: []string{"x"}, TokensUsed: 100, CreatedAt: time.Now()},
 	}
 	RenderProcessTable(r, procs, false, false)
-	header := strings.Split(buf.String(), "\n")[0]
+	header, _, _ := strings.Cut(buf.String(), "\n")
 
 	if !strings.Contains(header, "SKILL") {
 		t.Fatal("SKILL should show at width 80")
@@ -262,7 +262,7 @@ func TestRenderProcessTable_WidthAdaptation_120(t *testing.T) {
 		{PID: 1, State: types.StateRunning, Intent: "分析代码", Skills: []string{"x"}, TokensUsed: 100, CreatedAt: time.Now()},
 	}
 	RenderProcessTable(r, procs, false, false)
-	header := strings.Split(buf.String(), "\n")[0]
+	header, _, _ := strings.Cut(buf.String(), "\n")
 
 	if !strings.Contains(header, "INTENT") {
 		t.Fatal("INTENT should show at width 120")
@@ -294,7 +294,7 @@ func TestRenderProcessTable_VerboseMode(t *testing.T) {
 		{PID: 1, PPID: 0, State: types.StateRunning, Intent: "分析代码", Skills: []string{"x"}, TokensUsed: 100, CreatedAt: time.Now()},
 	}
 	RenderProcessTable(r, procs, true, false)
-	header := strings.Split(buf.String(), "\n")[0]
+	header, _, _ := strings.Cut(buf.String(), "\n")
 
 	if !strings.Contains(header, "PPID") {
 		t.Fatal("PPID should show in verbose mode")

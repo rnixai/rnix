@@ -1432,8 +1432,7 @@ const partialResultPrefix = "[partial] "
 // finishProcess to backfill as "interrupted".
 func (k *KernelImpl) handleInterruptedWrite(proc *Process, step int, promptResult *rnixctx.PromptResult, err error, stepStart time.Time) {
 	var partial string
-	var sie *llm.StreamInterruptedError
-	if errors.As(err, &sie) {
+	if sie, ok := errors.AsType[*llm.StreamInterruptedError](err); ok {
 		partial = sie.Partial
 	}
 

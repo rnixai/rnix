@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -344,9 +345,9 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 		// trailing {type:"result"} event as the response object.
 		var events []claudeCliResponse
 		if arrErr := json.Unmarshal(stdout.Bytes(), &events); arrErr == nil {
-			for i := len(events) - 1; i >= 0; i-- {
-				if events[i].Type == "result" {
-					cliResp = events[i]
+			for _, ev := range slices.Backward(events) {
+				if ev.Type == "result" {
+					cliResp = ev
 					parseErr = nil
 					break
 				}

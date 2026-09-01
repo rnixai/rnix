@@ -56,7 +56,7 @@ func TestATDD_56_1_005_RawCapture_Envelope_Shape(t *testing.T) {
 		}
 		tag := f.Tag.Get("json")
 		// 允许 ",omitempty" 后缀
-		got := strings.SplitN(tag, ",", 2)[0]
+		got, _, _ := strings.Cut(tag, ",")
 		if got != want {
 			t.Errorf("field %s: json tag = %q, want %q", f.Name, got, want)
 		}

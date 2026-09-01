@@ -1338,8 +1338,7 @@ func (k *KernelImpl) parseStepsJSONL(path string, maxStep int) (int, []rnixctx.M
 	if scanErr != nil {
 		// A parse failure is already a fully-formed SyscallError; only wrap
 		// genuine I/O errors.
-		var syscallErr *SyscallError
-		if errors.As(scanErr, &syscallErr) {
+		if _, ok := errors.AsType[*SyscallError](scanErr); ok {
 			return 0, nil, 0, scanErr
 		}
 		return 0, nil, 0, NewSyscallError("Resume", 0, "",

@@ -306,8 +306,7 @@ func (v *VFS) getFDTable(pid types.PID) *fdTable {
 
 // driverErrCode extracts the error code from a *types.DriverError, defaulting to ErrDriver.
 func driverErrCode(err error) types.ErrCode {
-	var drvErr *types.DriverError
-	if errors.As(err, &drvErr) {
+	if drvErr, ok := errors.AsType[*types.DriverError](err); ok {
 		return drvErr.Code
 	}
 	return types.ErrDriver

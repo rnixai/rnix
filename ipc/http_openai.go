@@ -501,8 +501,7 @@ func toChatCompletionChunk(event llm.StreamEvent, streamID, model string, isFirs
 // message. For unknown errors, a generic message is returned to avoid leaking
 // internal details like API keys or file paths.
 func formatUpstreamError(err error) string {
-	var llmErr *llm.LLMError
-	if errors.As(err, &llmErr) {
+	if llmErr, ok := errors.AsType[*llm.LLMError](err); ok {
 		// Check sentinel errors first.
 		switch {
 		case errors.Is(llmErr.Err, llm.ErrRateLimit):

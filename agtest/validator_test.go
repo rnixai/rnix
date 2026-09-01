@@ -353,8 +353,7 @@ func TestValidate_AssertMixed_Pass(t *testing.T) {
 
 func assertContainsField(t *testing.T, err error, field string) {
 	t.Helper()
-	var ve ValidationErrors
-	if errors.As(err, &ve) {
+	if ve, ok := errors.AsType[ValidationErrors](err); ok {
 		for _, e := range ve {
 			if strings.Contains(e.Field, field) {
 				return

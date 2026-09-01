@@ -358,8 +358,7 @@ func TestShellFile_Close_DoubleClose(t *testing.T) {
 		t.Fatal("expected error for double close, got nil")
 	}
 
-	var drvErr *types.DriverError
-	if !errors.As(err, &drvErr) {
+	if _, ok := errors.AsType[*types.DriverError](err); !ok {
 		t.Fatalf("expected *types.DriverError, got %T: %v", err, err)
 	}
 }

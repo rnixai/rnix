@@ -120,8 +120,8 @@ func TestKernel_Mount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for invalid mount path, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		syscallErr, ok := errors.AsType[*SyscallError](err)
+		if !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 		if syscallErr.Code != types.ErrInvalid {
@@ -146,8 +146,8 @@ func TestKernel_Mount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for nil mountMgr, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		syscallErr, ok := errors.AsType[*SyscallError](err)
+		if !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 		if syscallErr.Code != types.ErrInternal {
@@ -175,8 +175,7 @@ func TestKernel_Mount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for duplicate mount, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		if _, ok := errors.AsType[*SyscallError](err); !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 	})
@@ -239,8 +238,8 @@ func TestKernel_Unmount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for nil mountMgr, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		syscallErr, ok := errors.AsType[*SyscallError](err)
+		if !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 		if syscallErr.Code != types.ErrInternal {
@@ -259,8 +258,7 @@ func TestKernel_Unmount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for unmounting non-existent path, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		if _, ok := errors.AsType[*SyscallError](err); !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 	})
@@ -276,8 +274,8 @@ func TestKernel_Unmount(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for invalid unmount path, got nil")
 		}
-		var syscallErr *SyscallError
-		if !errors.As(err, &syscallErr) {
+		syscallErr, ok := errors.AsType[*SyscallError](err)
+		if !ok {
 			t.Fatalf("expected *SyscallError, got %T: %v", err, err)
 		}
 		if syscallErr.Code != types.ErrInvalid {

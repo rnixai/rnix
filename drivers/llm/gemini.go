@@ -541,8 +541,7 @@ func (d *GeminiDriver) StreamWithTools(ctx context.Context, req LLMRequest, tool
 // classifyError maps genai SDK errors into rnix LLMError types.
 // The SDK returns genai.APIError (value type) with a Code field.
 func (d *GeminiDriver) classifyError(err error) error {
-	var apiErr genai.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		msg := apiErr.Message
 		if msg == "" {
 			msg = err.Error()

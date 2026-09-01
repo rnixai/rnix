@@ -234,8 +234,7 @@ func TestTtyFile_Write_Timeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
-	var de *types.DriverError
-	if !errors.As(err, &de) {
+	if _, ok := errors.AsType[*types.DriverError](err); !ok {
 		t.Fatalf("expected DriverError, got %T: %v", err, err)
 	}
 }

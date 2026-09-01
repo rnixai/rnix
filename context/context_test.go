@@ -381,8 +381,7 @@ func TestManager_CtxWriteOverwrite(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for negative offset")
 		}
-		var ctxErr *ContextError
-		if !errors.As(err, &ctxErr) {
+		if _, ok := errors.AsType[*ContextError](err); !ok {
 			t.Fatalf("expected *ContextError, got %T", err)
 		}
 	})

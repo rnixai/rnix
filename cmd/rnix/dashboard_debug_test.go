@@ -209,7 +209,7 @@ func TestRenderDebugTimelineContent_LongIntentTruncation(t *testing.T) {
 	m.processes = []vfs.ProcInfo{{PID: 42, Intent: longIntent}}
 
 	out := m.renderDebugTimelineContent(60, 20)
-	firstLine := strings.SplitN(out, "\n", 2)[0]
+	firstLine, _, _ := strings.Cut(out, "\n")
 
 	// 固定段必须完整出现
 	if !strings.Contains(firstLine, "PID 42]") {
@@ -238,7 +238,7 @@ func TestRenderDebugTimelineContent_NarrowWidth_DropsIntent(t *testing.T) {
 	m.processes = []vfs.ProcInfo{{PID: 3, Intent: "long-intent-string"}}
 
 	out := m.renderDebugTimelineContent(22, 20)
-	firstLine := strings.SplitN(out, "\n", 2)[0]
+	firstLine, _, _ := strings.Cut(out, "\n")
 	if !strings.Contains(firstLine, "PID 3]") {
 		t.Errorf("窄宽下固定段 'PID 3]' 必须保留, got: %q", firstLine)
 	}

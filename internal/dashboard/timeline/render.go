@@ -597,7 +597,7 @@ func renderMultiCallView(b *strings.Builder, calls []ipc.ToolCallDetailWire, dim
 			if code == "" {
 				code = "ERROR"
 			}
-			errLine := strings.SplitN(c.Error, "\n", 2)[0]
+			errLine, _, _ := strings.Cut(c.Error, "\n")
 			suffix = errStyle.Render(fmt.Sprintf("%s: %s", code, errLine))
 		} else {
 			marker = "✓"

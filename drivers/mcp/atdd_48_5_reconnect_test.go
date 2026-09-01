@@ -160,8 +160,7 @@ func TestATDD_48_5_022_BackoffExhausted_CallFastFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("Call in BackoffExhausted state succeeded; want immediate error")
 	}
-	var de *types.DriverError
-	if !errors.As(err, &de) {
+	if _, ok := errors.AsType[*types.DriverError](err); !ok {
 		t.Errorf("error = %v; want *types.DriverError", err)
 	}
 	if elapsed > 1*time.Second {

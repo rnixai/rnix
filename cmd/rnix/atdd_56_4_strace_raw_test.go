@@ -179,7 +179,7 @@ func TestATDD_56_4_AC2_StraceRaw_JSONOutput(t *testing.T) {
 	if line == "" {
 		t.Fatalf("AC#2: --json produced no output")
 	}
-	first := strings.SplitN(line, "\n", 2)[0]
+	first, _, _ := strings.Cut(line, "\n")
 	var rec vfs.RawCapture
 	if err := json.Unmarshal([]byte(first), &rec); err != nil {
 		t.Fatalf("AC#2: --json output not valid RawCapture JSON: %v\n---\n%s", err, first)

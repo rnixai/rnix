@@ -501,8 +501,7 @@ func (inst *Installer) ListAll() ([]ListEntry, LoadDiagnostics, error) {
 		if loadErr != nil {
 			// Lenient skip → diagnostics.Skipped, but preserve corrupt-community
 			// dual-signal (Epic 8 behavior + dev-notes §5).
-			var lerr *skills.LenientSkipError
-			if errors.As(loadErr, &lerr) {
+			if lerr, ok := errors.AsType[*skills.LenientSkipError](loadErr); ok {
 				diag.Skipped = append(diag.Skipped, SkipEntry{
 					Path:   lerr.Path,
 					Reason: lerr.Reason,

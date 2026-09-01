@@ -1033,8 +1033,7 @@ func (s *Server) handleGetResumeLineage(conn net.Conn, rawPayload json.RawMessag
 	data, err := s.kern.GetResumeLineage(req.UUID)
 	if err != nil {
 		code := "NOT_FOUND"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})

@@ -181,8 +181,7 @@ func TestQwenCliDriver_Call_IsErrorWithErrorField(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	var llmErr *LLMError
-	if !errors.As(err, &llmErr) {
+	if _, ok := errors.AsType[*LLMError](err); !ok {
 		t.Fatal("expected errors.As to extract *LLMError")
 	}
 	// Should classify "auth" keyword as auth error.

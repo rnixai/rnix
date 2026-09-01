@@ -29,8 +29,7 @@ func (s *Server) handleRecordStart(conn net.Conn, rawPayload json.RawMessage) {
 	recordID, err := s.kern.StartRecording(pid)
 	if err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
@@ -63,8 +62,7 @@ func (s *Server) handleRecordStop(conn net.Conn, rawPayload json.RawMessage) {
 
 	if err := s.kern.StopRecording(pid); err != nil {
 		code := "INTERNAL"
-		var sysErr *kernel.SyscallError
-		if errors.As(err, &sysErr) {
+		if sysErr, ok := errors.AsType[*kernel.SyscallError](err); ok {
 			code = string(sysErr.Code)
 		}
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: code, Message: err.Error()}})
