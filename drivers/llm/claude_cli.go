@@ -334,9 +334,26 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 		return nil, NewLLMError("claude", 0, ErrTimeout)
 	}
 
-	// Try parsing stdout JSON even when exit code is non-zero
+	// Try parsing stdout JSON even when exit code is non-zero.
 	var cliResp claudeCliResponse
-	if parseErr := json.Unmarshal(stdout.Bytes(), &cliResp); parseErr == nil {
+	parseErr := json.Unmarshal(stdout.Bytes(), &cliResp)
+	if parseErr != nil {
+		// Claude Code ≥2.1.x emits `--output-format json` as an event ARRAY
+		// [{system init}, {assistant}, ..., {result}] instead of the legacy
+		// single result object. Fall back to array parsing and adopt the
+		// trailing {type:"result"} event as the response object.
+		var events []claudeCliResponse
+		if arrErr := json.Unmarshal(stdout.Bytes(), &events); arrErr == nil {
+			for i := len(events) - 1; i >= 0; i-- {
+				if events[i].Type == "result" {
+					cliResp = events[i]
+					parseErr = nil
+					break
+				}
+			}
+		}
+	}
+	if parseErr == nil {
 		// max_turns: agentic loop exhausted its budget. Return a typed sentinel so
 		// callers can distinguish this from misconfiguration / true errors.
 		if isMaxTurnsResult(&cliResp) {

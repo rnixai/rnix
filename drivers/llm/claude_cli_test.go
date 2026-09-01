@@ -74,6 +74,14 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stdout, `{"type":"result","subtype":"success","result":"legacy answer","is_error":false,"input_tokens":5,"output_tokens":2}`)
 	case "success":
 		fmt.Fprint(os.Stdout, `{"type":"result","subtype":"success","result":"test output","cost_usd":0.001,"is_error":false,"duration_ms":100,"num_turns":1,"input_tokens":80,"output_tokens":20}`)
+	case "json_array_format":
+		// Claude Code ≥2.1.x emits `--output-format json` as an event ARRAY
+		// [{system init}, {assistant}, ..., {result}] instead of the legacy
+		// single result object. Reproduce the new format (fields from a real
+		// 2.1.251 run) to guard the array fallback in Call.
+		fmt.Fprint(os.Stdout, `[{"type":"system","subtype":"init","cwd":"/tmp","session_id":"s1","tools":["Bash","Read"]},`+
+			`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"ok"}]}},`+
+			`{"type":"result","subtype":"success","result":"ok","is_error":false,"stop_reason":"end_turn","num_turns":1,"duration_ms":100,"total_cost_usd":0.01,"usage":{"input_tokens":63,"cache_read_input_tokens":40,"cache_creation_input_tokens":0,"output_tokens":27}}]`)
 	case "is_error":
 		fmt.Fprint(os.Stdout, `{"type":"result","subtype":"error","result":"LLM error message","is_error":true}`)
 	case "cli_error":
@@ -176,6 +184,24 @@ func TestClaudeCliDriver_Call_Success(t *testing.T) {
 	}
 	if resp.TokensUsed != 100 {
 		t.Errorf("expected tokens_used 100, got %d", resp.TokensUsed)
+	}
+}
+
+func TestClaudeCliDriver_Call_JSONArrayFormat(t *testing.T) {
+	t.Parallel()
+	// Claude Code ≥2.1.x wraps --output-format json events in an array; the
+	// driver must extract the trailing {type:"result"} event instead of
+	// failing with "invalid json in stdout".
+	d := NewClaudeCliDriver(WithCommandBuilder(mockCmdBuilder("json_array_format")))
+	resp, err := d.Call(context.Background(), LLMRequest{Intent: "test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Content != "ok" {
+		t.Errorf("expected content 'ok', got %q", resp.Content)
+	}
+	if resp.InputTokens != 63 || resp.OutputTokens != 27 {
+		t.Errorf("expected tokens 63/27, got input=%d output=%d", resp.InputTokens, resp.OutputTokens)
 	}
 }
 
