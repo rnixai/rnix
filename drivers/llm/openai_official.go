@@ -48,6 +48,8 @@ type openaiDriverConfig struct {
 	maxTokens       int
 	reasoningEffort string
 	maxTokensField  string
+	// reasoningSummary is used by the Responses driver only (Story 79.5a).
+	reasoningSummary string
 }
 
 func WithOpenAIModel(model string) OpenAIOption {
@@ -122,22 +124,7 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// 56.2 raw capture: 把捕获 middleware 追加到 sdkOpts。option.Middleware
-	// 是 type alias 到同款 func 签名（drivers/llm/raw_capture.go 共享函数），
-	// 在 SDK 默认 HTTP client 之上做 tee；不覆盖 WithOpenAIHTTPClient 测试
-	// 注入（middleware 与 client 注入正交）。
-	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
-	// Story 79.4: both middlewares are prepended so they sit OUTSIDE the
-	// raw-capture middleware (first registered = outermost) — raw.jsonl keeps
-	// the provider's original bytes and headers.
-	//   - noSDKRetryOnRateLimit: 429/503/529 go straight to the kernel's
-	//     Epic 73 chain (D1); 5xx/transport keep the SDK's backoff retries.
-	//   - openaiErrorBodyShim: keeps the status on non-object "error" bodies.
-	cfg.sdkOpts = append([]option.RequestOption{
-		option.WithMiddleware(noSDKRetryOnRateLimit),
-		option.WithMiddleware(openaiErrorBodyShim),
-	}, cfg.sdkOpts...)
-	client := openai.NewClient(cfg.sdkOpts...)
+	client := newOpenAISDKClient(cfg.sdkOpts)
 	return &OpenAIDriver{
 		client:           client,
 		name:             name,
@@ -148,6 +135,29 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 		reasoningEffort:  cfg.reasoningEffort,
 		maxTokensField:   cfg.maxTokensField,
 	}
+}
+
+// newOpenAISDKClient builds the openai-go client shared by the Chat
+// Completions driver and the Responses driver (Story 79.5a), with the
+// middleware stack in its contractual order.
+func newOpenAISDKClient(userOpts []option.RequestOption) openai.Client {
+	sdkOpts := append([]option.RequestOption(nil), userOpts...)
+	// 56.2 raw capture: 把捕获 middleware 追加到 sdkOpts。option.Middleware
+	// 是 type alias 到同款 func 签名（drivers/llm/raw_capture.go 共享函数），
+	// 在 SDK 默认 HTTP client 之上做 tee；不覆盖 WithOpenAIHTTPClient 测试
+	// 注入（middleware 与 client 注入正交）。
+	sdkOpts = append(sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
+	// Story 79.4: both middlewares are prepended so they sit OUTSIDE the
+	// raw-capture middleware (first registered = outermost) — raw.jsonl keeps
+	// the provider's original bytes and headers.
+	//   - noSDKRetryOnRateLimit: 429/503/529 go straight to the kernel's
+	//     Epic 73 chain (D1); 5xx/transport keep the SDK's backoff retries.
+	//   - openaiErrorBodyShim: keeps the status on non-object "error" bodies.
+	sdkOpts = append([]option.RequestOption{
+		option.WithMiddleware(noSDKRetryOnRateLimit),
+		option.WithMiddleware(openaiErrorBodyShim),
+	}, sdkOpts...)
+	return openai.NewClient(sdkOpts...)
 }
 
 func (d *OpenAIDriver) Info() DriverInfo {
@@ -621,6 +631,13 @@ func openaiErrorBodyShim(req *http.Request, next option.MiddlewareNext) (*http.R
 }
 
 func (d *OpenAIDriver) classifyError(err error) error {
+	return classifyOpenAISDKError(d.name, err)
+}
+
+// classifyOpenAISDKError maps an openai-go HTTP-level error into rnix
+// LLMError types. Shared by the Chat Completions and Responses drivers
+// (Story 79.5a): both surface the same apierror.Error.
+func classifyOpenAISDKError(name string, err error) error {
 	statusCode := extractSDKStatusCode(err)
 
 	if statusCode > 0 {
@@ -664,22 +681,22 @@ func (d *OpenAIDriver) classifyError(err error) error {
 		retryAfter, resetAt, source, _ := resolveRateLimitWait(hdr, msg, time.Now())
 		switch statusCode {
 		case 401:
-			return NewLLMError(d.name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
+			return NewLLMError(name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
 		case 429:
 			// Story 73.1 / AC4: body-evidence split (no structured error.type
 			// reachable through the SDK's reflected error shape).
-			return NewLLMError(d.name, 429, NewRateLimitErrorWithWait(classifyRateLimitBody(msg, errType+" "+errCode), msg, retryAfter, resetAt, source))
+			return NewLLMError(name, 429, NewRateLimitErrorWithWait(classifyRateLimitBody(msg, errType+" "+errCode), msg, retryAfter, resetAt, source))
 		case 529, 503:
 			// Story 73.1 / AC3.
-			return NewLLMError(d.name, statusCode, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
+			return NewLLMError(name, statusCode, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
 		case 402:
 			// DeepSeek "Insufficient Balance" (api-docs.deepseek.com/quick_start/error_codes),
 			// served on both its OpenAI-format and /anthropic endpoints. Terminal:
 			// retrying cannot top up the account, so it joins the quota class
 			// (73.3 suspension) instead of falling through as a generic error.
-			return NewLLMError(d.name, 402, NewRateLimitErrorWithWait(KindQuota, msg, retryAfter, resetAt, source))
+			return NewLLMError(name, 402, NewRateLimitErrorWithWait(KindQuota, msg, retryAfter, resetAt, source))
 		case 404:
-			return NewLLMError(d.name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
+			return NewLLMError(name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
 		case 400:
 			// Story 79.4 AC3: structured code first (OpenAI), then the
 			// message text for compatible endpoints that only say it in prose.
@@ -687,13 +704,13 @@ func (d *OpenAIDriver) classifyError(err error) error {
 			if errCode == "context_length_exceeded" ||
 				strings.Contains(lower, "context_length") ||
 				strings.Contains(lower, "maximum context length") {
-				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
+				return NewLLMError(name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 			}
 		}
-		return NewLLMError(d.name, statusCode, fmt.Errorf("%s", msg))
+		return NewLLMError(name, statusCode, fmt.Errorf("%s", msg))
 	}
 
-	return fmt.Errorf("openai [%s]: %w", d.name, err)
+	return fmt.Errorf("openai [%s]: %w", name, err)
 }
 
 // extractSDKStatusCode uses reflection to read the StatusCode field from the

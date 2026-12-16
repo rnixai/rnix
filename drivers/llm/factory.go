@@ -32,7 +32,16 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			"sandbox_mode applies only to codex-cli",
 			cfg.Name, cfg.Driver, cfg.SandboxMode)
 	}
-	if cfg.MaxTokensField != "" && cfg.Driver != DriverOpenAI {
+	if cfg.ReasoningSummary != "" && cfg.Driver != DriverOpenAIResponses {
+		log.Printf("[llm] warning: provider %q (%s): reasoning_summary=%q ignored — "+
+			"reasoning_summary applies only to the openai-responses driver",
+			cfg.Name, cfg.Driver, cfg.ReasoningSummary)
+	}
+	if cfg.MaxTokensField != "" && cfg.Driver == DriverOpenAIResponses {
+		log.Printf("[llm] warning: provider %q (%s): max_tokens_field=%q ignored — "+
+			"the Responses API has only max_output_tokens (max_tokens maps to it)",
+			cfg.Name, cfg.Driver, cfg.MaxTokensField)
+	} else if cfg.MaxTokensField != "" && cfg.Driver != DriverOpenAI {
 		log.Printf("[llm] warning: provider %q (%s): max_tokens_field=%q ignored — "+
 			"max_tokens_field applies only to the openai driver",
 			cfg.Name, cfg.Driver, cfg.MaxTokensField)
@@ -183,6 +192,35 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			opts = append(opts, WithOpenAIReasoningEffort(cfg.ReasoningEffort))
 		}
 		return NewOpenAIDriver(cfg.Name, opts...), nil
+
+	case DriverOpenAIResponses:
+		var opts []OpenAIOption
+		if cfg.DefaultModel != "" {
+			opts = append(opts, WithOpenAIModel(cfg.DefaultModel))
+		}
+		if cfg.MaxTokens > 0 {
+			opts = append(opts, WithOpenAIMaxTokens(cfg.MaxTokens))
+		}
+		if cfg.BaseURL != "" {
+			opts = append(opts, WithOpenAIBaseURL(cfg.BaseURL))
+		}
+		if cfg.APIKeyEnv != "" {
+			if key := envLookup(cfg.APIKeyEnv); key != "" {
+				opts = append(opts, WithOpenAIKey(key))
+			} else {
+				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+			}
+		}
+		if cfg.TimeoutSec > 0 {
+			opts = append(opts, WithOpenAITimeout(time.Duration(cfg.TimeoutSec)*time.Second))
+		}
+		if cfg.ReasoningEffort != "" {
+			opts = append(opts, WithOpenAIReasoningEffort(cfg.ReasoningEffort))
+		}
+		if cfg.ReasoningSummary != "" {
+			opts = append(opts, WithOpenAIReasoningSummary(cfg.ReasoningSummary))
+		}
+		return NewOpenAIResponsesDriver(cfg.Name, opts...), nil
 
 	case DriverGemini:
 		var opts []GeminiOption

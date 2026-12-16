@@ -22,6 +22,12 @@ var (
 	// system/tools/an earlier message changed after the block was produced.
 	// Not transient: resending the same history cannot pass. The kernel
 	// recovers by latching the process to drop_block (Story 79.3).
+	// ErrStreamFailed — Story 79.5a: the provider reported a failure inside
+	// an HTTP 200 stream (Responses `error` / `response.failed`) whose code
+	// maps to no retryable class. Permanent: unlike ErrStreamIncomplete the
+	// server answered, and resending the same request gets the same answer.
+	ErrStreamFailed = errors.New("llm: provider reported a stream failure")
+
 	ErrThinkingBindingMismatch = errors.New("llm: thinking block bound to a different conversation")
 )
 

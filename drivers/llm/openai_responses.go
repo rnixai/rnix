@@ -1,0 +1,151 @@
+package llm
+
+// Story 79.5a: OpenAI Responses API driver (driver: openai-responses).
+//
+// Transport only: request shaping, response normalization and in-stream
+// error mapping live in responses_conv.go (shared with the planned Epic 78
+// subscription driver). This story is text-only: the driver deliberately
+// does NOT implement ToolCallingDriver yet (Story 79.5b).
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/openai/openai-go/v3"
+)
+
+// OpenAIResponsesDriver calls POST /responses with an API key.
+type OpenAIResponsesDriver struct {
+	client           openai.Client
+	name             string
+	defaultModel     string
+	defaultTimeout   time.Duration
+	defaultMaxTokens int
+	reasoningEffort  string
+	reasoningSummary string
+}
+
+// WithOpenAIReasoningSummary sets reasoning.summary for the Responses driver.
+// "" = auto (default); ResponsesSummaryOff = send no summary field; any other
+// value is passed through verbatim.
+func WithOpenAIReasoningSummary(summary string) OpenAIOption {
+	return func(c *openaiDriverConfig) { c.reasoningSummary = summary }
+}
+
+// NewOpenAIResponsesDriver builds the driver. It accepts the same options as
+// NewOpenAIDriver (model / key / base URL / timeout / effort / max tokens /
+// HTTP client / SDK options); Chat-Completions-only options are ignored.
+func NewOpenAIResponsesDriver(name string, opts ...OpenAIOption) *OpenAIResponsesDriver {
+	cfg := openaiDriverConfig{timeout: DefaultTimeout}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	return &OpenAIResponsesDriver{
+		client:           newOpenAISDKClient(cfg.sdkOpts),
+		name:             name,
+		defaultModel:     cfg.model,
+		defaultTimeout:   cfg.timeout,
+		defaultMaxTokens: cfg.maxTokens,
+		reasoningEffort:  cfg.reasoningEffort,
+		reasoningSummary: cfg.reasoningSummary,
+	}
+}
+
+func (d *OpenAIResponsesDriver) Info() DriverInfo {
+	return DriverInfo{
+		Name:            d.name,
+		Provider:        d.name,
+		DefaultModel:    d.defaultModel,
+		DriverType:      DriverOpenAIResponses,
+		ReasoningEffort: d.reasoningEffort,
+	}
+}
+
+// HealthCheck performs the same lightweight GET /models check as the openai
+// driver (same Platform endpoint and key).
+func (d *OpenAIResponsesDriver) HealthCheck(ctx context.Context) error {
+	if _, err := d.client.Models.List(ctx); err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
+	return nil
+}
+
+func (d *OpenAIResponsesDriver) options(req LLMRequest) responsesOptions {
+	o := responsesOptions{
+		Model:           req.Model,
+		MaxOutputTokens: d.defaultMaxTokens,
+		Effort:          d.reasoningEffort,
+		Summary:         d.reasoningSummary,
+	}
+	if o.Model == "" {
+		o.Model = d.defaultModel
+	}
+	if req.MaxTokens > 0 {
+		o.MaxOutputTokens = req.MaxTokens
+	}
+	if req.ReasoningEffort != "" {
+		o.Effort = req.ReasoningEffort
+	}
+	return o
+}
+
+func (d *OpenAIResponsesDriver) timeout(req LLMRequest) time.Duration {
+	if t := time.Duration(req.TimeoutMs) * time.Millisecond; t > 0 {
+		return t
+	}
+	return d.defaultTimeout
+}
+
+func (d *OpenAIResponsesDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, d.timeout(req))
+	defer cancel()
+
+	resp, err := d.client.Responses.New(ctx, buildResponsesParams(req, d.options(req)))
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, NewLLMError(d.name, 0, ErrTimeout)
+		}
+		return nil, classifyOpenAISDKError(d.name, err)
+	}
+	// A non-streamed failed response carries its error in the body.
+	if resp.Status == "failed" {
+		return nil, responsesStreamFailure(d.name, string(resp.Error.Code), resp.Error.Message)
+	}
+	return convertResponsesResponse(resp), nil
+}
+
+func (d *OpenAIResponsesDriver) Stream(ctx context.Context, req LLMRequest) (<-chan StreamEvent, error) {
+	// Timeout applies as an idle timeout on the SSE stream (see streamtimeout.go).
+	ctx, idle, cancel := NewIdleTimer(ctx, d.timeout(req))
+	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, d.options(req)))
+
+	ch := make(chan StreamEvent, streamChanBuffer)
+	go func() {
+		defer close(ch)
+		defer cancel()
+		defer stream.Close()
+
+		st := &responsesStream{name: d.name}
+		// Stop at the terminal event: a server that keeps the connection open
+		// after it must not stall the step until the idle timeout.
+		for !st.done() && stream.Next() {
+			idle.Reset()
+			for _, ev := range st.feed(stream.Current()) {
+				select {
+				case ch <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		final := st.finish(stream.Err(), func(err error) error {
+			return classifyOpenAISDKError(d.name, err)
+		})
+		select {
+		case ch <- final:
+		case <-ctx.Done():
+		}
+	}()
+	return ch, nil
+}

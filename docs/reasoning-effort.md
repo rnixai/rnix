@@ -43,7 +43,8 @@ models:
 
 | Driver | 机制 | 已知取值 | 备注 |
 |--------|------|----------|------|
-| `openai` | API 参数 `reasoning_effort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 各模型支持的子集不同 |
+| `openai` | API 参数 `reasoning_effort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 各模型支持的子集不同；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时**不能调工具**，直连 OpenAI 新模型请改用 `openai-responses` |
+| `openai-responses` | API 参数 `reasoning.effort` | 同上 | Story 79.5a，见下方「OpenAI Responses 驱动」一节 |
 | `anthropic` | API 参数 `OutputConfig.Effort` | low/medium/high/xhigh/max（小写） | effort 与 thinking 类型独立；`thinking_mode` 留空且设了 effort 时自动发 `thinking:{type:"adaptive"}`（见下节） |
 | `gemini` | API 参数 `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | 与 `thinking_budget` **互斥** |
 | `claude-cli` | CLI flag `--effort <value>` | 透传 | 旧版 CLI 不识别会自行报错 |
@@ -214,6 +215,28 @@ providers:
 - 取值只有 `max_tokens`（默认，留空等同）和 `max_completion_tokens`，写其他值时 `Validate` 直接报错。注意这里**不透传**：这个字段决定的是 rnix 自己把上限写进请求的哪个参数，不是转发给上游的参数。
 - 只对 `openai` 驱动生效，其他驱动配置了会记 warning 并忽略。
 
+
+## OpenAI Responses 驱动 `openai-responses`（Story 79.5a）
+
+直连 OpenAI 的新模型（GPT-5.4+ / GPT-6 系列）请用这个驱动。官方原文：「Starting with GPT-5.4, Chat Completions does not support tool calling with `reasoning_effort` values other than `none`」。
+
+```yaml
+providers:
+  - name: openai
+    driver: openai-responses
+    default_model: gpt-5.5
+    api_key_env: OPENAI_API_KEY
+    reasoning_effort: high
+    reasoning_summary: auto   # 可省略；auto / concise / detailed 原样透传；off = 不发
+    max_tokens: 32000         # 映射为 max_output_tokens
+```
+
+- ⚠️ **当前阶段（79.5a）只支持纯文本**，工具调用和推理跨轮回传在 Story 79.5b。在那之前，需要工具的 agent 仍用 `openai` 驱动并把 effort 设为 `none`。
+- `reasoning_summary`：Responses 的推理默认**完全不可见**，所以默认发 `auto`。据官方文档摘要，最新模型使用摘要可能需要组织先完成验证（未核实原文）；遇到这类报错时设为 `off`。`auto` 会随**每个**请求发送，**非推理模型**（如 gpt-4.1 系列）可能因此 400（未经真机验证），用这类模型时请设为 `off`。其他驱动配置了会记 warning 并忽略。
+- 已知缺口：模型拒答（output 里的 `refusal` 内容）目前不会进入回复正文，表现为 `completed` 加空回复，计划在 79.5b 处理。
+- `max_tokens_field` 对本驱动无效（Responses 只有 `max_output_tokens`），配置了会记 warning。
+- 请求固定带 `store:false`：rnix 自己保存完整历史，不需要也不应该让 OpenAI 保存。
+- DeepSeek 等兼容端点没有 Responses API，继续用 `openai` 驱动。
 
 ## 防回归红线
 

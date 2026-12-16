@@ -279,7 +279,10 @@ func isTransientLLMError(err error) bool {
 		// check; recovery is the drop_block latch, never a blind retry. The
 		// message may name what changed, so keyword fallbacks below must not
 		// get a say.
-		errors.Is(err, llm.ErrThinkingBindingMismatch) {
+		errors.Is(err, llm.ErrThinkingBindingMismatch) ||
+		// Story 79.5a: a provider-declared in-stream failure (Responses
+		// `error` / `response.failed`) with no retryable code.
+		errors.Is(err, llm.ErrStreamFailed) {
 		return false
 	}
 	// Check via the llm package's IsTransient (uses sentinel errors including ErrStreamIncomplete)

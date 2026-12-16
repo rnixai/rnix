@@ -1,0 +1,315 @@
+package llm
+
+// Story 79.5a: pure conversion layer between rnix's LLMRequest / LLMResponse /
+// StreamEvent and the OpenAI Responses API shapes.
+//
+// This file must stay transport-free: no client, no auth, no endpoint, no
+// reference to OpenAIResponsesDriver. Epic 78 (native Codex subscription) is
+// planned to reuse it behind an OAuth transport; see
+// _bmad-output/planning-artifacts/research/openai-responses-driver-spike.md.
+//
+// State model: stateless. Every request carries the full history; rnix's own
+// history is the source of truth (compact / erasure / resume / fallback all
+// rewrite it), so previous_response_id is never used and store=false is sent
+// explicitly by the driver (the API default is true).
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/packages/ssestream"
+	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v3/shared"
+)
+
+// ResponsesSummaryOff is the one reserved value of reasoning_summary: send no
+// reasoning.summary field. Every other value is passed through verbatim.
+const ResponsesSummaryOff = "off"
+
+// responsesDefaultSummary is used when reasoning_summary is unset (D3): without
+// a summary, Responses reasoning is fully invisible.
+const responsesDefaultSummary = "auto"
+
+// responsesInput converts the request history into Responses instructions and
+// input items.
+//
+// Assistant tool calls become function_call items and RoleTool messages become
+// function_call_output items, keyed by call_id (ToolCall.ID is the call_id,
+// never the item id). Opaque reasoning-item replay is Story 79.5b.
+func responsesInput(req LLMRequest) (string, responses.ResponseInputParam) {
+	var items responses.ResponseInputParam
+	if len(req.Messages) == 0 {
+		if req.Intent != "" {
+			items = append(items, responses.ResponseInputItemParamOfMessage(req.Intent, responses.EasyInputMessageRoleUser))
+		}
+		return req.SystemPrompt, items
+	}
+	// Mirror the Chat Completions driver: when the history already opens with
+	// a system message, SystemPrompt is not sent a second time.
+	instructions := req.SystemPrompt
+	if req.Messages[0].Role == "system" {
+		instructions = ""
+	}
+	for _, m := range req.Messages {
+		switch m.Role {
+		case "tool":
+			out := responses.ResponseInputItemParamOfFunctionCallOutput(m.Content)
+			out.OfFunctionCallOutput.CallID = param.NewOpt(m.ToolCallID)
+			items = append(items, out)
+		case "assistant":
+			if m.Content != "" {
+				items = append(items, responses.ResponseInputItemParamOfMessage(m.Content, responses.EasyInputMessageRoleAssistant))
+			}
+			for _, tc := range m.ToolCalls {
+				args, err := json.Marshal(tc.Input)
+				if err != nil || tc.Input == nil {
+					args = []byte("{}")
+				}
+				items = append(items, responses.ResponseInputItemParamOfFunctionCall(string(args), tc.ID, tc.Name))
+			}
+		case "system":
+			items = append(items, responses.ResponseInputItemParamOfMessage(m.Content, responses.EasyInputMessageRoleSystem))
+		case "developer":
+			items = append(items, responses.ResponseInputItemParamOfMessage(m.Content, responses.EasyInputMessageRoleDeveloper))
+		default:
+			items = append(items, responses.ResponseInputItemParamOfMessage(m.Content, responses.EasyInputMessageRoleUser))
+		}
+	}
+	return instructions, items
+}
+
+// responsesOptions is the transport-independent request shaping.
+type responsesOptions struct {
+	Model           string
+	MaxOutputTokens int
+	Effort          string // passthrough (Epic 55); "" = omit
+	Summary         string // "" = default auto; ResponsesSummaryOff = omit
+}
+
+// buildResponsesParams assembles the request body. store=false is always set
+// explicitly; truncation and previous_response_id are never sent.
+func buildResponsesParams(req LLMRequest, o responsesOptions) responses.ResponseNewParams {
+	instructions, items := responsesInput(req)
+	p := responses.ResponseNewParams{
+		Model: shared.ResponsesModel(o.Model),
+		Input: responses.ResponseNewParamsInputUnion{OfInputItemList: items},
+		Store: param.NewOpt(false),
+	}
+	if instructions != "" {
+		p.Instructions = param.NewOpt(instructions)
+	}
+	if req.Temperature != nil {
+		p.Temperature = param.NewOpt(*req.Temperature)
+	}
+	if o.MaxOutputTokens > 0 {
+		p.MaxOutputTokens = param.NewOpt(int64(o.MaxOutputTokens))
+	}
+	if o.Effort != "" {
+		p.Reasoning.Effort = shared.ReasoningEffort(o.Effort)
+	}
+	switch o.Summary {
+	case ResponsesSummaryOff:
+	case "":
+		p.Reasoning.Summary = shared.ReasoningSummary(responsesDefaultSummary)
+	default:
+		p.Reasoning.Summary = shared.ReasoningSummary(o.Summary)
+	}
+	return p
+}
+
+// responsesStopReason reports the provider value verbatim (Story 79.2): the
+// status for a normal end, incomplete_details.reason for an incomplete one.
+func responsesStopReason(r *responses.Response) string {
+	if r.Status == responses.ResponseStatusIncomplete {
+		if reason := r.IncompleteDetails.Reason; reason != "" {
+			return reason
+		}
+	}
+	return string(r.Status)
+}
+
+func responsesReasoningSummary(r *responses.Response) string {
+	var parts []string
+	for _, item := range r.Output {
+		if item.Type != "reasoning" {
+			continue
+		}
+		for _, s := range item.AsReasoning().Summary {
+			if s.Text != "" {
+				parts = append(parts, s.Text)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// responsesToolCalls extracts function_call items. ToolCall.ID is the call_id.
+// Malformed argument JSON keeps a ParseError instead of executing a partial
+// call (same contract as the other drivers).
+func responsesToolCalls(r *responses.Response) []ToolCall {
+	var calls []ToolCall
+	for _, item := range r.Output {
+		if item.Type != "function_call" {
+			continue
+		}
+		fc := item.AsFunctionCall()
+		tc := ToolCall{ID: fc.CallID, Name: fc.Name}
+		if fc.Arguments != "" {
+			var input map[string]any
+			if err := json.Unmarshal([]byte(fc.Arguments), &input); err != nil {
+				tc.ParseError = err.Error()
+			} else {
+				tc.Input = input
+			}
+		}
+		calls = append(calls, tc)
+	}
+	return calls
+}
+
+// convertResponsesResponse maps a final Response into an LLMResponse.
+// Unlike the Chat Completions driver, an empty Content is never back-filled
+// from Reasoning: a Responses reasoning summary is not an answer.
+func convertResponsesResponse(r *responses.Response) *LLMResponse {
+	resp := &LLMResponse{
+		Content:    r.OutputText(),
+		Reasoning:  responsesReasoningSummary(r),
+		ToolCalls:  responsesToolCalls(r),
+		StopReason: responsesStopReason(r),
+	}
+	fillResponsesUsage(r, func(total, in, out, cached int) {
+		resp.TokensUsed, resp.InputTokens, resp.OutputTokens, resp.CachedInputTokens = total, in, out, cached
+	})
+	return resp
+}
+
+// fillResponsesUsage reads the usage block. output_tokens_details.
+// reasoning_tokens is parsed by the SDK but not yet carried into the kernel:
+// that pipeline is Story 79.6.
+func fillResponsesUsage(r *responses.Response, set func(total, in, out, cached int)) {
+	u := r.Usage
+	if u.TotalTokens == 0 && u.InputTokens == 0 && u.OutputTokens == 0 {
+		return
+	}
+	set(int(u.TotalTokens), int(u.InputTokens), int(u.OutputTokens), int(u.InputTokensDetails.CachedTokens))
+}
+
+// responsesQuotaCodes are terminal billing / quota error codes (OpenAI error
+// codes guide: "Retrying billing, spend, or quota errors won't restore API
+// access").
+var responsesQuotaCodes = map[string]bool{
+	"insufficient_quota":                true,
+	"credit_balance_exhausted":          true,
+	"organization_spend_limit_exceeded": true,
+	"project_spend_limit_exceeded":      true,
+	"api_key_spend_limit_exceeded":      true,
+	"organization_usage_limit_exceeded": true,
+}
+
+// responsesStreamFailure maps an in-stream failure (top-level `error` event,
+// response.failed, or a non-standard data line the SDK turned into a
+// StreamError) to the Epic 73 trichotomy and the other rnix sentinels.
+//
+// The structured code decides first; the message is only a fallback for
+// shapes without a code. Unmatched failures stay plain errors carrying the
+// code, wrapped in ErrStreamFailed, which the kernel vetoes as permanent so
+// its keyword fallback ("stream", "connection", …) cannot misread a provider
+// message as transient. A stream that merely ends early is different: that
+// is ErrStreamIncomplete (transient, retry allowed).
+func responsesStreamFailure(name, code, message string) error {
+	msg := message
+	if code != "" {
+		msg = fmt.Sprintf("%s (code=%s)", message, code)
+	}
+	lower := strings.ToLower(code + " " + message)
+	switch {
+	case responsesQuotaCodes[code]:
+		return NewLLMError(name, 429, NewRateLimitError(KindQuota, msg))
+	case code == "rate_limit_exceeded" || code == "slow_down":
+		// response.failed's code enum has no quota value, so a mid-stream quota
+		// failure most likely arrives under rate_limit_exceeded: split it by
+		// the message, terminal-first, exactly like the HTTP 429 path.
+		return NewLLMError(name, 429, NewRateLimitError(classifyRateLimitBody(message, code), msg))
+	case code == "server_error" || code == "server_is_overloaded":
+		return NewLLMError(name, 503, NewRateLimitError(KindOverload, msg))
+	case code == "context_length_exceeded" ||
+		strings.Contains(lower, "context_length") ||
+		strings.Contains(lower, "maximum context length"):
+		return NewLLMError(name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
+	case code == "" && containsAnyMarker(lower, rateLimitQuotaMarkers):
+		return NewLLMError(name, 429, NewRateLimitError(KindQuota, msg))
+	case code == "" && containsAnyMarker(lower, rateLimitThrottleMarkers):
+		return NewLLMError(name, 429, NewRateLimitError(KindThrottle, msg))
+	}
+	return NewLLMError(name, 0, fmt.Errorf("%s: %w", msg, ErrStreamFailed))
+}
+
+// responsesStream normalizes Responses stream events into rnix StreamEvents.
+// Text is provisional until a terminal event arrives; a stream that ends
+// without one is an interrupted response, never a success.
+type responsesStream struct {
+	name     string
+	terminal *responses.Response // response.completed / response.incomplete
+	err      error               // response.failed / error event
+	// sawSummary: a summary part was already streamed, so the next part gets
+	// the same "\n\n" separator Call uses when joining parts.
+	sawSummary bool
+}
+
+// feed consumes one event and returns the StreamEvents to forward (content /
+// reasoning deltas). Unknown event types are ignored.
+func (s *responsesStream) feed(ev responses.ResponseStreamEventUnion) []StreamEvent {
+	switch ev.Type {
+	case "response.output_text.delta":
+		if ev.Delta != "" {
+			return []StreamEvent{{Type: "content", Content: ev.Delta}}
+		}
+	case "response.reasoning_summary_part.added":
+		if s.sawSummary {
+			return []StreamEvent{{Type: "reasoning", Content: "\n\n"}}
+		}
+	case "response.reasoning_summary_text.delta":
+		if ev.Delta != "" {
+			s.sawSummary = true
+			return []StreamEvent{{Type: "reasoning", Content: ev.Delta}}
+		}
+	case "response.completed", "response.incomplete":
+		r := ev.Response
+		s.terminal = &r
+	case "response.failed":
+		s.err = responsesStreamFailure(s.name, string(ev.Response.Error.Code), ev.Response.Error.Message)
+	case "error":
+		s.err = responsesStreamFailure(s.name, ev.Code, ev.Message)
+	}
+	return nil
+}
+
+// done reports whether a terminal event (success or failure) has arrived.
+func (s *responsesStream) done() bool { return s.terminal != nil || s.err != nil }
+
+// finish builds the final event. transportErr is the SDK stream error, if any.
+func (s *responsesStream) finish(transportErr error, classify func(error) error) StreamEvent {
+	if s.err != nil {
+		return StreamEvent{Type: "error", Err: s.err}
+	}
+	// A terminal event decides the outcome; anything the transport reports
+	// after it cannot turn a completed response into a failure.
+	if s.terminal != nil {
+		evt := StreamEvent{Type: "done", StopReason: responsesStopReason(s.terminal), ToolCalls: responsesToolCalls(s.terminal)}
+		fillResponsesUsage(s.terminal, func(total, in, out, cached int) {
+			evt.TokensUsed, evt.InputTokens, evt.OutputTokens, evt.CachedInputTokens = total, in, out, cached
+		})
+		return evt
+	}
+	if transportErr != nil {
+		if se, ok := errors.AsType[*ssestream.StreamError](transportErr); ok {
+			return StreamEvent{Type: "error", Err: responsesStreamFailure(s.name, "", se.Message)}
+		}
+		return StreamEvent{Type: "error", Err: classify(transportErr)}
+	}
+	return StreamEvent{Type: "error", Err: NewLLMError(s.name, 0,
+		fmt.Errorf("response stream ended without a terminal event: %w", ErrStreamIncomplete))}
+}

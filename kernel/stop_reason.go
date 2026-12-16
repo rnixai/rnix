@@ -25,12 +25,14 @@ var stopReasonClasses = map[string]string{
 	"STOP":                      "",
 	"FINISH_REASON_UNSPECIFIED": "",
 	"max_turns":                 "", // claude-cli; handled by its own branch in reason.go
+	"completed":                 "", // OpenAI Responses status (Story 79.5a)
 
 	// output cut off before the model finished
 	"max_tokens":                    "truncated",
 	"length":                        "truncated",
 	"model_context_window_exceeded": "truncated",
 	"MAX_TOKENS":                    "truncated",
+	"max_output_tokens":             "truncated", // OpenAI Responses incomplete_details.reason
 
 	// model or provider declined / filtered
 	"refusal":                  "refusal",
@@ -50,6 +52,11 @@ var stopReasonClasses = map[string]string{
 	"pause_turn":                   "incomplete", // Anthropic server-tool pause
 	"MALFORMED_FUNCTION_CALL":      "incomplete",
 	"UNEXPECTED_TOOL_CALL":         "incomplete",
+	// OpenAI Responses incomplete_details.reason (Story 79.5a); content_filter
+	// is shared with Chat Completions above.
+	"max_messages":                "incomplete",
+	"steered":                     "incomplete",
+	"reasoning_deadline_exceeded": "incomplete",
 }
 
 // classifyStopReason returns "" for a normal stop, otherwise one of

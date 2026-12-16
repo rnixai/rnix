@@ -12,15 +12,17 @@ import (
 )
 
 const (
-	DriverClaudeCLI     = "claude-cli"
-	DriverCursorCLI     = "cursor-cli"
-	DriverQwenCLI       = "qwen-cli"
-	DriverCodexCLI      = "codex-cli"
-	DriverOpenAI        = "openai"
-	DriverGemini        = "gemini"
-	DriverAnthropic     = "anthropic"
-	DriverReplay        = "replay"
-	ProvidersConfigFile = "providers.yaml"
+	DriverClaudeCLI = "claude-cli"
+	DriverCursorCLI = "cursor-cli"
+	DriverQwenCLI   = "qwen-cli"
+	DriverCodexCLI  = "codex-cli"
+	DriverOpenAI    = "openai"
+	// DriverOpenAIResponses — Story 79.5a: OpenAI Responses API (POST /responses).
+	DriverOpenAIResponses = "openai-responses"
+	DriverGemini          = "gemini"
+	DriverAnthropic       = "anthropic"
+	DriverReplay          = "replay"
+	ProvidersConfigFile   = "providers.yaml"
 )
 
 const (
@@ -29,14 +31,15 @@ const (
 )
 
 var validDrivers = map[string]bool{
-	DriverClaudeCLI: true,
-	DriverCursorCLI: true,
-	DriverQwenCLI:   true,
-	DriverCodexCLI:  true,
-	DriverOpenAI:    true,
-	DriverGemini:    true,
-	DriverAnthropic: true,
-	DriverReplay:    true,
+	DriverClaudeCLI:       true,
+	DriverCursorCLI:       true,
+	DriverQwenCLI:         true,
+	DriverCodexCLI:        true,
+	DriverOpenAI:          true,
+	DriverOpenAIResponses: true,
+	DriverGemini:          true,
+	DriverAnthropic:       true,
+	DriverReplay:          true,
 }
 
 var validModes = map[string]bool{
@@ -89,29 +92,29 @@ type ModelConfig struct {
 }
 
 type ProviderConfig struct {
-	Name            string                 `yaml:"name"`
-	Driver          string                 `yaml:"driver"`
-	Command         string                 `yaml:"command"` // CLI binary name override (e.g., "agent" for cursor-cli)
-	DefaultModel    string                 `yaml:"default_model"`
-	BaseURL         string                 `yaml:"base_url"`
-	APIKeyEnv       string                 `yaml:"api_key_env"`
-	Mode            string                 `yaml:"mode"`             // "stream" (default) or "call"
-	MaxTokens       int                    `yaml:"max_tokens"`       // default max output tokens; 0 = use API default
-	CostPerToken    float64                `yaml:"cost_per_token"`   // cost per token in USD; 0 = cost tracking disabled
-	ThinkingBudget  int                    `yaml:"thinking_budget"`  // thinking budget tokens (anthropic/gemini; 0 = disabled); legacy — newest models prefer reasoning_effort
-	ThinkingMode    string                 `yaml:"thinking_mode"`    // anthropic only: thinking.type passed through verbatim, NO validation (adaptive/enabled/disabled/between_tools/...); "" = derive from effort/budget; reserved "omit" = send no thinking field (Story 79.1)
-	ThinkingDisplay string                 `yaml:"thinking_display"` // anthropic only: thinking.display passed through verbatim for adaptive/enabled; "" = summarized (Story 79.1)
-	ReasoningEffort string                 `yaml:"reasoning_effort"` // discrete reasoning effort/level; passed through verbatim to each driver, NO validation/mapping; "" = unset. See CLAUDE.md "Reasoning Effort"
-	ExtraArgs       []string               `yaml:"extra_args"`       // additional CLI arguments (claude-cli/cursor-cli only)
-	TimeoutSec      int                    `yaml:"timeout_sec"`      // per-request timeout in seconds; 0 = driver default (5 min for CLI)
-	GraceSec        int                    `yaml:"grace_sec"`        // CLI grace period between SIGTERM and SIGKILL; 0 = driver default (20s)
+	Name            string   `yaml:"name"`
+	Driver          string   `yaml:"driver"`
+	Command         string   `yaml:"command"` // CLI binary name override (e.g., "agent" for cursor-cli)
+	DefaultModel    string   `yaml:"default_model"`
+	BaseURL         string   `yaml:"base_url"`
+	APIKeyEnv       string   `yaml:"api_key_env"`
+	Mode            string   `yaml:"mode"`             // "stream" (default) or "call"
+	MaxTokens       int      `yaml:"max_tokens"`       // default max output tokens; 0 = use API default
+	CostPerToken    float64  `yaml:"cost_per_token"`   // cost per token in USD; 0 = cost tracking disabled
+	ThinkingBudget  int      `yaml:"thinking_budget"`  // thinking budget tokens (anthropic/gemini; 0 = disabled); legacy — newest models prefer reasoning_effort
+	ThinkingMode    string   `yaml:"thinking_mode"`    // anthropic only: thinking.type passed through verbatim, NO validation (adaptive/enabled/disabled/between_tools/...); "" = derive from effort/budget; reserved "omit" = send no thinking field (Story 79.1)
+	ThinkingDisplay string   `yaml:"thinking_display"` // anthropic only: thinking.display passed through verbatim for adaptive/enabled; "" = summarized (Story 79.1)
+	ReasoningEffort string   `yaml:"reasoning_effort"` // discrete reasoning effort/level; passed through verbatim to each driver, NO validation/mapping; "" = unset. See CLAUDE.md "Reasoning Effort"
+	ExtraArgs       []string `yaml:"extra_args"`       // additional CLI arguments (claude-cli/cursor-cli only)
+	TimeoutSec      int      `yaml:"timeout_sec"`      // per-request timeout in seconds; 0 = driver default (5 min for CLI)
+	GraceSec        int      `yaml:"grace_sec"`        // CLI grace period between SIGTERM and SIGKILL; 0 = driver default (20s)
 	// MaxConcurrency caps concurrent in-flight LLM requests to THIS provider
 	// across all processes (Story 73.5 / FR7 — the per-provider concurrency
 	// gate). 0 = unset → kernel default defaultMaxConcurrency (4); negative
 	// values are rejected by Validate (a negative cap is meaningless).
-	MaxConcurrency  int                    `yaml:"max_concurrency,omitempty"`
-	PermissionMode  string                 `yaml:"permission_mode"`  // claude-cli only: --permission-mode value (bypassPermissions/acceptEdits/plan/default); empty = driver default (bypassPermissions)
-	SandboxMode     string                 `yaml:"sandbox_mode"`     // codex-cli only: --sandbox value (read-only/workspace-write/danger-full-access); empty = workspace-write
+	MaxConcurrency int    `yaml:"max_concurrency,omitempty"`
+	PermissionMode string `yaml:"permission_mode"` // claude-cli only: --permission-mode value (bypassPermissions/acceptEdits/plan/default); empty = driver default (bypassPermissions)
+	SandboxMode    string `yaml:"sandbox_mode"`    // codex-cli only: --sandbox value (read-only/workspace-write/danger-full-access); empty = workspace-write
 	// MaxTokensField selects which request field the openai driver writes the
 	// output-token cap into (Story 79.4): "max_tokens" (default, empty) or
 	// "max_completion_tokens" (OpenAI deprecated max_tokens; o-series rejects
@@ -126,7 +129,13 @@ type ProviderConfig struct {
 	// selects rnix's own behaviour; a global "drop_block" is deliberately not
 	// offered (the official docs advise against hiding errors that way).
 	ThinkingBinding string `yaml:"thinking_binding,omitempty"`
-	Models          map[string]ModelConfig `yaml:"models,omitempty"`
+	// ReasoningSummary sets reasoning.summary for the openai-responses driver
+	// (Story 79.5a): "" = auto (default — Responses reasoning is otherwise
+	// invisible); reserved "off" = send no summary field; any other value
+	// (concise / detailed / future values) is passed through verbatim.
+	// openai-responses only; others warn and ignore.
+	ReasoningSummary string                 `yaml:"reasoning_summary,omitempty"`
+	Models           map[string]ModelConfig `yaml:"models,omitempty"`
 }
 
 // FindProvidersConfigPath searches for providers.yaml in CWD then
@@ -223,7 +232,7 @@ func (c *ProvidersConfig) Validate() error {
 		}
 
 		if !validDrivers[p.Driver] {
-			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid driver %q (valid: %s, %s, %s, %s, %s, %s, %s, %s)", i, p.Name, p.Driver, DriverClaudeCLI, DriverCursorCLI, DriverQwenCLI, DriverCodexCLI, DriverOpenAI, DriverGemini, DriverAnthropic, DriverReplay))
+			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid driver %q (valid: %s, %s, %s, %s, %s, %s, %s, %s, %s)", i, p.Name, p.Driver, DriverClaudeCLI, DriverCursorCLI, DriverQwenCLI, DriverCodexCLI, DriverOpenAI, DriverOpenAIResponses, DriverGemini, DriverAnthropic, DriverReplay))
 		}
 
 		if !validModes[p.Mode] {

@@ -78,7 +78,7 @@ cmd/rnix           ← Entry point, Cobra CLI, all commands
 
 ### Key Abstractions
 
-**Process** (`kernel/process.go`): The primary compute unit. State machine: Created → Running → Zombie → Dead. Each process runs a `reasonStep` goroutine that loops LLM calls through VFS devices. Stores `Provider` and `Model` fields (immutable after spawn) for display in spawn/exit output. Reaped processes are persisted to `.rnix/data/steps/<uuid>/proc-info.json` and loaded on daemon startup via `LoadHistory()`. Per-process observation data is fully persisted: `steps.jsonl` (reasoning steps), `events.jsonl` (syscall events; spawn 早期 `ConfigResolve`/Mount 等事件自 Story 56.5/CAP-5 起落盘——EventWriter attach 提前到 `ConfigResolve` emit 之前，命中 0→>0), `raw.jsonl` (raw LLM request/response captures, Story 56.1 envelope + 56.2 API drivers + 56.3 CLI drivers + 68.1 replay driver = 9/9 drivers active; one NDJSON line per reasonStep; queried 事后 via Story 56.4 三路——`rnix strace <pid> --raw`、dashboard inspector `❻ Raw I/O` lens、IPC `get_raw_capture`,共用单一后端), `ctx-profile.json` (context heatmap snapshot), `process-meta.json` (system prompt + tool defs).
+**Process** (`kernel/process.go`): The primary compute unit. State machine: Created → Running → Zombie → Dead. Each process runs a `reasonStep` goroutine that loops LLM calls through VFS devices. Stores `Provider` and `Model` fields (immutable after spawn) for display in spawn/exit output. Reaped processes are persisted to `.rnix/data/steps/<uuid>/proc-info.json` and loaded on daemon startup via `LoadHistory()`. Per-process observation data is fully persisted: `steps.jsonl` (reasoning steps), `events.jsonl` (syscall events; spawn 早期 `ConfigResolve`/Mount 等事件自 Story 56.5/CAP-5 起落盘——EventWriter attach 提前到 `ConfigResolve` emit 之前，命中 0→>0), `raw.jsonl` (raw LLM request/response captures, Story 56.1 envelope + 56.2 API drivers + 56.3 CLI drivers + 68.1 replay driver + 79.5a openai-responses = 10/10 drivers active; one NDJSON line per reasonStep; queried 事后 via Story 56.4 三路——`rnix strace <pid> --raw`、dashboard inspector `❻ Raw I/O` lens、IPC `get_raw_capture`,共用单一后端), `ctx-profile.json` (context heatmap snapshot), `process-meta.json` (system prompt + tool defs).
 
 **Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路；Running/Suspended 进程永久豁免。详见 [docs/process-resumption.md](docs/process-resumption.md)。
 
@@ -228,6 +228,17 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 - 🔴 **openai-go v3.111 遇到非对象的 `error` 会丢失状态码**：响应体为 `{"error":"..."}`、数字或数组时，`apierror.Error.UnmarshalJSON` 报错，SDK 直接返回 json 错误。代理和兼容端点会发这种形状。`openaiErrorBodyShim` 把这类值包成 `{"message": 原值}`。anthropic-sdk-go 的 `Error()` 仍带响应体，由 `TestATDD_79_4_Anthropic_ErrorKeepsBody` 锁住这个前提。
 - **`max_tokens_field`**（`providers.yaml`，仅 openai 驱动有效）：取值 `max_tokens`（默认）或 `max_completion_tokens`。直连 OpenAI 的推理模型用后者；DeepSeek 等兼容端点保持默认。这个字段决定的是 rnix 自己往哪个参数写值，所以由 `Validate` 校验取值，不透传；其他驱动配置了会记 warning 并忽略。
 
+### OpenAI Responses 驱动 (Story 79.5a)
+
+`driver: openai-responses` 走 `POST /responses`，与 openai 驱动共用 client 构造（`newOpenAISDKClient`，中间件顺序同上一节）和 HTTP 错误分类（`classifyOpenAISDKError`）。
+
+- **分两层**：`drivers/llm/responses_conv.go` 只做格式转换，**不得**引用 client、认证或 endpoint——Epic 78（原生 Codex 订阅驱动）计划复用它，只另写 OAuth 传输层。`openai_responses.go` 是传输层。
+- **无状态**：每次请求都显式发 `store:false`（API 默认是 true），不用 `previous_response_id`，每轮发完整历史。rnix 的 compact / 擦除 / resume / fallback 都会改写历史，服务端存的状态跟不上，所以只能以 rnix 自己的历史为准。`truncation` 保持默认 disabled（超长直接 400，由 rnix 负责 compact；`auto` 会让服务端从头部静默删消息）。
+- 🔴 **HTTP 200 的流里也会出错**：顶层 `error` 事件和 `response.failed` 由转换层按 **code 优先**映射——限流 → `ErrRateLimitThrottle`；`insufficient_quota` / `*_spend_limit_exceeded` / `credit_balance_exhausted` 等 → `ErrQuotaExhausted`；`server_error` → `ErrServerOverloaded`；`context_length_exceeded` → `ErrContextLength`；其余 → `ErrStreamFailed`。`ErrStreamFailed` 在 `isTransientLLMError` 的永久错误否决名单里（服务端已经明确回答，重发结果一样）。SDK 只会把**顶层带 `error` 键**的非标准数据行转成 `StreamError`，这种情况按消息文本兜底分类。
+- 🔴 **流没收到终态事件就结束 = `ErrStreamIncomplete`**（瞬时，允许重试），不能把已收到的部分文本当成功。官方：「Keep streamed text provisional until you receive `response.completed`」。
+- 推理摘要**不回填**到空的 Content（openai 驱动会回填，那是 DeepSeek 的 reasoning；Responses 的摘要不是答案）。
+- StopReason：`completed`，或 `incomplete_details.reason` 原值（`max_output_tokens` 等），内核 `classifyStopReason` 已收录。
+
 ### Claude 思考块前缀绑定防护 (Story 79.3)
 
 Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。根治方案（改为只追加）是 Story 79.7，本节只负责检测和恢复：
@@ -306,7 +317,8 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 
 | Driver | 机制 | 写入位置 | 已知取值 | 备注 |
 |--------|------|----------|----------|------|
-| `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 空=省略字段；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时不能调工具（Epic 79.5 Responses driver） |
+| `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 空=省略字段；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时不能调工具，直连 OpenAI 新模型请用 `openai-responses` |
+| `openai-responses` | API 参数 | `ResponseNewParams.Reasoning.Effort` | 同 openai | **Story 79.5a**：Responses API；`reasoning_summary` 默认 `auto`（不设则推理完全不可见），保留值 `off` 表示不发；79.5a 仅文本，工具与推理续轮见 79.5b |
 | `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/xhigh/max（小写） | **Story 79.1**：effort 与 thinking 类型独立；`thinking_mode`（透传到 `thinking.type`）留空时按三级推导：设了 effort → `adaptive`、设了 budget → `enabled`、都没设 → 不发；唯一保留值 `omit` 不透传，表示不发 thinking 字段，用于恢复「只发 effort」的旧请求形态；`thinking_display` 默认 `summarized`；`thinking_budget` 仅用于 extended thinking（Claude 4.5；4.7+ 返回 400；DeepSeek `/anthropic` 忽略）；开思考且未配 `max_tokens` 时默认 32000（流式）/ 16000（call） |
 | `gemini` | API 参数 | `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | **迁移**：level 与 `thinking_budget` **互斥**（Gemini 3 同传两者报错）；level 非空时不传 budget；budget 保留给 Gemini ≤2.5 |
 | `claude-cli` | CLI flag | `--effort <value>`（内置 args → effort → extraArgs） | 透传 | 旧版 CLI 不识别 `--effort` 会自行报错（见「Claude CLI Driver 兼容性约定」，MVP 不做 probe） |
