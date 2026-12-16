@@ -1,10 +1,12 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"sort"
@@ -32,6 +34,7 @@ type OpenAIDriver struct {
 	streamUsage      bool
 	defaultMaxTokens int
 	reasoningEffort  string
+	maxTokensField   string
 }
 
 // OpenAIOption configures an OpenAIDriver.
@@ -44,6 +47,7 @@ type openaiDriverConfig struct {
 	streamUsage     bool
 	maxTokens       int
 	reasoningEffort string
+	maxTokensField  string
 }
 
 func WithOpenAIModel(model string) OpenAIOption {
@@ -78,6 +82,14 @@ func WithOpenAIHTTPClient(client option.HTTPClient) OpenAIOption {
 // WithOpenAIStreamUsage enables stream_options.include_usage in stream requests.
 func WithOpenAIStreamUsage(enabled bool) OpenAIOption {
 	return func(c *openaiDriverConfig) { c.streamUsage = enabled }
+}
+
+// WithOpenAIMaxTokensField selects the wire field for the output-token cap:
+// "max_completion_tokens" writes MaxCompletionTokens; anything else (default)
+// keeps the legacy max_tokens that compatible endpoints (DeepSeek, ...)
+// document. Story 79.4.
+func WithOpenAIMaxTokensField(field string) OpenAIOption {
+	return func(c *openaiDriverConfig) { c.maxTokensField = field }
 }
 
 // WithOpenAIMaxTokens sets the default max output tokens for requests that don't specify one.
@@ -115,6 +127,16 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 	// 在 SDK 默认 HTTP client 之上做 tee；不覆盖 WithOpenAIHTTPClient 测试
 	// 注入（middleware 与 client 注入正交）。
 	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
+	// Story 79.4: both middlewares are prepended so they sit OUTSIDE the
+	// raw-capture middleware (first registered = outermost) — raw.jsonl keeps
+	// the provider's original bytes and headers.
+	//   - noSDKRetryOnRateLimit: 429/503/529 go straight to the kernel's
+	//     Epic 73 chain (D1); 5xx/transport keep the SDK's backoff retries.
+	//   - openaiErrorBodyShim: keeps the status on non-object "error" bodies.
+	cfg.sdkOpts = append([]option.RequestOption{
+		option.WithMiddleware(noSDKRetryOnRateLimit),
+		option.WithMiddleware(openaiErrorBodyShim),
+	}, cfg.sdkOpts...)
 	client := openai.NewClient(cfg.sdkOpts...)
 	return &OpenAIDriver{
 		client:           client,
@@ -124,6 +146,7 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 		streamUsage:      cfg.streamUsage,
 		defaultMaxTokens: cfg.maxTokens,
 		reasoningEffort:  cfg.reasoningEffort,
+		maxTokensField:   cfg.maxTokensField,
 	}
 }
 
@@ -269,10 +292,16 @@ func (d *OpenAIDriver) buildParams(req LLMRequest, tools []ToolDef) (openai.Chat
 	if req.Temperature != nil {
 		params.Temperature = openai.Float(*req.Temperature)
 	}
+	maxTok := d.defaultMaxTokens
 	if req.MaxTokens > 0 {
-		params.MaxTokens = openai.Int(int64(req.MaxTokens))
-	} else if d.defaultMaxTokens > 0 {
-		params.MaxTokens = openai.Int(int64(d.defaultMaxTokens))
+		maxTok = req.MaxTokens
+	}
+	if maxTok > 0 {
+		if d.maxTokensField == "max_completion_tokens" {
+			params.MaxCompletionTokens = openai.Int(int64(maxTok))
+		} else {
+			params.MaxTokens = openai.Int(int64(maxTok))
+		}
 	}
 	// Passthrough: reasoning_effort sent verbatim when configured. shared.ReasoningEffort
 	// is an open string type (none/minimal/low/medium/high/xhigh predefined, no validation),
@@ -525,6 +554,72 @@ func (d *OpenAIDriver) StreamWithTools(ctx context.Context, req LLMRequest, tool
 
 // classifyError maps errors from the openai-go SDK into rnix LLMError types.
 // The SDK's internal apierror.Error has a StatusCode field we extract via reflection.
+// maxErrorBodyEvidence caps how much of an error response body is carried
+// into the error text (an nginx HTML 502 page can be large).
+const maxErrorBodyEvidence = 4096
+
+// openaiErrorBodyText returns the (re-readable) error response body as
+// evidence text, restoring it for any later reader. The SDK re-populates
+// res.Body with a bytes buffer after reading it, so this is safe.
+func openaiErrorBodyText(res *http.Response) string {
+	if res == nil || res.Body == nil {
+		return ""
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body = io.NopCloser(bytes.NewReader(b))
+	if len(b) > maxErrorBodyEvidence {
+		b = b[:maxErrorBodyEvidence]
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(string(b), ""))
+}
+
+// openaiErrorBodyShim keeps the HTTP status on error responses whose
+// top-level "error" is not an object. openai-go v3.111's apierror.Error
+// UnmarshalJSON rejects `{"error":"unauthorized"}` (string / number / array),
+// and the SDK then returns the bare json error — the status code is lost and
+// a 401/429 classifies as a generic failure (v3.29 tolerated it). Proxies and
+// compatible endpoints do send this shape. The value is wrapped as
+// {"message": <original>} so the provider's words survive; any other body
+// (HTML, plain text, empty, object "error") passes through untouched.
+// Story 79.4.
+func openaiErrorBodyShim(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(req)
+	if err != nil || res == nil || res.StatusCode < 400 || res.Body == nil {
+		return res, err
+	}
+	b, readErr := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	res.Body = io.NopCloser(bytes.NewReader(b))
+	if readErr != nil {
+		return res, nil
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(b, &top) != nil {
+		return res, nil
+	}
+	raw, ok := top["error"]
+	if !ok {
+		return res, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '{' || bytes.Equal(trimmed, []byte("null")) {
+		return res, nil
+	}
+	var msg string
+	if json.Unmarshal(trimmed, &msg) != nil {
+		msg = string(trimmed) // number / array: keep the literal text
+	}
+	wrapped, _ := json.Marshal(map[string]string{"message": msg})
+	top["error"] = wrapped
+	nb, mErr := json.Marshal(top)
+	if mErr != nil {
+		return res, nil
+	}
+	res.Body = io.NopCloser(bytes.NewReader(nb))
+	res.ContentLength = int64(len(nb))
+	return res, nil
+}
+
 func (d *OpenAIDriver) classifyError(err error) error {
 	statusCode := extractSDKStatusCode(err)
 
@@ -542,7 +637,7 @@ func (d *OpenAIDriver) classifyError(err error) error {
 		// Review 2026-08-03: the guard used to run AFTER msg := err.Error(),
 		// which made it dead code for the very shape it defends against.
 		var hdr http.Header
-		var msg string
+		var msg, errType, errCode string
 		if oaiErr, ok := errors.AsType[*openai.Error](err); ok {
 			if oaiErr.Response != nil {
 				hdr = oaiErr.Response.Header
@@ -552,6 +647,17 @@ func (d *OpenAIDriver) classifyError(err error) error {
 			} else {
 				msg = fmt.Sprintf("status %d", statusCode)
 			}
+			// Story 79.4 AC3: since openai-go v3.67 Error() is only
+			// "OpenAI API error: 429 Too Many Requests" — the body is gone.
+			// Re-attach the provider's own words (message + raw JSON) so
+			// quota evidence and exit_reason provenance survive (73.1 AC2),
+			// and lift the structured type/code for classification.
+			if body := openaiErrorBodyText(oaiErr.Response); body != "" {
+				msg += " " + body
+			} else if oaiErr.Message != "" {
+				msg += " " + oaiErr.Message
+			}
+			errType, errCode = oaiErr.Type, oaiErr.Code
 		} else {
 			msg = err.Error()
 		}
@@ -562,7 +668,7 @@ func (d *OpenAIDriver) classifyError(err error) error {
 		case 429:
 			// Story 73.1 / AC4: body-evidence split (no structured error.type
 			// reachable through the SDK's reflected error shape).
-			return NewLLMError(d.name, 429, NewRateLimitErrorWithWait(classifyRateLimitBody(msg, ""), msg, retryAfter, resetAt, source))
+			return NewLLMError(d.name, 429, NewRateLimitErrorWithWait(classifyRateLimitBody(msg, errType+" "+errCode), msg, retryAfter, resetAt, source))
 		case 529, 503:
 			// Story 73.1 / AC3.
 			return NewLLMError(d.name, statusCode, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
@@ -575,8 +681,12 @@ func (d *OpenAIDriver) classifyError(err error) error {
 		case 404:
 			return NewLLMError(d.name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
 		case 400:
+			// Story 79.4 AC3: structured code first (OpenAI), then the
+			// message text for compatible endpoints that only say it in prose.
 			lower := strings.ToLower(msg)
-			if strings.Contains(lower, "context_length") {
+			if errCode == "context_length_exceeded" ||
+				strings.Contains(lower, "context_length") ||
+				strings.Contains(lower, "maximum context length") {
 				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 			}
 		}

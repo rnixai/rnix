@@ -32,6 +32,11 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			"sandbox_mode applies only to codex-cli",
 			cfg.Name, cfg.Driver, cfg.SandboxMode)
 	}
+	if cfg.MaxTokensField != "" && cfg.Driver != DriverOpenAI {
+		log.Printf("[llm] warning: provider %q (%s): max_tokens_field=%q ignored — "+
+			"max_tokens_field applies only to the openai driver",
+			cfg.Name, cfg.Driver, cfg.MaxTokensField)
+	}
 	if (cfg.ThinkingMode != "" || cfg.ThinkingDisplay != "") && cfg.Driver != DriverAnthropic {
 		log.Printf("[llm] warning: provider %q (%s): thinking_mode=%q / thinking_display=%q ignored — "+
 			"they apply only to the anthropic driver",
@@ -152,6 +157,9 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		}
 		if cfg.MaxTokens > 0 {
 			opts = append(opts, WithOpenAIMaxTokens(cfg.MaxTokens))
+		}
+		if cfg.MaxTokensField != "" {
+			opts = append(opts, WithOpenAIMaxTokensField(cfg.MaxTokensField))
 		}
 		if cfg.BaseURL != "" {
 			opts = append(opts, WithOpenAIBaseURL(cfg.BaseURL))

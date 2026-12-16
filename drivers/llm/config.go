@@ -45,6 +45,12 @@ var validModes = map[string]bool{
 	ModeCall:   true,
 }
 
+var validMaxTokensFields = map[string]bool{
+	"":                      true,
+	"max_tokens":            true,
+	"max_completion_tokens": true,
+}
+
 var validCodexSandboxModes = map[string]bool{
 	"read-only":          true,
 	"workspace-write":    true,
@@ -106,6 +112,12 @@ type ProviderConfig struct {
 	MaxConcurrency  int                    `yaml:"max_concurrency,omitempty"`
 	PermissionMode  string                 `yaml:"permission_mode"`  // claude-cli only: --permission-mode value (bypassPermissions/acceptEdits/plan/default); empty = driver default (bypassPermissions)
 	SandboxMode     string                 `yaml:"sandbox_mode"`     // codex-cli only: --sandbox value (read-only/workspace-write/danger-full-access); empty = workspace-write
+	// MaxTokensField selects which request field the openai driver writes the
+	// output-token cap into (Story 79.4): "max_tokens" (default, empty) or
+	// "max_completion_tokens" (OpenAI deprecated max_tokens; o-series rejects
+	// it). Validated, NOT passed through: it picks rnix's own wire behaviour,
+	// like sandbox_mode. openai driver only; others warn and ignore.
+	MaxTokensField string `yaml:"max_tokens_field,omitempty"`
 	Models          map[string]ModelConfig `yaml:"models,omitempty"`
 }
 
@@ -214,6 +226,9 @@ func (c *ProvidersConfig) Validate() error {
 			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid permission_mode %q (valid: bypassPermissions, acceptEdits, plan, default)", i, p.Name, p.PermissionMode))
 		}
 
+		if !validMaxTokensFields[p.MaxTokensField] {
+			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid max_tokens_field %q (valid: max_tokens, max_completion_tokens)", i, p.Name, p.MaxTokensField))
+		}
 		if p.Driver == DriverCodexCLI && p.SandboxMode != "" && !validCodexSandboxModes[p.SandboxMode] {
 			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid sandbox_mode %q (valid: read-only, workspace-write, danger-full-access)", i, p.Name, p.SandboxMode))
 		}

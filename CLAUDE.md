@@ -217,6 +217,17 @@ providers:
 
 The Epic 62 production failure had two causes: `--yolo` conflicted with the old hardcoded `--full-auto`, and `--full-auto` forced Codex into `workspace-write` where Linux bubblewrap fail-closed on protected metadata symlinks such as `.agents` in worktrees. The config channel exists so operators can select the right sandbox strength explicitly.
 
+### HTTP 驱动的 SDK 约定 (Story 79.4)
+
+anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两个驱动遵守以下约定：
+
+- **限流类响应绕过 SDK 重试，其余保留**：中间件 `noSDKRetryOnRateLimit`（`drivers/llm/ratelimit.go`）给 429 / 503 / 529 响应打上 `x-should-retry: false`。两个 Stainless SDK 都会先看这个头、再按状态码判断，所以限流类响应会直接交给内核 Epic 73 链路（分类、Retry-After 等待、额度挂起）。否则额度耗尽要先在 SDK 里按 Retry-After 白等，才轮到内核挂起。
+- 🔴 **5xx 和网络错误必须保留 SDK 的退避重试，不要「顺手」全关**：compact、intent 分解、fallback 这些调用点不走 `reasonStep` 的重试循环，SDK 重试是它们唯一的保护。compact 失败一次就会触发 71.4 闩锁。`reasonStep` 自己的瞬时重试是 2 次零延迟重试，不能替代 SDK 的 0.5–8 秒退避。内核 `isTransientLLMError` 也不把 5xx 文本视为瞬时错误。`TestATDD_79_4_5xxKeepsSDKRetry` 是护栏。（Story 79.4 的 D1 起初决定全关 SDK 重试，实现后核实出上述问题，2026-12-15 经用户重新拍板改为现方案。）
+- 两个中间件都**前置注册**，处于 raw-capture 中间件外层（先注册的在最外层），所以 raw.jsonl 记录的是原始响应。
+- 🔴 **openai 错误分类只能读结构化字段**：openai-go 自 v3.67 起 `Error()` 不再带响应体。`classifyError` 从 `Type` / `Code` 和完整响应体（截断到 4 KiB）取证据，用于判断 429 是 quota 还是 throttle，以及 400 是否为 `context_length_exceeded`。
+- 🔴 **openai-go v3.111 遇到非对象的 `error` 会丢失状态码**：响应体为 `{"error":"..."}`、数字或数组时，`apierror.Error.UnmarshalJSON` 报错，SDK 直接返回 json 错误。代理和兼容端点会发这种形状。`openaiErrorBodyShim` 把这类值包成 `{"message": 原值}`。anthropic-sdk-go 的 `Error()` 仍带响应体，由 `TestATDD_79_4_Anthropic_ErrorKeepsBody` 锁住这个前提。
+- **`max_tokens_field`**（`providers.yaml`，仅 openai 驱动有效）：取值 `max_tokens`（默认）或 `max_completion_tokens`。直连 OpenAI 的推理模型用后者；DeepSeek 等兼容端点保持默认。这个字段决定的是 rnix 自己往哪个参数写值，所以由 `Validate` 校验取值，不透传；其他驱动配置了会记 warning 并忽略。
+
 ### 工具 Input/Result 权威回填与 flush 时序 (Story 40-4 / 62-5)
 
 CLI driver（`/dev/llm/claude`、qwen 等）的工具调用 Input 经 **assistant 块权威回填 + flush 时序修正**，Result 经 **user(tool_result) 精确回填**，不再受 `--include-partial-messages` 下的交错时序影响：

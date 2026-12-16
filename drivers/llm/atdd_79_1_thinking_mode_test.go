@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -239,9 +240,20 @@ func TestATDD_79_1_BudgetBumpUsesBaseHeadroom_Call(t *testing.T) {
 
 // AC5: the call-path default respects the SDK's per-model non-streaming cap.
 func TestATDD_79_1_CallDefaultRespectsModelNonStreamingCap(t *testing.T) {
-	body := captureAnthropicBody(t, false, WithAnthropicEffort("high"), WithAnthropicModel("claude-opus-4-1-20250805"))
-	if got := maxTokensOf(body); got != 8192 {
-		t.Errorf("max_tokens = %d, want 8192 (SDK non-streaming cap for this model)", got)
+	// Story 79.4 AC5: read the model from the SDK's own table instead of
+	// hard-coding one — anthropic-sdk-go v1.84 dropped claude-opus-4-1-*.
+	model, capTokens := "", 0
+	for m, c := range constant.ModelNonStreamingTokens {
+		if c < anthropicThinkingMaxTokensCall && (model == "" || m < model) {
+			model, capTokens = m, c
+		}
+	}
+	if model == "" {
+		t.Skip("SDK ModelNonStreamingTokens has no model capped below the 16000 call default")
+	}
+	body := captureAnthropicBody(t, false, WithAnthropicEffort("high"), WithAnthropicModel(model))
+	if got := maxTokensOf(body); got != capTokens {
+		t.Errorf("model %s: max_tokens = %d, want %d (SDK non-streaming cap)", model, got, capTokens)
 	}
 }
 

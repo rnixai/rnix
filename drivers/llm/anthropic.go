@@ -174,6 +174,9 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 	// 同款 func 签名（drivers/llm/raw_capture.go 共享函数）；middleware 与
 	// SDK base url / api key 注入正交，不影响测试 httptest 路径。
 	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
+	// Story 79.4 D1: rate-limit responses bypass SDK retry (kernel Epic 73
+	// owns them); prepended = outside raw capture. See noSDKRetryOnRateLimit.
+	cfg.sdkOpts = append([]option.RequestOption{option.WithMiddleware(noSDKRetryOnRateLimit)}, cfg.sdkOpts...)
 	client := anthropic.NewClient(cfg.sdkOpts...)
 	return &AnthropicDriver{
 		client:            client,

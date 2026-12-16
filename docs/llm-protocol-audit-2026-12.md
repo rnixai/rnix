@@ -168,3 +168,24 @@ DeepSeek Chat Completions 文档没有提到 assistant 消息上的 `reasoning` 
 6. **Story F（P0）**：新增 OpenAI Responses API driver（含推理项和 `encrypted_content` 跨轮回传、`max_output_tokens`），先做设计 spike 再实现。
 
 需实测的探针：DeepSeek `/v1` 是否可用、额外的 `reasoning` 字段是否会 422、排队 keep-alive 与 idle timeout 的交互。
+
+## 6. 落地进展（Epic 79）
+
+| 条目 | 状态 | 落地 |
+|---|---|---|
+| D1 / D3 | ✅ | `8bd579c`：默认模型改为 `deepseek-flash`，base URL 去掉 `/v1`，402 归入 quota 类 |
+| A1 / A2 / A4 | ✅ | Story 79.1 `c960671`：`thinking_mode` 透传；按 effort 推导 adaptive；`display` 默认 summarized；开思考时默认 32000 / 16000 |
+| X1 | ✅ | Story 79.2 `17a129d`：三个 HTTP 驱动原样上报停止原因，写入 `steps.jsonl`，异常时发 `StopReason` 事件（只观测，不改行为） |
+| X2 / O2 / O3（429 部分） | ✅ | Story 79.4：见下文 |
+| O3（`reasoning_tokens`） | 待办 | Story 79.6 |
+| A3 | 待办 | Story 79.3（依赖 79.4 的新 SDK 类型） |
+| O1 | 待办 | Story 79.5（Responses driver） |
+
+**Story 79.4 实测发现**（已修复）：
+- openai-go 自 v3.67 起，`(*apierror.Error).Error()` 只返回 `OpenAI API error: <code> <status>`，**不再带响应体**。直接升级会造成两处回归：
+  - 429 额度耗尽被误判为可重试的 throttle；
+  - 400 上下文超长识别失效。
+- 修复方式：驱动改为把结构化的 `Type` / `Code` 和 `RawJSON()` 拼回证据文本。anthropic-sdk-go v1.84 的 `Error()` 仍然带响应体，已加回归测试锁住这个前提。
+- 两个 SDK 默认都会重试 2 次，openai-go 新版还会按 Retry-After 等待，和内核 Epic 73 的重试链叠加。现在 429/503/529 由中间件打上 `x-should-retry: false`，直接交给内核处理。5xx 和网络错误保留 SDK 的退避重试：compact、intent、fallback 这些调用点没有内核重试，内核的瞬时重试也是零延迟的。
+- openai-go v3.111 遇到 `{"error":"<字符串>"}` 等非对象的 `error` 会丢失 HTTP 状态码。已加中间件修正，raw capture 仍记录原始字节。
+- openai-go v3.111 默认用 `http.DefaultClient`，`RequestTimeout` 为 0，与 rnix 的 idle timer 不冲突（实读 `internal/requestconfig/requestconfig.go`）。

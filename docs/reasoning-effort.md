@@ -170,6 +170,28 @@ anthropic driver 的 thinking 由三个独立字段组合而成，全部**原样
 
 **保留值 `thinking_mode: omit`**：这是唯一一个**不透传**的取值，含义是完全不发 `thinking` 字段，但 effort 照常发送。它用于恢复 79.1 之前「只发 effort」的请求形态，适用于只想控制 effort、又不想指定 thinking 类型的端点。此时默认 `max_tokens` 保持 4096。
 
+## OpenAI 输出上限字段 `max_tokens_field`（Story 79.4）
+
+OpenAI 已弃用 Chat Completions 的 `max_tokens`，o 系列等推理模型只认 `max_completion_tokens`；而 DeepSeek 等兼容端点的文档只写了 `max_tokens`。两边不能一刀切，所以由 provider 显式选择：
+
+```yaml
+providers:
+  - name: openai
+    driver: openai
+    default_model: o4-mini
+    max_tokens: 8192
+    max_tokens_field: max_completion_tokens   # 直连 OpenAI 推理模型
+  - name: ds
+    driver: openai
+    base_url: https://api.deepseek.com
+    default_model: deepseek-flash
+    # max_tokens_field 留空 = max_tokens（兼容端点保持默认）
+```
+
+- 取值只有 `max_tokens`（默认，留空等同）和 `max_completion_tokens`，写其他值时 `Validate` 直接报错。注意这里**不透传**：这个字段决定的是 rnix 自己把上限写进请求的哪个参数，不是转发给上游的参数。
+- 只对 `openai` 驱动生效，其他驱动配置了会记 warning 并忽略。
+
+
 ## 防回归红线
 
 - **anthropic effort 与 budget 不再互斥**（Story 79.1 取代 Epic 55 的「effort 优先、跳过 budget」）：两者是不同字段，只有 `thinking_mode` 决定发哪种 thinking 类型。旧的「DeepSeek `/anthropic` 必须配 budget，否则 400」的说法已被 DeepSeek 官方文档否定（该端点忽略 `budget_tokens`），不再作为保留 budget 的理由。

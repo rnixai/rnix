@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -214,6 +215,30 @@ var rateLimitThrottleMarkers = []string{
 // line hits none of it (see rateLimitQuotaMarkers). An unknown body classifies
 // as throttle, never quota — misjudging a throttle as terminal suspends or
 // kills the process, while the reverse costs one recoverable backoff.
+// noSDKRetryOnRateLimit is an SDK middleware (anthropic-sdk-go and openai-go
+// share the func signature) that marks 429 / 503 / 529 responses
+// `x-should-retry: false`. Both Stainless SDKs consult that header before
+// their status-code rule, so rate-limit and overload responses are handed to
+// the kernel's Epic 73 chain at once (classification, Retry-After wait,
+// quota suspension) instead of first being retried — and, since openai-go
+// v3.67, Retry-After-waited — inside the SDK. 5xx and transport errors keep
+// the SDK's own backoff retries: call sites outside reasonStep (compact,
+// intent, fallback) have no kernel retry, and reasonStep's transient retry
+// is zero-delay. Story 79.4 D1 (revised 2026-12-15).
+func noSDKRetryOnRateLimit(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	res, err := next(req)
+	if res != nil {
+		if res.Header == nil {
+			res.Header = http.Header{}
+		}
+		switch res.StatusCode {
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
+			res.Header.Set("x-should-retry", "false")
+		}
+	}
+	return res, err
+}
+
 func classifyRateLimitBody(msg, errType string) RateLimitKind {
 	lower := strings.ToLower(msg + " " + errType)
 
