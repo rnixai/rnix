@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-16
+
+Theme: **Protocol Modernization for Anthropic, OpenAI & DeepSeek (Epic 79)** — the HTTP drivers were audited against the current official API documentation and brought up to date: reasoning effort now actually controls thinking on current Claude models, a new driver speaks the OpenAI Responses API with tools and reasoning carried across turns, Claude's thinking-block prefix binding is handled both proactively and on error, and stop reasons and reasoning token counts are recorded for every step. Anthropic and DeepSeek were verified end to end against the live APIs.
+
+### Added
+
+- **OpenAI Responses API driver** (`driver: openai-responses`): talks to `POST /responses` statelessly (`store: false`, full history every turn, so rnix's own compaction, resume and fallback stay authoritative). Supports tool calling and replays reasoning items — including encrypted reasoning — in their original order across turns; turns whose archive no longer matches (tool calls changed, different model, reasoning without encrypted content) are rebuilt from plain history instead. Errors reported inside a 200 stream are classified like HTTP errors, and a stream that ends without a terminal event is treated as incomplete rather than as a partial success. This is the driver to use for current OpenAI models that cannot combine tools with reasoning on Chat Completions.
+- **Claude thinking-mode controls**: `thinking_mode` (passed through to the API; derived as `adaptive` when an effort is set) and `thinking_display` (defaults to `summarized`, so reasoning stays visible). When thinking is on and no `max_tokens` is configured, a larger default output budget is used so thinking no longer truncates answers.
+- **Thinking-block prefix binding protection for Claude 5.x**: rnix detects when it rewrites the prompt prefix itself (compaction, context clearing, prompt changes, resume) and asks the API to drop the now-invalid thinking blocks, avoiding the `block is bound to a different conversation` error and silent reuse of stale reasoning. If the API still reports a mismatch, the process latches into a recovery mode (persisted across resume) and retries once. An optional strict mode (`thinking_binding: error`) turns silent staleness into an explicit error.
+- **Stop reasons for HTTP drivers**: Anthropic, OpenAI and Gemini drivers now report the provider's stop reason (`max_tokens`, `length`, `refusal`, …) per step, and abnormal stops emit an event — truncation is no longer invisible.
+- **Reasoning token counts**: the number of reasoning tokens reported by each provider is recorded per step and shown in the Dashboard inspector. Observation only — it is not added to token totals or cost.
+- **`max_tokens_field`** for the `openai` driver: choose `max_completion_tokens` for OpenAI reasoning models while compatible endpoints such as DeepSeek keep `max_tokens`.
+
+### Changed
+
+- **SDK upgrades**: `anthropic-sdk-go` v1.84 and `openai-go/v3` v3.111. Rate-limit responses (429/503/529) now bypass the SDKs' own retries so rnix's rate-limit handling (waiting, quota suspension) takes over immediately; server errors and network failures keep the SDKs' backoff retries.
+- **Error classification for OpenAI** now reads structured error fields and the response body (newer SDKs no longer include the body in the error text), and tolerates non-standard error payloads from proxies and compatible endpoints.
+- **DeepSeek defaults**: the default model moves to `deepseek-flash` (the previous default was retired) and the base URL follows the official documentation; HTTP 402 (insufficient balance) is classified as quota exhaustion.
+- **`rnix doctor`** now resolves environment variables from the project `.env` files exactly like a spawn does, instead of reporting keys that live only in `.env` as unset.
+
+### Fixed
+
+- **Anthropic tool use**: replayed tool calls were sent with their input encoded as a base64 string, so every second request of a tool-using conversation failed with HTTP 400. Found during live API verification.
+- **Duplicated reasoning on DeepSeek**: in thinking mode, tool-call turns had their reasoning copied into the visible message content, so the same reasoning was sent back three times per turn. Only reasoning-only final answers are backfilled now.
+- **Claude Code ≥2.1 compatibility**: the `claude-cli` driver's non-streaming path handles the event-array JSON output of newer Claude Code versions.
+
 ## [0.14.0] - 2026-08-09
 
 Theme: **Rate-Limit Resilience, Token Cost Accounting & Unified OpenAI Driver (Epics 73–76)** — processes now survive provider rate limits: they suspend instead of dying on exhausted quota windows and resume automatically when the window resets, and per-provider concurrency caps stop retries from amplifying into thundering herds. Token spend is tracked per request and across each process's lifetime, and all OpenAI-compatible endpoints are served by a single unified driver.
