@@ -272,17 +272,19 @@ func TestATDD_79_5b_CrossModelRebuildsTurn(t *testing.T) {
 	}
 }
 
-// Reasoning items without encrypted_content are not echoed (nothing to
-// resolve the rs_ id against under store:false).
-func TestATDD_79_5b_SkipUnencryptedReasoning(t *testing.T) {
+// A reasoning item without encrypted_content cannot be resolved under
+// store:false; echoing the following call with its fc_ id would leave it
+// unpaired, so the whole turn is rebuilt.
+func TestATDD_79_5b_UnencryptedReasoningRebuildsTurn(t *testing.T) {
 	plain := `{"type":"reasoning","id":"rs_plain","summary":[]}`
 	_, items := inputNoModel(LLMRequest{Messages: []Message{
 		{Role: "assistant", ReasoningBlocks: archived(plain, b5CallA),
 			ToolCalls: []ToolCall{{ID: "call_a", Name: "Read", Input: map[string]any{"path": "a.go"}}}},
 	}})
 	b, _ := json.Marshal(responses.ResponseNewParams{Input: responses.ResponseNewParamsInputUnion{OfInputItemList: items}})
-	if strings.Contains(string(b), "rs_plain") || !strings.Contains(string(b), b5CallA) {
-		t.Errorf("unencrypted reasoning must be skipped, the call kept: %s", b)
+	s := string(b)
+	if strings.Contains(s, "rs_plain") || strings.Contains(s, "fc_a") || !strings.Contains(s, `"call_id":"call_a"`) {
+		t.Errorf("unencrypted reasoning must rebuild the turn without archived ids: %s", s)
 	}
 }
 

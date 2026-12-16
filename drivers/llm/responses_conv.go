@@ -100,8 +100,10 @@ func hasResponsesItems(m Message) bool {
 // reason). Requested model names are compared, not the response's dated
 // snapshot name.
 //
-// Reasoning items without encrypted_content are skipped: under store:false
-// the server keeps nothing to resolve an rs_ id against.
+// A reasoning item without encrypted_content also refuses the archive: under
+// store:false the server keeps nothing to resolve its rs_ id against, and
+// skipping only that item would still echo the following function_call with
+// its archived fc_ id, unpaired.
 func replayResponsesItems(m Message, model string) (responses.ResponseInputParam, bool) {
 	byID := make(map[string]ToolCall, len(m.ToolCalls))
 	for _, tc := range m.ToolCalls {
@@ -133,6 +135,9 @@ func replayResponsesItems(m Message, model string) (responses.ResponseInputParam
 				return nil, false
 			}
 		}
+		if it.Type == "reasoning" && it.EncryptedContent == "" {
+			return nil, false
+		}
 		it.raw = rb.Data
 		archive = append(archive, it)
 	}
@@ -140,9 +145,6 @@ func replayResponsesItems(m Message, model string) (responses.ResponseInputParam
 	var items responses.ResponseInputParam
 	for _, it := range archive {
 		if responsesReplaySkipTypes[it.Type] {
-			continue
-		}
-		if it.Type == "reasoning" && it.EncryptedContent == "" {
 			continue
 		}
 		raw := it.raw
