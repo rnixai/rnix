@@ -35,6 +35,15 @@ var (
 // sets on a process latched after ErrThinkingBindingMismatch (Story 79.3).
 const ThinkingBindingDropBlock = "drop_block"
 
+// ThinkingBindingPrefixRewritten is the LLMRequest.ThinkingBinding value the
+// kernel sets after IT rewrote the request prefix of a process whose history
+// holds signed thinking blocks (Story 79.7). Unlike the 79.3 latch it is a
+// request, not an order: a driver honours it only where it is free — the
+// anthropic driver turns it into drop_block on an endpoint with binding
+// controls and adaptive thinking, and otherwise leaves the request untouched
+// (never the manual strip-all fallback the latch uses).
+const ThinkingBindingPrefixRewritten = "prefix_rewritten"
+
 // Rate-limit trichotomy sentinels (Story 73.1 / AC2). They form the stable
 // errors.Is judgement surface; the structured payload that carries wait
 // durations lives in *RateLimitError (ratelimit.go).

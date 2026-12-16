@@ -247,7 +247,7 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 
 ### Claude 思考块前缀绑定防护 (Story 79.3)
 
-Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。根治方案（改为只追加）是 Story 79.7，本节只负责检测和恢复：
+Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。79.3 负责报错后的被动恢复（下列各条），79.7 负责内核自己改写前缀时的主动处理（见本节末尾）：
 
 - **闩锁**：anthropic 驱动把这个 400 识别为 `ErrThinkingBindingMismatch`，只匹配上面那一句（官方要求，其余措辞会变），并且排在 context/token 子串判断之前。
   - 内核收到后置 `proc.ThinkingBindingDrop`（`kernel/thinking_binding.go`），从此每个请求都带 `LLMRequest.ThinkingBinding = "drop_block"`，然后重发一次。这次重发**不占用**瞬时重试和限流重试的预算。
@@ -263,6 +263,28 @@ Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `si
   - 闩锁置位时发 `ThinkingBinding` 事件（`action: drop_block_latched`，`source: reason|compact`），并记日志；`ProcInfoWire.thinking_binding_drop` 上 wire。
   - 发了 beta 头的响应里，`input_transformations` 中 `prefix_binding_mismatch` 的条目数会上报为 `LLMResponse.ThinkingDropped`，内核发 `ThinkingBinding`（`action: dropped`, `count`）。
 - 默认（未配置且没发生 mismatch）时，请求和基线逐字节一致；DeepSeek `/anthropic` 不受影响，它不做签名校验。
+
+**主动检测（Story 79.7）**：内核**检测**自己对前缀的改写，不是等 API 报错。
+
+- **检测**：`kernel/prefix_rewrite.go` 在 reasonStep 组装请求时记录指纹，包括 system、tools 和每条消息的哈希。只要本次请求不是「上次请求 + 追加」，就判定为改写。
+  - 指纹从第一个请求就开始记录。
+  - 只有历史里存在**带签名的 Anthropic 思考块**（签名非空的 `thinking`，或 `redacted_thinking`）时才会置标志。
+  - 进程实例的第一个请求如果历史里已经有签名块（resume / fork），一律视为改写。resume 会重建 system prompt，内存里的基线也没了，所以 `PrefixRewritten` **不落盘**，三条 resume 路径自动覆盖。
+- 🔴 **不复用 79.3 闩锁**：置的是另一个标志 `proc.PrefixRewritten`，发的是另一个值 `ThinkingBinding = "prefix_rewritten"`。79.3 闩锁只用于 API 真正报出 mismatch 的情况，因为它在非 adaptive 模式下会全剥思考块，主动置位会让从不 mismatch 的配置（`thinking_budget`、`omit`）白白丢失思考。
+- 🔴 **由驱动决定是否生效**：anthropic 驱动只在 ①端点支持 binding 控制（未配 base_url 且 `ANTHROPIC_BASE_URL` 也为空，或 host 是 `api.anthropic.com`，或显式配了 `thinking_binding: error`）**且** ②解析后的思考模式是 `adaptive` 时，才把它变成 beta 头加 `drop_block`。其他情况请求**逐字节不变**：
+  - 不全剥；
+  - 思考模式未设置时也不替用户打开思考；
+  - 兼容端点（DeepSeek `/anthropic`、代理）不认识这个 beta，手工全剥又会触发 DeepSeek 的「thinking must be passed back」400，所以只能什么都不做，仍由 79.3 被动恢复兜底。
+- **compact 请求**：用的是另一套 system prompt，并且不带 tools。历史里有签名块时直接带上 `prefix_rewritten`（`compactThinkingBinding`）。**不置**进程标志，也不改 compact 快照里的 ReasoningBlocks。
+- 🔴 **生效范围**（`TestATDD_79_7_SpawnEffortScope` 钉住）：
+  - reasonStep 请求需要**任一级** effort（providers.yaml、agent.yaml、`--effort`），或者 `thinking_mode: adaptive`。
+  - compact 请求不带 `ReasoningEffort`，所以只认 **provider 级**配置（providers.yaml 的 effort / thinking_mode）。
+  - effort 和 thinking_mode 都不配是 rnix 的默认配置，此时 Claude 5.x 默认会思考，但主动路径**什么都不做**，只剩 79.3 被动兜底。
+  - 不改的理由：给 compact 发 effort 会改变它的耗时，有触发 71.4 闩锁的风险；把「未设置」当 adaptive，前提是当前模型就是产出这些块的模型，内核证明不了。
+- **可观测**：`ThinkingBinding` 事件，`action: prefix_rewritten`，`kind` 取 `system`、`tools`、`messages` 或 `resume`。⚠️ 这个事件只表示**内核检测到了改写**，不表示 `drop_block` 已经发出，发不发由驱动按上面的门控决定。指纹也覆盖 VFS 层并入 SystemPrompt 的 skill 正文。resume 确实会改写前缀：假服务器在 resume 后收到了失效块。
+- **测试裁判**：`kernel/atdd_79_7_prefix_rewrite_test.go` 的假服务器**按线上字节自行执行绑定校验**（哈希前去掉 `cache_control`，因为断点每步都会移动），不拿内核指纹验证内核指纹。
+- **未核实**：「`drop_block` 只丢弃失配的块、匹配的块保留」没有找到官方逐字说明，是根据 `input_transformations` 逐块上报推断的。
+- **不做「只追加」改造**：backpressure / loaded_skills 移出 system、工具变更改走 system 消息（官方推荐做法）、恢复 `role:system` 消息，都已登记 deferred-work。
 
 ### 工具 Input/Result 权威回填与 flush 时序 (Story 40-4 / 62-5)
 

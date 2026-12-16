@@ -254,3 +254,13 @@ providers:
 - DeepSeek Anthropic 兼容字段: https://api-docs.deepseek.com/guides/anthropic_api
 - Gemini Thinking: https://ai.google.dev/gemini-api/docs/thinking
 - Codex config: https://developers.openai.com/codex/config-advanced
+
+## 与 Claude 思考块前缀绑定的关系（Story 79.7）
+
+Claude 5.x 的思考块绑定了产出时的前缀。rnix 自己改写前缀之后（compact、上下文擦除、specialize、resume 等），只有在下面的条件下，内核才能主动让 API 丢弃失效的思考块：
+
+- 对话步骤（reasonStep）：任一级设置了 `reasoning_effort`（providers.yaml、agent.yaml、`--effort`），或者 providers.yaml 配了 `thinking_mode: adaptive`；
+- compact：只认 providers.yaml 中的 `reasoning_effort` / `thinking_mode`；
+- 端点必须是官方 API，或者配了 `thinking_binding: error`。
+
+都不满足时，仍由 Story 79.3 的被动恢复兜底：收到 400 后置闩锁并重发一次。如果用的是 Claude 5.x，并且想避免 5.5 系列静默消费失效推理，建议在 providers.yaml 里设置 `reasoning_effort`。

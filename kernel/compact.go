@@ -1003,7 +1003,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			// Story 79.3: compact sends a DIFFERENT system prompt, so on
 			// Claude 5.x every thinking block in messages fails the prefix
 			// check. Carry the process latch (and set it below on a mismatch).
-			ThinkingBinding: thinkingBindingFor(proc),
+			ThinkingBinding: compactThinkingBinding(proc, messages), // Story 79.7 D6
 			// No Tools — compact prompt explicitly prohibits tool use
 		}
 		reqJSON, err := json.Marshal(req)

@@ -177,8 +177,8 @@ DeepSeek Chat Completions 文档没有提到 assistant 消息上的 `reasoning` 
 | A1 / A2 / A4 | ✅ | Story 79.1 `c960671`：`thinking_mode` 透传；按 effort 推导 adaptive；`display` 默认 summarized；开思考时默认 32000 / 16000 |
 | X1 | ✅ | Story 79.2 `17a129d`：三个 HTTP 驱动原样上报停止原因，写入 `steps.jsonl`，异常时发 `StopReason` 事件（只观测，不改行为） |
 | X2 / O2 / O3（429 部分） | ✅ | Story 79.4：见下文 |
-| O3（`reasoning_tokens`） | 待办 | Story 79.6 |
-| A3 | ✅ 检测+恢复 / 根治待办 | Story 79.3：400 后为该进程置 drop_block 闩锁（跨 resume 保留），compact 路径同样恢复，可选 `thinking_binding: error` 严格模式。改为只追加的根治在 Story 79.7 |
+| O3（`reasoning_tokens`） | ✅ 单步 | Story 79.6 `a0b52ed`：OpenAI Chat / Responses / Anthropic / Gemini / codex-cli / claude-cli 的推理 token 数逐步写入 `steps.jsonl`，Meta lens 显示，只作观测、不并入合计。进程级累计未做；Gemini 口径与 claude-cli 是否转发未逐字核实（见 CLAUDE.md） |
+| A3 | ✅ 检测 + 主动 drop_block / 「只追加」改造未做 | Story 79.3 `81392dc`：400 后为该进程置 drop_block 闩锁（跨 resume 保留），compact 同样恢复，可选 `thinking_binding: error` 严格模式。Story 79.7：内核按请求指纹检测自身的前缀改写（含 resume），在支持 binding 控制的端点且思考为 adaptive 时主动发 drop_block，免去 400 往返，也避免 5.5 静默消费失效推理。生效范围与「只追加」改造的遗留见 CLAUDE.md 与 deferred-work |
 | O1 | ✅ | Story 79.5a `800cec2`：`driver: openai-responses`（无状态 `store:false`、流内错误映射、不完整流检测）；Story 79.5b：工具调用 + 推理项（含 `encrypted_content`）按原顺序原样回传 |
 
 **Story 79.4 实测发现**（已修复）：

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +41,10 @@ type AnthropicDriver struct {
 	thinkingMode      string
 	thinkingDisplay   string
 	thinkingBinding   string
+	// bindingControls: the endpoint understands the thinking-binding beta
+	// (Story 79.7 D4) — the official API, or an operator who opted into
+	// strict mode. Gates the proactive prefix_rewritten → drop_block path.
+	bindingControls bool
 }
 
 // Story 79.1 AC5: default max_tokens when a request carries thinking and no
@@ -81,6 +87,7 @@ type anthropicDriverConfig struct {
 	thinkingMode      string
 	thinkingDisplay   string
 	thinkingBinding   string
+	baseURL           string
 }
 
 func WithAnthropicModel(model string) AnthropicOption {
@@ -102,7 +109,23 @@ func WithAnthropicKey(key string) AnthropicOption {
 func WithAnthropicBaseURL(baseURL string) AnthropicOption {
 	return func(c *anthropicDriverConfig) {
 		c.sdkOpts = append(c.sdkOpts, option.WithBaseURL(baseURL))
+		c.baseURL = baseURL
 	}
+}
+
+// anthropicOfficialEndpoint reports whether baseURL (or, when empty, the
+// ANTHROPIC_BASE_URL the SDK falls back to) is the official API. Compatible
+// endpoints (DeepSeek /anthropic, proxies) do not understand the binding
+// beta, so the proactive path must leave their requests untouched.
+func anthropicOfficialEndpoint(baseURL string) bool {
+	if baseURL == "" {
+		baseURL = os.Getenv("ANTHROPIC_BASE_URL")
+	}
+	if baseURL == "" {
+		return true
+	}
+	u, err := url.Parse(baseURL)
+	return err == nil && u.Hostname() == "api.anthropic.com"
 }
 
 // WithAnthropicHTTPClient sets a custom HTTP client (useful for testing).
@@ -205,6 +228,7 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 		thinkingMode:      cfg.thinkingMode,
 		thinkingDisplay:   cfg.thinkingDisplay,
 		thinkingBinding:   cfg.thinkingBinding,
+		bindingControls:   cfg.thinkingBinding != "" || anthropicOfficialEndpoint(cfg.baseURL),
 	}
 }
 
@@ -407,8 +431,22 @@ func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, stream
 		// it is only ever set after the real Anthropic prefix-check 400.
 		binding = ""
 	}
-	if req.ThinkingBinding != "" {
-		binding = req.ThinkingBinding
+	reqBinding := req.ThinkingBinding
+	if reqBinding == ThinkingBindingPrefixRewritten {
+		// Story 79.7: the kernel rewrote this process's prefix. Drop the
+		// now-invalid blocks only where that is free: an endpoint with
+		// binding controls AND adaptive thinking already chosen by config.
+		// Anything else keeps the request byte-identical — no strip-all (that
+		// would discard all preserved thinking on configs that never
+		// mismatch), and no turning thinking on for an unset mode.
+		if d.bindingControls && mode == "adaptive" && d.thinkingMode != anthropicThinkingModeOmit {
+			reqBinding = ThinkingBindingDropBlock
+		} else {
+			reqBinding = ""
+		}
+	}
+	if reqBinding != "" {
+		binding = reqBinding
 	}
 	bindable := mode == "" || mode == "adaptive"
 	if binding != "" && mode == "" {

@@ -308,6 +308,17 @@ type Process struct {
 	// Do not "align" it with CompactLatched. mu protected.
 	ThinkingBindingDrop bool
 
+	// PrefixRewritten: Story 79.7 — the kernel itself rewrote the request
+	// prefix (system / tools / earlier messages) of a process whose history
+	// holds signed thinking blocks. Requests then carry the soft
+	// "prefix_rewritten" hint (the driver decides whether drop_block is free).
+	// Deliberately NOT persisted: a resumed process re-derives it on its first
+	// request (D8). mu protected.
+	PrefixRewritten bool
+	// lastPrefix is the fingerprint of the previous reasonStep request. Only
+	// the reasonStep goroutine touches it.
+	lastPrefix *prefixFingerprint
+
 	// Resume notification (Story 44.2) — mu protected. resumedCh is closed by
 	// Unsuspend() so a parked script-runner ScriptExecutor (waiting at a
 	// statement boundary) wakes up. Each Suspend cycle hands out a fresh chan:
@@ -472,6 +483,13 @@ func (p *Process) SetThinkingBindingDrop(v bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ThinkingBindingDrop = v
+}
+
+// GetPrefixRewritten reports the Story 79.7 prefix-rewrite flag (thread-safe).
+func (p *Process) GetPrefixRewritten() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.PrefixRewritten
 }
 
 // SetCompactLatched updates the compact latch (thread-safe). Story 71.4.

@@ -21,6 +21,9 @@ func thinkingBindingFor(proc *Process) string {
 	if proc.GetThinkingBindingDrop() {
 		return llm.ThinkingBindingDropBlock
 	}
+	if proc.GetPrefixRewritten() { // Story 79.7
+		return llm.ThinkingBindingPrefixRewritten
+	}
 	return ""
 }
 

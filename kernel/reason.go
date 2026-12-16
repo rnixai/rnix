@@ -752,6 +752,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		}
 		proc.mu.Unlock()
 
+		// Story 79.7: detect the kernel's own prefix rewrites before the
+		// binding hint is read below.
+		k.observePrefix(proc, step, sysPrompt, skillList, proc.nativeToolDefs, promptResult.Messages)
 		req := llmRequest{
 			Intent:          proc.Intent,
 			SystemPrompt:    sysPrompt,
