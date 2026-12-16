@@ -89,6 +89,17 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	// ----- global checks -----
 	report.Global = append(report.Global, checkGlobalConfig()...)
 
+	// Resolve env like a real spawn does: project .env files first, then the
+	// process environment (ipc/server_spawn.go → config.LoadDotenvDir +
+	// NewEnvLookup). Without this a key that lives only in .env made doctor
+	// report "not set" although spawns could use it.
+	lookup, envCheck := loadDoctorEnv()
+	if envCheck != nil {
+		report.Global = append(report.Global, *envCheck)
+	}
+	doctorGetenv = lookup
+	defer func() { doctorGetenv = os.Getenv }()
+
 	// Load providers (mirror main.go path)
 	providersCfg, cfgCheck := loadProvidersForDoctor()
 	if cfgCheck != nil {
@@ -124,6 +135,43 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 		exitCode = 2
 	}
 	return nil
+}
+
+// doctorGetenv resolves environment variables for the auth checks and the
+// hello probe. runDoctor points it at the project .env lookup; it defaults to
+// os.Getenv so unit tests of the individual checks keep their behaviour.
+var doctorGetenv = os.Getenv
+
+// loadDoctorEnv loads the project's .env files (.env → .env.local →
+// .env.{RNIX_ENV} → .env.{RNIX_ENV}.local), exactly as a spawn does, and
+// returns the lookup plus an informational check. Values are never reported.
+func loadDoctorEnv() (func(string) string, *doctorCheck) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return os.Getenv, nil
+	}
+	proj, _ := config.ProjectDir(cwd)
+	if proj == "" {
+		return os.Getenv, nil
+	}
+	vars, err := config.LoadDotenvDir(proj, os.Getenv("RNIX_ENV"))
+	if err != nil {
+		return os.Getenv, &doctorCheck{
+			Code:    "dotenv_load_failed",
+			Level:   checkWarn,
+			Message: "cannot load project .env files (spawns will fail the same way)",
+			Detail:  err.Error(),
+		}
+	}
+	if len(vars) == 0 {
+		return os.Getenv, nil
+	}
+	return config.NewEnvLookup(vars), &doctorCheck{
+		Code:    "dotenv_loaded",
+		Level:   checkInfo,
+		Message: fmt.Sprintf("project .env files loaded (%d variable(s))", len(vars)),
+		Detail:  proj,
+	}
 }
 
 // checkGlobalConfig verifies the global rnix config directory exists and is
@@ -319,10 +367,10 @@ func checkProviderAuth(p llm.ProviderConfig) []doctorCheck {
 	var checks []doctorCheck
 	switch p.Driver {
 	case llm.DriverClaudeCLI:
-		bedrock := os.Getenv("CLAUDE_CODE_USE_BEDROCK") == "1" ||
-			strings.EqualFold(os.Getenv("CLAUDE_CODE_USE_BEDROCK"), "true") ||
-			os.Getenv("ANTHROPIC_BEDROCK_BASE_URL") != ""
-		hasAPIKey := os.Getenv("ANTHROPIC_API_KEY") != ""
+		bedrock := doctorGetenv("CLAUDE_CODE_USE_BEDROCK") == "1" ||
+			strings.EqualFold(doctorGetenv("CLAUDE_CODE_USE_BEDROCK"), "true") ||
+			doctorGetenv("ANTHROPIC_BEDROCK_BASE_URL") != ""
+		hasAPIKey := doctorGetenv("ANTHROPIC_API_KEY") != ""
 		switch {
 		case bedrock:
 			checks = append(checks, doctorCheck{
@@ -365,7 +413,7 @@ func checkProviderAuth(p llm.ProviderConfig) []doctorCheck {
 			})
 			break
 		}
-		if os.Getenv(envVar) == "" {
+		if doctorGetenv(envVar) == "" {
 			checks = append(checks, doctorCheck{
 				Code:    "auth_api_key_unset",
 				Level:   checkError,
@@ -400,7 +448,7 @@ func defaultAPIKeyEnvFor(d string) string {
 // runHelloProbe sends a minimal "Respond with hello." request through the
 // driver and reports whether it round-trips. Mirrors paperclip's hello probe.
 func runHelloProbe(ctx context.Context, p llm.ProviderConfig) doctorCheck {
-	driver, err := llm.CreateDriver(p)
+	driver, err := llm.CreateDriverWithEnv(p, doctorGetenv)
 	if err != nil {
 		return doctorCheck{
 			Code:    "probe_driver_build_failed",
