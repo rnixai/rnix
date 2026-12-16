@@ -349,6 +349,7 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 		OutputTokens:             rec.OutputTokens,
 		CachedInputTokens:        rec.CachedInputTokens,
 		CacheCreationInputTokens: rec.CacheCreationInputTokens,
+		ReasoningTokens:          rec.ReasoningTokens,
 		ToolCalls:                toolCallRecordsToWire(rec.ToolCalls),
 		Provider:                 providerName,
 		DriverType:               s.driverTypeForProvider(providerName),

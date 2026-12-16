@@ -216,7 +216,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 
 	var content strings.Builder
 	var reasoning strings.Builder
-	var tokens, inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens int
+	var tokens, inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens, reasoningTokens int
 	var costUSD float64
 	var stopReason string
 	var thinkingDropped int
@@ -301,6 +301,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 					"output_tokens":               evt.OutputTokens,
 					"cached_input_tokens":         evt.CachedInputTokens,
 					"cache_creation_input_tokens": evt.CacheCreationInputTokens,
+					"reasoning_tokens":            evt.ReasoningTokens,
 				}
 				maps.Copy(evtData, evt.Data)
 				f.onEvent(evtData)
@@ -317,6 +318,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 			outputTokens = evt.OutputTokens
 			cachedInputTokens = evt.CachedInputTokens
 			cacheCreationInputTokens = evt.CacheCreationInputTokens
+			reasoningTokens = evt.ReasoningTokens
 			costUSD = evt.CostUSD
 			stopReason = evt.StopReason
 			thinkingDropped = evt.ThinkingDropped
@@ -389,6 +391,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		OutputTokens:             outputTokens,
 		CachedInputTokens:        cachedInputTokens,
 		CacheCreationInputTokens: cacheCreationInputTokens,
+		ReasoningTokens:          reasoningTokens,
 		CostUSD:                  costUSD,
 		StopReason:               stopReason,
 		ThinkingDropped:          thinkingDropped,

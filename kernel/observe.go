@@ -210,6 +210,7 @@ func (k *KernelImpl) writeStepRecord(proc *Process, step int, promptResult *rnix
 		rec.OutputTokens = resp.OutputTokens
 		rec.CachedInputTokens = resp.CachedInputTokens
 		rec.CacheCreationInputTokens = resp.CacheCreationInputTokens
+		rec.ReasoningTokens = resp.ReasoningTokens
 		rec.StopReason = resp.StopReason
 	}
 

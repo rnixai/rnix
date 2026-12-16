@@ -1332,8 +1332,10 @@ type GetStepDetailResponse struct {
 	// CacheCreationInputTokens mirrors StepRecord (Story 74.1). No ipc/wire
 	// mirror (same situation as ListStepsResponse — TestWireDrift does not
 	// cover this struct).
-	CacheCreationInputTokens int                  `json:"cache_creation_input_tokens,omitempty"`
-	ToolCalls                []ToolCallDetailWire `json:"tool_calls,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// ReasoningTokens mirrors StepRecord (Story 79.6); no ipc/wire mirror.
+	ReasoningTokens int                  `json:"reasoning_tokens,omitempty"`
+	ToolCalls       []ToolCallDetailWire `json:"tool_calls,omitempty"`
 	// Story 41.2 AC#3: step-level provider/driver info,used to compute cache
 	// hit rate with correct driver-specific formula (Anthropic vs OpenAI 语义)。
 	// wire-backward compatible · 旧 daemon 不填这两字段时 dashboard 走 fallback。

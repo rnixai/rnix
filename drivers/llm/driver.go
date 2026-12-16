@@ -209,9 +209,16 @@ type LLMResponse struct {
 	// CacheCreationInputTokens counts tokens written to the provider's prompt
 	// cache by this request (cache writes). Story 74.1: carried through the
 	// whole step pipeline; drivers without a data source leave it at zero.
-	CacheCreationInputTokens int     `json:"cache_creation_input_tokens,omitempty"`
-	CostUSD                  float64 `json:"cost_usd,omitempty"`
-	StopReason               string  `json:"stop_reason,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// ReasoningTokens is the provider-reported reasoning/thinking token count
+	// (Story 79.6). Informational only: never folded into TokensUsed,
+	// OutputTokens or any cumulative counter. Semantics differ per provider —
+	// OpenAI / Anthropic / codex report it as a subset of OutputTokens, Gemini
+	// reports thoughts separately from candidates (not included in
+	// OutputTokens). Zero when the provider exposes no such count.
+	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
+	CostUSD         float64 `json:"cost_usd,omitempty"`
+	StopReason      string  `json:"stop_reason,omitempty"`
 	// ThinkingDropped counts input_transformations entries with reason
 	// prefix_binding_mismatch (only reported when the binding beta header was
 	// sent). Story 79.3.
@@ -240,6 +247,7 @@ type StreamEvent struct {
 	// CacheCreationInputTokens mirrors LLMResponse (Story 74.1): cache-write
 	// tokens of the round-trip. Zero when the provider exposes no such count.
 	CacheCreationInputTokens int              `json:"cache_creation_input_tokens,omitempty"`
+	ReasoningTokens          int              `json:"reasoning_tokens,omitempty"` // Story 79.6, mirrors LLMResponse
 	CostUSD                  float64          `json:"cost_usd,omitempty"`
 	StopReason               string           `json:"stop_reason,omitempty"`
 	ThinkingDropped          int              `json:"thinking_dropped,omitempty"` // Story 79.3, done event only

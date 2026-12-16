@@ -333,6 +333,9 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 		out.InputTokens = int(resp.UsageMetadata.PromptTokenCount)
 		out.OutputTokens = int(resp.UsageMetadata.CandidatesTokenCount)
 		out.CachedInputTokens = int(resp.UsageMetadata.CachedContentTokenCount)
+		// Story 79.6: thoughts are reported separately from candidates and are
+		// NOT part of OutputTokens here (unlike OpenAI / Anthropic).
+		out.ReasoningTokens = int(resp.UsageMetadata.ThoughtsTokenCount)
 		out.TokensUsed = int(resp.UsageMetadata.TotalTokenCount)
 	}
 	// Story 79.2: read FinishReason BEFORE the Content == nil guard — safety
@@ -438,6 +441,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			inputTokens       int
 			outputTokens      int
 			cachedInputTokens int
+			reasoningTokens   int
 			totalTokens       int
 			toolCalls         []ToolCall
 			reasoningBlocks   []ReasoningBlock
@@ -469,6 +473,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 				inputTokens = int(resp.UsageMetadata.PromptTokenCount)
 				outputTokens = int(resp.UsageMetadata.CandidatesTokenCount)
 				cachedInputTokens = int(resp.UsageMetadata.CachedContentTokenCount)
+				reasoningTokens = int(resp.UsageMetadata.ThoughtsTokenCount)
 				totalTokens = int(resp.UsageMetadata.TotalTokenCount)
 			}
 
@@ -528,6 +533,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			InputTokens:       inputTokens,
 			OutputTokens:      outputTokens,
 			CachedInputTokens: cachedInputTokens,
+			ReasoningTokens:   reasoningTokens,
 			ToolCalls:         toolCalls,
 			ReasoningBlocks:   reasoningBlocks,
 			StopReason:        stopReason,

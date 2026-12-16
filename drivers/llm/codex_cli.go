@@ -154,6 +154,9 @@ type codexStreamEvent struct {
 		InputTokens       int `json:"input_tokens"`
 		CachedInputTokens int `json:"cached_input_tokens,omitempty"`
 		OutputTokens      int `json:"output_tokens"`
+		// Story 79.6: codex-rs exec_events.rs Usage.reasoning_output_tokens
+		// (subset of output_tokens). Absent in older CLIs → 0.
+		ReasoningOutputTokens int `json:"reasoning_output_tokens,omitempty"`
 	} `json:"usage,omitempty"`
 	Message string `json:"message,omitempty"` // error event message
 }
@@ -299,6 +302,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			inputTokens       int
 			outputTokens      int
 			cachedInputTokens int
+			reasoningTokens   int
 		}
 		var lastAgentMessage string
 		var sawTurnCompleted bool
@@ -475,6 +479,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 					lastUsage.inputTokens += evt.Usage.InputTokens
 					lastUsage.outputTokens += evt.Usage.OutputTokens
 					lastUsage.cachedInputTokens += evt.Usage.CachedInputTokens
+					lastUsage.reasoningTokens += evt.Usage.ReasoningOutputTokens
 					// Story 66.6: emit this turn's usage as a mid-stream delta
 					// (evt.Usage is per-turn — the `+=` accumulation above is the
 					// proof) so the kernel previews token growth during the long
@@ -491,6 +496,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 							InputTokens:       evt.Usage.InputTokens,
 							OutputTokens:      evt.Usage.OutputTokens,
 							CachedInputTokens: evt.Usage.CachedInputTokens,
+							ReasoningTokens:   evt.Usage.ReasoningOutputTokens,
 						}:
 						case <-ctx.Done():
 							return
@@ -539,6 +545,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			InputTokens:       lastUsage.inputTokens,
 			OutputTokens:      lastUsage.outputTokens,
 			CachedInputTokens: lastUsage.cachedInputTokens,
+			ReasoningTokens:   lastUsage.reasoningTokens,
 		}
 		if IsStreamTimeout(ctx) {
 			_ = cmd.Wait()

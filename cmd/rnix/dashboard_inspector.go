@@ -1711,7 +1711,7 @@ func (m dashboardModel) buildMetaLens(detail *ipc.GetStepDetailResponse) string 
 	//     "Request: 0 / Response: <total>" 误导问题仍存,但至少不再加重）。
 	b.WriteString(renderMetaSectionHeader("Tokens", headerWidth))
 	b.WriteString("\n")
-	hasSplit := detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.CachedInputTokens > 0 || detail.CacheCreationInputTokens > 0
+	hasSplit := detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.CachedInputTokens > 0 || detail.CacheCreationInputTokens > 0 || detail.ReasoningTokens > 0
 	switch {
 	case hasSplit:
 		b.WriteString(renderTokenLine("Input:", detail.InputTokens, ctxWindow, false))
@@ -1755,6 +1755,13 @@ func (m dashboardModel) buildMetaLens(detail *ipc.GetStepDetailResponse) string 
 		}
 		b.WriteString(renderTokenLine("Output:", detail.OutputTokens, ctxWindow, false))
 		b.WriteString("\n")
+		// Story 79.6: provider-reported reasoning tokens, only when > 0 (old
+		// rows and providers without a count show nothing). Informational:
+		// not part of the total below.
+		if detail.ReasoningTokens > 0 {
+			b.WriteString(renderTokenLine("Reasoning:", detail.ReasoningTokens, ctxWindow, false))
+			b.WriteString("\n")
+		}
 		total := detail.TokenCount
 		if total == 0 {
 			total = detail.InputTokens + detail.OutputTokens

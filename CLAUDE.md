@@ -315,6 +315,12 @@ The `input_tokens` field has driver-dependent semantics:
 
 See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branching.
 
+**推理 token 数**（Story 79.6）：`ReasoningTokens`（steps.jsonl / IPC 的 `reasoning_tokens`）是 provider 上报的原值，各家口径不同：
+- **OpenAI Chat / Responses / Anthropic / codex-cli**：是 output 的**子集**（`completion_tokens_details.reasoning_tokens`、`output_tokens_details.reasoning_tokens`、`output_tokens_details.thinking_tokens`、`reasoning_output_tokens`）。codex 已核实：codex-rs `codex-api/src/sse/responses.rs` 直接取 Responses 的 `output_tokens_details.reasoning_tokens`。
+- **Gemini**：`thoughtsTokenCount` 与 `candidatesTokenCount` 按**分开报**处理，`OutputTokens` 不含思考部分。依据：官方 thinking/tokens 文档（Interactions API）把 thought tokens 列为与 output 并列、可加和的独立桶，计费为「output + thinking」之和；generateContent 的这两个字段文档未逐字说明，属同源推断。
+- claude-cli 在 result 帧带 `output_tokens_details` 时读取。⚠️ **未核实** CLI 是否真的转发该字段（本机没有真实 claude-cli raw.jsonl 可查），不转发时恒为 0。cursor-cli、qwen-cli 没有数据源，恒为 0，不估算。
+- 🔴 只作观测，**不并入** `TokensUsed`、`OutputTokens` 或任何 `Cum*`，也不做「输出减推理」。目前只有单步数据（Meta lens 的 `Reasoning:` 行，>0 才显示），进程级累计未做。
+
 ## Reasoning Effort (Epic 55)
 
 `ProviderConfig.reasoning_effort` (`drivers/llm/config.go`) configures discrete reasoning strength — the离散等级语义 that OpenAI/Anthropic/Gemini newest models have converged on, replacing the legacy `thinking_budget(int)`. **透传语义（spec owner 决策 2026-06-14）**：rnix 原样下发该字符串，**不校验、不映射、不维护规范等级集**。SDK 的 effort 字段均为开放 `string` 类型且无运行时校验，因此 `xhigh`（OpenAI gpt-5.1-codex-max+）及厂商未来新增等级无需改代码即可透传——实现禁止 `switch`/枚举白名单。写错的值由底层 API/CLI 自行报错或降级。

@@ -32,6 +32,7 @@ type replayUsage struct {
 	OutputTokens             int `yaml:"output_tokens,omitempty"`
 	CachedInputTokens        int `yaml:"cached_input_tokens,omitempty"`
 	CacheCreationInputTokens int `yaml:"cache_creation_input_tokens,omitempty"`
+	ReasoningTokens          int `yaml:"reasoning_tokens,omitempty"` // Story 79.6
 }
 
 // replayResponse is one scripted LLM turn. At least one of Content /
@@ -341,6 +342,7 @@ func (d *ReplayDriver) stream(ctx context.Context, req LLMRequest) (<-chan Strea
 			OutputTokens:             llmResp.OutputTokens,
 			CachedInputTokens:        llmResp.CachedInputTokens,
 			CacheCreationInputTokens: llmResp.CacheCreationInputTokens,
+			ReasoningTokens:          llmResp.ReasoningTokens,
 			StopReason:               llmResp.StopReason,
 			ToolCalls:                llmResp.ToolCalls,
 		}
@@ -388,6 +390,7 @@ func responseToLLMResponse(r replayResponse) *LLMResponse {
 		resp.OutputTokens = r.Usage.OutputTokens
 		resp.CachedInputTokens = r.Usage.CachedInputTokens
 		resp.CacheCreationInputTokens = r.Usage.CacheCreationInputTokens
+		resp.ReasoningTokens = r.Usage.ReasoningTokens
 		resp.TokensUsed = r.Usage.InputTokens + r.Usage.OutputTokens
 	}
 	return resp

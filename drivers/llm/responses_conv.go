@@ -403,21 +403,22 @@ func convertResponsesResponse(r *responses.Response, model string) *LLMResponse 
 		ReasoningBlocks: responsesItemBlocks(r.Output, model),
 		StopReason:      responsesStopReason(r),
 	}
-	fillResponsesUsage(r, func(total, in, out, cached int) {
+	fillResponsesUsage(r, func(total, in, out, cached, reasoning int) {
 		resp.TokensUsed, resp.InputTokens, resp.OutputTokens, resp.CachedInputTokens = total, in, out, cached
+		resp.ReasoningTokens = reasoning
 	})
 	return resp
 }
 
-// fillResponsesUsage reads the usage block. output_tokens_details.
-// reasoning_tokens is parsed by the SDK but not yet carried into the kernel:
-// that pipeline is Story 79.6.
-func fillResponsesUsage(r *responses.Response, set func(total, in, out, cached int)) {
+// fillResponsesUsage reads the usage block, including output_tokens_details.
+// reasoning_tokens (a subset of output_tokens; Story 79.6).
+func fillResponsesUsage(r *responses.Response, set func(total, in, out, cached, reasoning int)) {
 	u := r.Usage
 	if u.TotalTokens == 0 && u.InputTokens == 0 && u.OutputTokens == 0 {
 		return
 	}
-	set(int(u.TotalTokens), int(u.InputTokens), int(u.OutputTokens), int(u.InputTokensDetails.CachedTokens))
+	set(int(u.TotalTokens), int(u.InputTokens), int(u.OutputTokens), int(u.InputTokensDetails.CachedTokens),
+		int(u.OutputTokensDetails.ReasoningTokens))
 }
 
 // responsesQuotaCodes are terminal billing / quota error codes (OpenAI error
@@ -527,8 +528,9 @@ func (s *responsesStream) finish(transportErr error, classify func(error) error)
 		// half-streamed argument delta is never handed out.
 		evt := StreamEvent{Type: "done", StopReason: responsesStopReason(s.terminal),
 			ToolCalls: responsesToolCalls(s.terminal), ReasoningBlocks: responsesItemBlocks(s.terminal.Output, s.model)}
-		fillResponsesUsage(s.terminal, func(total, in, out, cached int) {
+		fillResponsesUsage(s.terminal, func(total, in, out, cached, reasoning int) {
 			evt.TokensUsed, evt.InputTokens, evt.OutputTokens, evt.CachedInputTokens = total, in, out, cached
+			evt.ReasoningTokens = reasoning
 		})
 		return evt
 	}

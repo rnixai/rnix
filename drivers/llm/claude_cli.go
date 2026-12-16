@@ -241,10 +241,11 @@ type claudeCliResponse struct {
 	StopReason   string  `json:"stop_reason,omitempty"`
 	TotalCostUSD float64 `json:"total_cost_usd,omitempty"`
 	Usage        struct {
-		InputTokens              int `json:"input_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		OutputTokens             int `json:"output_tokens"`
+		InputTokens              int                     `json:"input_tokens"`
+		CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
+		OutputTokens             int                     `json:"output_tokens"`
+		OutputTokensDetails      claudeOutputTokenDetail `json:"output_tokens_details,omitzero"`
 	} `json:"usage,omitzero"`
 	CostUSD      float64 `json:"cost_usd"`
 	DurationMS   int     `json:"duration_ms"`
@@ -252,6 +253,12 @@ type claudeCliResponse struct {
 	SessionID    string  `json:"session_id"`
 	InputTokens  int     `json:"input_tokens"`
 	OutputTokens int     `json:"output_tokens"`
+}
+
+// claudeOutputTokenDetail is Anthropic wire usage.output_tokens_details
+// (Story 79.6). Absent in CLIs that do not forward it → 0, never estimated.
+type claudeOutputTokenDetail struct {
+	ThinkingTokens int `json:"thinking_tokens"`
 }
 
 // mergeClaudeUsage returns the effective token / cost values, preferring the
@@ -392,6 +399,7 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 			OutputTokens:             output,
 			CachedInputTokens:        cached,
 			CacheCreationInputTokens: creation,
+			ReasoningTokens:          cliResp.Usage.OutputTokensDetails.ThinkingTokens,
 			CostUSD:                  cost,
 			StopReason:               cliResp.StopReason,
 		}, nil
@@ -439,10 +447,11 @@ type claudeStreamEvent struct {
 	StopReason   string          `json:"stop_reason,omitempty"`
 	TotalCostUSD float64         `json:"total_cost_usd,omitempty"`
 	Usage        struct {
-		InputTokens              int `json:"input_tokens"`
-		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		OutputTokens             int `json:"output_tokens"`
+		InputTokens              int                     `json:"input_tokens"`
+		CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
+		OutputTokens             int                     `json:"output_tokens"`
+		OutputTokensDetails      claudeOutputTokenDetail `json:"output_tokens_details,omitzero"`
 	} `json:"usage,omitzero"`
 	CostUSD      float64 `json:"cost_usd,omitempty"`
 	DurationMS   int     `json:"duration_ms,omitempty"`
@@ -708,6 +717,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					OutputTokens:             output,
 					CachedInputTokens:        cached,
 					CacheCreationInputTokens: creation,
+					ReasoningTokens:          evt.Usage.OutputTokensDetails.ThinkingTokens,
 					CostUSD:                  cost,
 					StopReason:               evt.StopReason,
 				}

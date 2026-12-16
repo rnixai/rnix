@@ -80,10 +80,13 @@ type llmResponse struct {
 	// CacheCreationInputTokens mirrors drivers/llm.LLMResponse (Story 74.1).
 	// JSON tag MUST match (cache_creation_input_tokens) or the field is
 	// silently dropped across the VFS boundary.
-	CacheCreationInputTokens int              `json:"cache_creation_input_tokens,omitempty"`
-	ToolCalls                []llmToolCall    `json:"tool_calls,omitempty"`
-	ReasoningBlocks          []reasoningBlock `json:"reasoning_blocks,omitempty"`
-	CostUSD                  float64          `json:"cost_usd,omitempty"`
-	StopReason               string           `json:"stop_reason,omitempty"`
-	ThinkingDropped          int              `json:"thinking_dropped,omitempty"` // Story 79.3
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// ReasoningTokens mirrors drivers/llm.LLMResponse (Story 79.6); the JSON
+	// tag MUST match (reasoning_tokens) for the same reason as above.
+	ReasoningTokens int              `json:"reasoning_tokens,omitempty"`
+	ToolCalls       []llmToolCall    `json:"tool_calls,omitempty"`
+	ReasoningBlocks []reasoningBlock `json:"reasoning_blocks,omitempty"`
+	CostUSD         float64          `json:"cost_usd,omitempty"`
+	StopReason      string           `json:"stop_reason,omitempty"`
+	ThinkingDropped int              `json:"thinking_dropped,omitempty"` // Story 79.3
 }

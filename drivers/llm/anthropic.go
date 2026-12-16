@@ -572,6 +572,7 @@ func (d *AnthropicDriver) convertMessage(msg *anthropic.Message) *LLMResponse {
 		OutputTokens:             int(msg.Usage.OutputTokens),
 		CachedInputTokens:        int(msg.Usage.CacheReadInputTokens),
 		CacheCreationInputTokens: int(msg.Usage.CacheCreationInputTokens),
+		ReasoningTokens:          int(msg.Usage.OutputTokensDetails.ThinkingTokens), // Story 79.6
 		TokensUsed:               int(msg.Usage.InputTokens + msg.Usage.OutputTokens),
 		StopReason:               string(msg.StopReason), // Story 79.2, verbatim
 		ThinkingDropped:          countPrefixBindingDrops(msg.RawJSON()),
@@ -697,6 +698,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 			OutputTokens:             int(acc.Usage.OutputTokens),
 			CachedInputTokens:        int(acc.Usage.CacheReadInputTokens),
 			CacheCreationInputTokens: int(acc.Usage.CacheCreationInputTokens),
+			ReasoningTokens:          int(acc.Usage.OutputTokensDetails.ThinkingTokens), // Story 79.6
 			TokensUsed:               int(acc.Usage.InputTokens + acc.Usage.OutputTokens),
 			StopReason:               string(acc.StopReason), // Story 79.2, verbatim
 			ThinkingDropped:          thinkingDropped,

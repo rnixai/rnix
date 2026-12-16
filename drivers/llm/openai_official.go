@@ -392,6 +392,7 @@ func (d *OpenAIDriver) convertCompletion(c *openai.ChatCompletion) *LLMResponse 
 		InputTokens:       int(c.Usage.PromptTokens),
 		OutputTokens:      int(c.Usage.CompletionTokens),
 		CachedInputTokens: int(c.Usage.PromptTokensDetails.CachedTokens),
+		ReasoningTokens:   int(c.Usage.CompletionTokensDetails.ReasoningTokens), // Story 79.6
 	}
 	if len(c.Choices) > 0 {
 		// Story 79.2: provider value verbatim (OpenAI stop/length/tool_calls/
@@ -538,6 +539,7 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			evt.InputTokens = int(acc.Usage.PromptTokens)
 			evt.OutputTokens = int(acc.Usage.CompletionTokens)
 			evt.CachedInputTokens = int(acc.Usage.PromptTokensDetails.CachedTokens)
+			evt.ReasoningTokens = int(acc.Usage.CompletionTokensDetails.ReasoningTokens) // Story 79.6
 		}
 		if len(acc.Choices) > 0 {
 			evt.ToolCalls = convertSDKToolCalls(acc.Choices[0].Message.ToolCalls)

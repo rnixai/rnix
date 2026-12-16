@@ -39,6 +39,11 @@ type StepRecord struct {
 	// CacheCreationInputTokens counts prompt-cache write tokens for the step
 	// (Story 74.1). omitempty → old rows/files decode as 0 (NFR5).
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// ReasoningTokens is the provider-reported reasoning/thinking token count
+	// for the step (Story 79.6). Per-provider semantics: a subset of
+	// OutputTokens for OpenAI / Anthropic / codex, reported separately from
+	// OutputTokens for Gemini. omitempty → old rows decode as 0.
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 	// StopReason is the provider's stop/finish reason for the step, verbatim
 	// (Story 79.2). omitempty → old rows/files decode as "".
 	StopReason string           `json:"stop_reason,omitempty"`
