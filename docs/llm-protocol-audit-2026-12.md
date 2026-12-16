@@ -218,4 +218,7 @@ provider `ds`（项目级，`driver: openai`，`deepseek-flash`，`reasoning_eff
 | 推理 token（`completion_tokens_details.reasoning_tokens`）、停止原因、缓存命中落盘 | ✅ |
 | X3：工具调用轮把 reasoning 回填进 content | ❌→✅ 实测确认存在：同一段推理回传了三遍（`content` / `reasoning_content` / `reasoning`），模型会把它当成已对用户说过的话。改为只在**无工具调用**时回填（只有推理的最终回答仍回填，避免空答案），非流式与流式两处同改；复测 content 为空、API 正常 |
 
-仍未在真实端点验证：DeepSeek `/anthropic` 端点（是否返回思考内容、`display` 字段）。
+DeepSeek `/anthropic` 端点（curl 直连，`deepseek-flash`）：
+- `thinking: {type: adaptive, display: summarized}` + `output_config.effort`：✅ 接受，返回带 `signature` 的 thinking 块与正文，`usage.output_tokens_details.thinking_tokens` 有值。
+- `thinking: {type: enabled, budget_tokens}`：✅ 同样接受（与官方 Claude 4.7+ 拒绝 budget 不同）。
+- 未测 binding beta 头 / `block_binding`：79.7 的门控本就不对兼容端点发送。
