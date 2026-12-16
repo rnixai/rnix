@@ -189,3 +189,19 @@ DeepSeek Chat Completions 文档没有提到 assistant 消息上的 `reasoning` 
 - 两个 SDK 默认都会重试 2 次，openai-go 新版还会按 Retry-After 等待，和内核 Epic 73 的重试链叠加。现在 429/503/529 由中间件打上 `x-should-retry: false`，直接交给内核处理。5xx 和网络错误保留 SDK 的退避重试：compact、intent、fallback 这些调用点没有内核重试，内核的瞬时重试也是零延迟的。
 - openai-go v3.111 遇到 `{"error":"<字符串>"}` 等非对象的 `error` 会丢失 HTTP 状态码。已加中间件修正，raw capture 仍记录原始字节。
 - openai-go v3.111 默认用 `http.DefaultClient`，`RequestTimeout` 为 0，与 rnix 的 idle timer 不冲突（实读 `internal/requestconfig/requestconfig.go`）。
+
+## 真实端点联调（2026-12-16，Claude 官方 API）
+
+provider `claude-api`（`driver: anthropic`，`claude-sonnet-5-5`，effort medium / high）：
+
+| 项 | 结果 |
+|---|---|
+| 连通与鉴权（`rnix doctor --probe`） | ✅ |
+| adaptive thinking + `display: summarized` + `output_config.effort` 请求形态 | ✅ API 接受 |
+| 停止原因（`tool_use` / `end_turn`）落盘 | ✅ |
+| 推理 token（`output_tokens_details.thinking_tokens`）落盘 | ✅ |
+| 工具调用跨轮回传 | ❌→✅ 发现并修复缺陷：`tool_use.input` 被编码成 base64 字符串，工具循环第二个请求必 400（`0e7b239`，自驱动创建起即存在） |
+| 带签名的思考块跨轮回传 | ✅ API 接受 |
+| Story 79.7：resume 后主动 `drop_block` | ✅ beta 头被接受；API 报告丢弃 1 个 `prefix_binding_mismatch` 块，无 400；内核发 `prefix_rewritten` + `dropped` 事件 |
+
+仍未在真实端点验证：compact 请求的 `drop_block`、79.3 的 400 闩锁恢复（需要 Fable 5.2 才会稳定触发）、「`drop_block` 只丢失配块、保留匹配块」、OpenAI Responses 驱动、DeepSeek。

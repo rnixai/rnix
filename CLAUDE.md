@@ -281,7 +281,7 @@ Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `si
   - compact 请求不带 `ReasoningEffort`，所以只认 **provider 级**配置（providers.yaml 的 effort / thinking_mode）。
   - effort 和 thinking_mode 都不配是 rnix 的默认配置，此时 Claude 5.x 默认会思考，但主动路径**什么都不做**，只剩 79.3 被动兜底。
   - 不改的理由：给 compact 发 effort 会改变它的耗时，有触发 71.4 闩锁的风险；把「未设置」当 adaptive，前提是当前模型就是产出这些块的模型，内核证明不了。
-- **可观测**：`ThinkingBinding` 事件，`action: prefix_rewritten`，`kind` 取 `system`、`tools`、`messages` 或 `resume`。⚠️ 这个事件只表示**内核检测到了改写**，不表示 `drop_block` 已经发出，发不发由驱动按上面的门控决定。指纹也覆盖 VFS 层并入 SystemPrompt 的 skill 正文。resume 确实会改写前缀：假服务器在 resume 后收到了失效块。
+- **可观测**：`ThinkingBinding` 事件，`action: prefix_rewritten`，`kind` 取 `system`、`tools`、`messages` 或 `resume`。⚠️ 这个事件只表示**内核检测到了改写**，不表示 `drop_block` 已经发出，发不发由驱动按上面的门控决定。指纹也覆盖 VFS 层并入 SystemPrompt 的 skill 正文。resume 确实会改写前缀：假服务器在 resume 后收到了失效块；**真实 API 已证实**（2026-12-16，Sonnet 5.5，effort high）：resume 后首个请求带 beta 头与 `drop_block`，API 返回 `input_transformations: [{type: thinking_dropped, reason: prefix_binding_mismatch}]`，无 400。
 - **测试裁判**：`kernel/atdd_79_7_prefix_rewrite_test.go` 的假服务器**按线上字节自行执行绑定校验**（哈希前去掉 `cache_control`，因为断点每步都会移动），不拿内核指纹验证内核指纹。
 - **未核实**：「`drop_block` 只丢弃失配的块、匹配的块保留」没有找到官方逐字说明，是根据 `input_transformations` 逐块上报推断的。
 - **不做「只追加」改造**：backpressure / loaded_skills 移出 system、工具变更改走 system 消息（官方推荐做法）、恢复 `role:system` 消息，都已登记 deferred-work。
