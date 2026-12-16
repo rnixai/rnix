@@ -110,12 +110,14 @@ func drainStream(t *testing.T, ch <-chan StreamEvent) (content, reasoning string
 // Byte snapshot of the default request: store=false explicit, summary auto,
 // no include / truncation / previous_response_id.
 func TestATDD_79_5a_DefaultRequestSnapshot(t *testing.T) {
-	p := buildResponsesParams(LLMRequest{Intent: "hi"}, responsesOptions{Model: "gpt-5.5"})
+	p := buildResponsesParams(LLMRequest{Intent: "hi"}, responsesOptions{Model: "gpt-5.5"}, nil)
 	b, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"store":false,"input":[{"content":"hi","role":"user"}],"model":"gpt-5.5","reasoning":{"summary":"auto"}}`
+	// Story 79.5b: include reasoning.encrypted_content joined the default
+	// request (expected snapshot change).
+	want := `{"store":false,"include":["reasoning.encrypted_content"],"input":[{"content":"hi","role":"user"}],"model":"gpt-5.5","reasoning":{"summary":"auto"}}`
 	if string(b) != want {
 		t.Errorf("default request drifted:\n got %s\nwant %s", b, want)
 	}
@@ -149,7 +151,7 @@ func TestATDD_79_5a_RequestMapping(t *testing.T) {
 			t.Errorf("request missing %s:\n%s", want, body)
 		}
 	}
-	for _, banned := range []string{"previous_response_id", "truncation", "include", "max_tokens\"", "max_completion_tokens", "messages"} {
+	for _, banned := range []string{"previous_response_id", "truncation", "max_tokens\"", "max_completion_tokens", "messages"} {
 		if strings.Contains(body, banned) {
 			t.Errorf("request must not carry %s:\n%s", banned, body)
 		}
@@ -398,9 +400,9 @@ func TestATDD_79_5a_Registration(t *testing.T) {
 	if rd.Info().DriverType != DriverOpenAIResponses || rd.reasoningSummary != "off" {
 		t.Errorf("info=%+v summary=%q", rd.Info(), rd.reasoningSummary)
 	}
-	// Text-only in 79.5a: tool capability must not be declared early.
-	if _, isTool := drv.(ToolCallingDriver); isTool {
-		t.Error("79.5a must not implement ToolCallingDriver (79.5b)")
+	// Story 79.5b: tool capability is declared.
+	if _, isTool := drv.(ToolCallingDriver); !isTool {
+		t.Error("openai-responses must implement ToolCallingDriver since 79.5b")
 	}
 }
 
@@ -497,11 +499,11 @@ func TestATDD_79_5a_RateLimitCodeQuotaMessage(t *testing.T) {
 // When the history already opens with a system message, SystemPrompt is not
 // sent twice (mirrors the Chat Completions driver).
 func TestATDD_79_5a_SystemNotDuplicated(t *testing.T) {
-	instr, items := responsesInput(LLMRequest{SystemPrompt: "S", Messages: []Message{{Role: "system", Content: "S"}, {Role: "user", Content: "u"}}})
+	instr, items := inputNoModel(LLMRequest{SystemPrompt: "S", Messages: []Message{{Role: "system", Content: "S"}, {Role: "user", Content: "u"}}})
 	if instr != "" || len(items) != 2 {
 		t.Errorf("instructions=%q items=%d", instr, len(items))
 	}
-	instr, _ = responsesInput(LLMRequest{SystemPrompt: "S", Messages: []Message{{Role: "user", Content: "u"}}})
+	instr, _ = inputNoModel(LLMRequest{SystemPrompt: "S", Messages: []Message{{Role: "user", Content: "u"}}})
 	if instr != "S" {
 		t.Errorf("instructions=%q, want S", instr)
 	}

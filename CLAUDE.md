@@ -228,7 +228,7 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 - 🔴 **openai-go v3.111 遇到非对象的 `error` 会丢失状态码**：响应体为 `{"error":"..."}`、数字或数组时，`apierror.Error.UnmarshalJSON` 报错，SDK 直接返回 json 错误。代理和兼容端点会发这种形状。`openaiErrorBodyShim` 把这类值包成 `{"message": 原值}`。anthropic-sdk-go 的 `Error()` 仍带响应体，由 `TestATDD_79_4_Anthropic_ErrorKeepsBody` 锁住这个前提。
 - **`max_tokens_field`**（`providers.yaml`，仅 openai 驱动有效）：取值 `max_tokens`（默认）或 `max_completion_tokens`。直连 OpenAI 的推理模型用后者；DeepSeek 等兼容端点保持默认。这个字段决定的是 rnix 自己往哪个参数写值，所以由 `Validate` 校验取值，不透传；其他驱动配置了会记 warning 并忽略。
 
-### OpenAI Responses 驱动 (Story 79.5a)
+### OpenAI Responses 驱动 (Story 79.5a / 79.5b)
 
 `driver: openai-responses` 走 `POST /responses`，与 openai 驱动共用 client 构造（`newOpenAISDKClient`，中间件顺序同上一节）和 HTTP 错误分类（`classifyOpenAISDKError`）。
 
@@ -238,6 +238,12 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 - 🔴 **流没收到终态事件就结束 = `ErrStreamIncomplete`**（瞬时，允许重试），不能把已收到的部分文本当成功。官方：「Keep streamed text provisional until you receive `response.completed`」。
 - 推理摘要**不回填**到空的 Content（openai 驱动会回填，那是 DeepSeek 的 reasoning；Responses 的摘要不是答案）。
 - StopReason：`completed`，或 `incomplete_details.reason` 原值（`max_output_tokens` 等），内核 `classifyStopReason` 已收录。
+- **工具（79.5b）**：实现 `ToolCallingDriver`；工具一律显式 `strict:false`（rnix schema 不满足 strict 的「每层 additionalProperties:false + 全字段 required」）；`ToolCall.ID` 取 **`call_id`**，不是 item 的 `id`；工具调用以终态 response 的 output 为准（参数完整），不交出半截 delta。拒答（`refusal`）写进 Content。
+- 🔴 **推理项归档 = `ReasoningBlock{Type:"openai_item", Data: 该 output item 的原始 JSON}`**（spike D1 方案 A），每个 output item 一块、按原顺序，reasoning item 的摘要放 `Thinking`。官方要求「preserve every item … in their original order」，包括带 `phase` 的 message item，所以存的是**全部** item 而不只是 reasoning。三份 ReasoningBlock 结构、checkpoint、procInfo **零改动**即可往返；其他驱动按 Type 白名单取用，fallback 时天然不泄漏（`TestATDD_79_5b_FallbackNoLeak`）。**不要改成加字段**。
+- 🔴 **回放规则**：有 `openai_item` 的 assistant 轮按原顺序原样回放（`param.Override`），**不再**另发 Content（message item 里已有正文）；`function_call` 以内核的 `ToolCalls` 为准——参数变了才改写 `arguments`（`{}` 与 nil 视为相同，否则会无谓改写字节），归档里没有的追加末尾。不带 `encrypted_content` 的 reasoning item 不回放（`store:false` 下服务端无从解析 `rs_` id）。`responsesReplaySkipTypes` 是按类型排除的唯一开关，默认空。
+- 🔴 **以下两种情况整轮改走 Content + ToolCalls 重建，不回传任何归档 id 与加密推理**：①归档里有内核 ToolCalls 中不存在的调用（否则会留下后面没跟着调用的孤立推理项，API 会校验 reasoning/function_call 配对；目前 context/ 与 resume 路径并不改 ToolCalls，这是防线不是活路径）；②归档时请求的模型（记在该块的 `Signature`）与本次请求的模型不同（推理只在同一模型家族内可复用；Pi 同样在换模型时去掉 `fc_` id）。比较的是**请求的模型名**，不是响应里带日期的快照名。没有归档的轮（别家 provider / 旧会话）也走重建。
+- **token 估算**：`EstimateMessageTokens` 对 `openai_item` 不计 `Data`（原始 JSON 与正文/参数重复，且含不透明的 `encrypted_content`）；残差由 provider 上报的 `LastInputTokens` 兜底。
+- **不需要 79.3 式闩锁**：官方说明换模型家族或改写历史时，API 只是**静默丢弃**失效推理，不报错。代价是丢弃不可观测。
 
 ### Claude 思考块前缀绑定防护 (Story 79.3)
 
@@ -318,7 +324,7 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 | Driver | 机制 | 写入位置 | 已知取值 | 备注 |
 |--------|------|----------|----------|------|
 | `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 空=省略字段；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时不能调工具，直连 OpenAI 新模型请用 `openai-responses` |
-| `openai-responses` | API 参数 | `ResponseNewParams.Reasoning.Effort` | 同 openai | **Story 79.5a**：Responses API；`reasoning_summary` 默认 `auto`（不设则推理完全不可见），保留值 `off` 表示不发；79.5a 仅文本，工具与推理续轮见 79.5b |
+| `openai-responses` | API 参数 | `ResponseNewParams.Reasoning.Effort` | 同 openai | **Story 79.5a**：Responses API；`reasoning_summary` 默认 `auto`（不设则推理完全不可见），保留值 `off` 表示不发；支持工具与推理项跨轮回传（79.5b） |
 | `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/xhigh/max（小写） | **Story 79.1**：effort 与 thinking 类型独立；`thinking_mode`（透传到 `thinking.type`）留空时按三级推导：设了 effort → `adaptive`、设了 budget → `enabled`、都没设 → 不发；唯一保留值 `omit` 不透传，表示不发 thinking 字段，用于恢复「只发 effort」的旧请求形态；`thinking_display` 默认 `summarized`；`thinking_budget` 仅用于 extended thinking（Claude 4.5；4.7+ 返回 400；DeepSeek `/anthropic` 忽略）；开思考且未配 `max_tokens` 时默认 32000（流式）/ 16000（call） |
 | `gemini` | API 参数 | `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | **迁移**：level 与 `thinking_budget` **互斥**（Gemini 3 同传两者报错）；level 非空时不传 budget；budget 保留给 Gemini ≤2.5 |
 | `claude-cli` | CLI flag | `--effort <value>`（内置 args → effort → extraArgs） | 透传 | 旧版 CLI 不识别 `--effort` 会自行报错（见「Claude CLI Driver 兼容性约定」，MVP 不做 probe） |

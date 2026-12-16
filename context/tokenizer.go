@@ -101,7 +101,15 @@ func EstimateMessageTokens(msg Message) int {
 	for _, rb := range msg.ReasoningBlocks {
 		total += EstimateTokens(rb.Type)
 		total += EstimateTokens(rb.Thinking)
-		total += EstimateTokens(rb.Data)
+		// Story 79.5b: an "openai_item" block archives a raw Responses output
+		// item; its Data repeats Content / tool arguments already counted
+		// above and carries encrypted_content, an opaque credential (same
+		// treatment as Signature). Residual: encrypted reasoning does occupy
+		// context, which backpressure / compact see via the provider-reported
+		// LastInputTokens instead.
+		if rb.Type != "openai_item" {
+			total += EstimateTokens(rb.Data)
+		}
 	}
 
 	return total

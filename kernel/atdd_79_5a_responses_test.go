@@ -45,7 +45,7 @@ func TestATDD_79_5a_StreamFailedNeverTransient(t *testing.T) {
 	}
 }
 
-// End to end: the real OpenAIResponsesDriver (text-only, no ToolCallingDriver)
+// End to end: the real OpenAIResponsesDriver
 // behind the real VFS LLMFile, driven by a real reasonStep. The process must
 // exit cleanly on a plain-text answer.
 func TestATDD_79_5a_KernelEndToEnd(t *testing.T) {

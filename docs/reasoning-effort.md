@@ -231,11 +231,12 @@ providers:
     max_tokens: 32000         # 映射为 max_output_tokens
 ```
 
-- ⚠️ **当前阶段（79.5a）只支持纯文本**，工具调用和推理跨轮回传在 Story 79.5b。在那之前，需要工具的 agent 仍用 `openai` 驱动并把 effort 设为 `none`。
+- 支持工具调用（Story 79.5b），推理项按原顺序原样跨轮回传，开着 effort 也能用工具。工具一律以 `strict:false` 发送。
 - `reasoning_summary`：Responses 的推理默认**完全不可见**，所以默认发 `auto`。据官方文档摘要，最新模型使用摘要可能需要组织先完成验证（未核实原文）；遇到这类报错时设为 `off`。`auto` 会随**每个**请求发送，**非推理模型**（如 gpt-4.1 系列）可能因此 400（未经真机验证），用这类模型时请设为 `off`。其他驱动配置了会记 warning 并忽略。
-- 已知缺口：模型拒答（output 里的 `refusal` 内容）目前不会进入回复正文，表现为 `completed` 加空回复，计划在 79.5b 处理。
+- 模型拒答（`refusal`）的文本会作为回复正文返回。
 - `max_tokens_field` 对本驱动无效（Responses 只有 `max_output_tokens`），配置了会记 warning。
 - 请求固定带 `store:false`：rnix 自己保存完整历史，不需要也不应该让 OpenAI 保存。
+- 请求固定带 `include: ["reasoning.encrypted_content"]`（推理跨轮回传需要它；Pi 等无状态客户端同样始终发送）。⚠️ **非推理模型**（如 gpt-4.1 系列）可能因这个字段或 `reasoning.summary` 返回 400（未经真机验证），`reasoning_summary: off` 只能关掉后者。这类模型请继续用 `openai` 驱动（Chat Completions 对它们完整支持）。
 - DeepSeek 等兼容端点没有 Responses API，继续用 `openai` 驱动。
 
 ## 防回归红线

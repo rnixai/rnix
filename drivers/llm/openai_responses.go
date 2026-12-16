@@ -4,8 +4,7 @@ package llm
 //
 // Transport only: request shaping, response normalization and in-stream
 // error mapping live in responses_conv.go (shared with the planned Epic 78
-// subscription driver). This story is text-only: the driver deliberately
-// does NOT implement ToolCallingDriver yet (Story 79.5b).
+// subscription driver). Implements ToolCallingDriver since Story 79.5b.
 
 import (
 	"context"
@@ -97,11 +96,30 @@ func (d *OpenAIResponsesDriver) timeout(req LLMRequest) time.Duration {
 	return d.defaultTimeout
 }
 
+var _ ToolCallingDriver = (*OpenAIResponsesDriver)(nil)
+
 func (d *OpenAIResponsesDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse, error) {
+	return d.callInternal(ctx, req, nil)
+}
+
+func (d *OpenAIResponsesDriver) CallWithTools(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
+	return d.callInternal(ctx, req, tools)
+}
+
+func (d *OpenAIResponsesDriver) Stream(ctx context.Context, req LLMRequest) (<-chan StreamEvent, error) {
+	return d.streamInternal(ctx, req, nil)
+}
+
+func (d *OpenAIResponsesDriver) StreamWithTools(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
+	return d.streamInternal(ctx, req, tools)
+}
+
+func (d *OpenAIResponsesDriver) callInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.timeout(req))
 	defer cancel()
 
-	resp, err := d.client.Responses.New(ctx, buildResponsesParams(req, d.options(req)))
+	o := d.options(req)
+	resp, err := d.client.Responses.New(ctx, buildResponsesParams(req, o, tools))
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, NewLLMError(d.name, 0, ErrTimeout)
@@ -112,13 +130,14 @@ func (d *OpenAIResponsesDriver) Call(ctx context.Context, req LLMRequest) (*LLMR
 	if resp.Status == "failed" {
 		return nil, responsesStreamFailure(d.name, string(resp.Error.Code), resp.Error.Message)
 	}
-	return convertResponsesResponse(resp), nil
+	return convertResponsesResponse(resp, o.Model), nil
 }
 
-func (d *OpenAIResponsesDriver) Stream(ctx context.Context, req LLMRequest) (<-chan StreamEvent, error) {
+func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
 	// Timeout applies as an idle timeout on the SSE stream (see streamtimeout.go).
 	ctx, idle, cancel := NewIdleTimer(ctx, d.timeout(req))
-	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, d.options(req)))
+	o := d.options(req)
+	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, o, tools))
 
 	ch := make(chan StreamEvent, streamChanBuffer)
 	go func() {
@@ -126,7 +145,7 @@ func (d *OpenAIResponsesDriver) Stream(ctx context.Context, req LLMRequest) (<-c
 		defer cancel()
 		defer stream.Close()
 
-		st := &responsesStream{name: d.name}
+		st := &responsesStream{name: d.name, model: o.Model}
 		// Stop at the terminal event: a server that keeps the connection open
 		// after it must not stall the step until the idle timeout.
 		for !st.done() && stream.Next() {
