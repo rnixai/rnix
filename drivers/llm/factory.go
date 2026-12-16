@@ -37,6 +37,11 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			"max_tokens_field applies only to the openai driver",
 			cfg.Name, cfg.Driver, cfg.MaxTokensField)
 	}
+	if cfg.ThinkingBinding != "" && cfg.Driver != DriverAnthropic {
+		log.Printf("[llm] warning: provider %q (%s): thinking_binding=%q ignored — "+
+			"thinking_binding applies only to the anthropic driver",
+			cfg.Name, cfg.Driver, cfg.ThinkingBinding)
+	}
 	if (cfg.ThinkingMode != "" || cfg.ThinkingDisplay != "") && cfg.Driver != DriverAnthropic {
 		log.Printf("[llm] warning: provider %q (%s): thinking_mode=%q / thinking_display=%q ignored — "+
 			"they apply only to the anthropic driver",
@@ -221,6 +226,17 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		}
 		if cfg.ThinkingDisplay != "" {
 			opts = append(opts, WithAnthropicThinkingDisplay(cfg.ThinkingDisplay))
+		}
+		if cfg.ThinkingBinding != "" {
+			opts = append(opts, WithAnthropicThinkingBinding(cfg.ThinkingBinding))
+			switch cfg.ThinkingMode {
+			case "", "adaptive":
+			default:
+				// Story 79.3 AC4: block_binding is a 400 with thinking off or
+				// non-adaptive, so strict mode is skipped for this provider.
+				log.Printf("[llm] warning: provider %q: thinking_binding=%q has no effect with thinking_mode=%q "+
+					"(prefix_mismatch_behavior requires adaptive thinking)", cfg.Name, cfg.ThinkingBinding, cfg.ThinkingMode)
+			}
 		}
 		if cfg.ThinkingMode == "enabled" && cfg.ThinkingBudget <= 0 {
 			// Story 79.1 AC3: the API requires budget_tokens >= 1024 for type

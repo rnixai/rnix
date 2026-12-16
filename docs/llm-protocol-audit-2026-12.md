@@ -178,7 +178,7 @@ DeepSeek Chat Completions 文档没有提到 assistant 消息上的 `reasoning` 
 | X1 | ✅ | Story 79.2 `17a129d`：三个 HTTP 驱动原样上报停止原因，写入 `steps.jsonl`，异常时发 `StopReason` 事件（只观测，不改行为） |
 | X2 / O2 / O3（429 部分） | ✅ | Story 79.4：见下文 |
 | O3（`reasoning_tokens`） | 待办 | Story 79.6 |
-| A3 | 待办 | Story 79.3（依赖 79.4 的新 SDK 类型） |
+| A3 | ✅ 检测+恢复 / 根治待办 | Story 79.3：400 后为该进程置 drop_block 闩锁（跨 resume 保留），compact 路径同样恢复，可选 `thinking_binding: error` 严格模式。改为只追加的根治在 Story 79.7 |
 | O1 | 待办 | Story 79.5（Responses driver） |
 
 **Story 79.4 实测发现**（已修复）：

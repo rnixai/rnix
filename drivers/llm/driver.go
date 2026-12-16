@@ -173,7 +173,11 @@ type LLMRequest struct {
 	// (the value from ProviderConfig.ReasoningEffort). Passed through verbatim:
 	// no validation, mapping, or case normalization. See CLAUDE.md "Reasoning
 	// Effort". Mirrors Model's two-tier (instance default + per-request override).
-	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ThinkingBinding is set by the kernel to "drop_block" on a process that
+	// hit ErrThinkingBindingMismatch (Story 79.3). Per-request because one
+	// driver instance serves many processes. Anthropic driver only.
+	ThinkingBinding string    `json:"thinking_binding,omitempty"`
 	MaxTurns        int       `json:"max_turns,omitempty"`
 	TimeoutMs       int64     `json:"timeout_ms,omitempty"`
 	Messages        []Message `json:"messages,omitempty"`
@@ -205,10 +209,14 @@ type LLMResponse struct {
 	// CacheCreationInputTokens counts tokens written to the provider's prompt
 	// cache by this request (cache writes). Story 74.1: carried through the
 	// whole step pipeline; drivers without a data source leave it at zero.
-	CacheCreationInputTokens int        `json:"cache_creation_input_tokens,omitempty"`
-	CostUSD                  float64    `json:"cost_usd,omitempty"`
-	StopReason               string     `json:"stop_reason,omitempty"`
-	ToolCalls                []ToolCall `json:"tool_calls,omitempty"`
+	CacheCreationInputTokens int     `json:"cache_creation_input_tokens,omitempty"`
+	CostUSD                  float64 `json:"cost_usd,omitempty"`
+	StopReason               string  `json:"stop_reason,omitempty"`
+	// ThinkingDropped counts input_transformations entries with reason
+	// prefix_binding_mismatch (only reported when the binding beta header was
+	// sent). Story 79.3.
+	ThinkingDropped int        `json:"thinking_dropped,omitempty"`
+	ToolCalls       []ToolCall `json:"tool_calls,omitempty"`
 }
 
 // StreamEvent represents a single event in a streaming LLM response.
@@ -234,6 +242,7 @@ type StreamEvent struct {
 	CacheCreationInputTokens int              `json:"cache_creation_input_tokens,omitempty"`
 	CostUSD                  float64          `json:"cost_usd,omitempty"`
 	StopReason               string           `json:"stop_reason,omitempty"`
+	ThinkingDropped          int              `json:"thinking_dropped,omitempty"` // Story 79.3, done event only
 	ToolCalls                []ToolCall       `json:"tool_calls,omitempty"`
 	ReasoningBlocks          []ReasoningBlock `json:"reasoning_blocks,omitempty"`
 	Data                     map[string]any   `json:"data,omitempty"` // extra metadata (e.g., tool_call details)

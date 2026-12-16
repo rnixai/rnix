@@ -274,7 +274,12 @@ func isTransientLLMError(err error) bool {
 	if errors.Is(err, llm.ErrAuth) ||
 		errors.Is(err, llm.ErrLoginRequired) ||
 		errors.Is(err, llm.ErrContextLength) ||
-		errors.Is(err, llm.ErrModelNotFound) {
+		errors.Is(err, llm.ErrModelNotFound) ||
+		// Story 79.3: resending the same history cannot pass the prefix
+		// check; recovery is the drop_block latch, never a blind retry. The
+		// message may name what changed, so keyword fallbacks below must not
+		// get a say.
+		errors.Is(err, llm.ErrThinkingBindingMismatch) {
 		return false
 	}
 	// Check via the llm package's IsTransient (uses sentinel errors including ErrStreamIncomplete)
@@ -749,6 +754,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			SystemPrompt:    sysPrompt,
 			Model:           model,
 			ReasoningEffort: proc.ReasoningEffort,
+			ThinkingBinding: thinkingBindingFor(proc),
 			MaxTurns:        0,
 			TimeoutMs:       opts.TimeoutMs,
 			Messages:        promptResult.Messages,
@@ -834,6 +840,16 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			if proc.ctx.Err() != nil {
 				k.handleInterruptedWrite(proc, step, promptResult, err, stepStart)
 				return
+			}
+
+			// Story 79.3: Claude 5.x preserved-thinking prefix check failed.
+			// Latch the process to drop_block and resend once; the retry
+			// consumes neither transient nor rate-limit budget. A second
+			// mismatch while latched means the setting did not reach the API
+			// (proxy stripped the header, or thinking is off) — fall through
+			// to the terminal path instead of looping.
+			if k.latchThinkingBindingDrop(proc, step, "reason", err) {
+				continue // retry current step with drop_block
 			}
 
 			// Transient error retry. Story 73.2 / D5: the rate-limit family
@@ -1166,6 +1182,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		// Story 79.2: surface abnormal stop reasons (truncated / refusal /
 		// incomplete / unknown). Observation only — behaviour unchanged.
 		k.observeStopReason(proc, step, &resp)
+		k.observeThinkingDropped(proc, step, &resp)
 
 		// Guard: detect empty LLM response (common symptom of misconfigured provider)
 		if resp.Content == "" && resp.TokensUsed == 0 && len(resp.ToolCalls) == 0 {

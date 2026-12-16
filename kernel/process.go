@@ -299,6 +299,15 @@ type Process struct {
 	// (AC3-③). mu protected.
 	CompactLatched bool
 
+	// ThinkingBindingDrop: Story 79.3 — after a Claude 5.x "thinking block
+	// bound to a different conversation" 400, every later request of this
+	// process sends prefix_mismatch_behavior "drop_block". Unlike
+	// CompactLatched this IS persisted across resume, deliberately: the stale
+	// thinking blocks live in the history itself, so a resumed process still
+	// carries them (official: "store the setting with the conversation").
+	// Do not "align" it with CompactLatched. mu protected.
+	ThinkingBindingDrop bool
+
 	// Resume notification (Story 44.2) — mu protected. resumedCh is closed by
 	// Unsuspend() so a parked script-runner ScriptExecutor (waiting at a
 	// statement boundary) wakes up. Each Suspend cycle hands out a fresh chan:
@@ -449,6 +458,20 @@ func (p *Process) GetCompactLatched() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.CompactLatched
+}
+
+// GetThinkingBindingDrop reports the Story 79.3 drop_block latch (thread-safe).
+func (p *Process) GetThinkingBindingDrop() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ThinkingBindingDrop
+}
+
+// SetThinkingBindingDrop sets the Story 79.3 drop_block latch (thread-safe).
+func (p *Process) SetThinkingBindingDrop(v bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ThinkingBindingDrop = v
 }
 
 // SetCompactLatched updates the compact latch (thread-safe). Story 71.4.

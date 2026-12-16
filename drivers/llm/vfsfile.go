@@ -219,6 +219,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 	var tokens, inputTokens, outputTokens, cachedInputTokens, cacheCreationInputTokens int
 	var costUSD float64
 	var stopReason string
+	var thinkingDropped int
 	var toolCalls []ToolCall
 	var reasoningBlocks []ReasoningBlock
 	var receivedDone bool
@@ -318,6 +319,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 			cacheCreationInputTokens = evt.CacheCreationInputTokens
 			costUSD = evt.CostUSD
 			stopReason = evt.StopReason
+			thinkingDropped = evt.ThinkingDropped
 			// Collect ToolCalls from done event (OpenAI stream flushes them here)
 			if len(evt.ToolCalls) > 0 {
 				toolCalls = evt.ToolCalls
@@ -389,6 +391,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		CacheCreationInputTokens: cacheCreationInputTokens,
 		CostUSD:                  costUSD,
 		StopReason:               stopReason,
+		ThinkingDropped:          thinkingDropped,
 		ToolCalls:                toolCalls,
 	}
 	return f.bufferResponse(resp)

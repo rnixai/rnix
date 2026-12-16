@@ -138,9 +138,12 @@ type ProcInfo struct {
 	// forbids on a Running process. On the IPC wire so `rnix ps` / consumers can
 	// see it; NOT on procInfoDisk, so resume starts unlatched (AC3-③).
 	CompactLatched bool
-	IsPaused       bool          // true when SIGPAUSE is active (reasoning loop blocked)
-	PausedAt       time.Time     // when pause started; zero if not paused
-	PausedTotal    time.Duration // accumulated paused duration across all pause/resume cycles
+	// ThinkingBindingDrop: Story 79.3 drop_block latch. Unlike CompactLatched
+	// it IS persisted (procInfoDisk) — the stale thinking lives in the history.
+	ThinkingBindingDrop bool
+	IsPaused            bool          // true when SIGPAUSE is active (reasoning loop blocked)
+	PausedAt            time.Time     // when pause started; zero if not paused
+	PausedTotal         time.Duration // accumulated paused duration across all pause/resume cycles
 
 	// Orchestration metadata (Story 34.7)
 	ComposeNode   string   // compose node name (e.g. "summarizer"), empty = not compose

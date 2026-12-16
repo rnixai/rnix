@@ -118,6 +118,14 @@ type ProviderConfig struct {
 	// it). Validated, NOT passed through: it picks rnix's own wire behaviour,
 	// like sandbox_mode. openai driver only; others warn and ignore.
 	MaxTokensField string `yaml:"max_tokens_field,omitempty"`
+	// ThinkingBinding opts the anthropic driver into the strict preserved-
+	// thinking prefix check (Story 79.3): "error" sends the
+	// thinking-binding-controls beta header + prefix_mismatch_behavior "error"
+	// on every adaptive request. "" (default) sends nothing; the kernel still
+	// recovers reactively from the 400. Validated, not passed through — it
+	// selects rnix's own behaviour; a global "drop_block" is deliberately not
+	// offered (the official docs advise against hiding errors that way).
+	ThinkingBinding string `yaml:"thinking_binding,omitempty"`
 	Models          map[string]ModelConfig `yaml:"models,omitempty"`
 }
 
@@ -226,6 +234,9 @@ func (c *ProvidersConfig) Validate() error {
 			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid permission_mode %q (valid: bypassPermissions, acceptEdits, plan, default)", i, p.Name, p.PermissionMode))
 		}
 
+		if p.ThinkingBinding != "" && p.ThinkingBinding != "error" {
+			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid thinking_binding %q (valid: error)", i, p.Name, p.ThinkingBinding))
+		}
 		if !validMaxTokensFields[p.MaxTokensField] {
 			errs = append(errs, fmt.Errorf("provider[%d] %q: invalid max_tokens_field %q (valid: max_tokens, max_completion_tokens)", i, p.Name, p.MaxTokensField))
 		}

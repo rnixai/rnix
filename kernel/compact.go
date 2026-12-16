@@ -1000,6 +1000,10 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			SystemPrompt: sysPrompt,
 			Model:        proc.Model,
 			Messages:     messages,
+			// Story 79.3: compact sends a DIFFERENT system prompt, so on
+			// Claude 5.x every thinking block in messages fails the prefix
+			// check. Carry the process latch (and set it below on a mismatch).
+			ThinkingBinding: thinkingBindingFor(proc),
 			// No Tools — compact prompt explicitly prohibits tool use
 		}
 		reqJSON, err := json.Marshal(req)
@@ -1030,6 +1034,22 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		// The slot is held exactly for the Write's lifetime (the driver's
 		// Write covers the whole compact request); release on every path.
 		k.gate().release(proc.Provider)
+		// Story 79.3: a prefix-check mismatch latches the process to
+		// drop_block and resends ONCE (same gate discipline). Without this a
+		// Fable 5.2 process with thinking in its history fails every compact
+		// (different system prompt) and trips the Story 71.4 compact latch.
+		if writeErr != nil && compactCtx.Err() == nil &&
+			k.latchThinkingBindingDrop(proc, 0, "compact", writeErr) { // step unknown here; source tells it apart
+			req.ThinkingBinding = thinkingBindingFor(proc)
+			if reqJSON, err = json.Marshal(req); err != nil {
+				return "", fmt.Errorf("compact: marshal request failed: %w", err)
+			}
+			if gateErr := k.acquireProviderGate(compactCtx, proc, proc.Provider); gateErr != nil {
+				return "", fmt.Errorf("compact: provider gate: %w", gateErr)
+			}
+			writeErr = k.vfs.Write(compactCtx, proc.PID, fd, reqJSON)
+			k.gate().release(proc.Provider)
+		}
 		if writeErr != nil {
 			if compactCtx.Err() != nil {
 				if compactCtx.Err() == gocontext.DeadlineExceeded {

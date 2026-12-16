@@ -29,14 +29,16 @@ type CheckpointProcState struct {
 	Provider        string    `json:"provider"`
 	Model           string    `json:"model"`
 	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
-	Skills          []string  `json:"skills"`
-	AllowedDevices  []string  `json:"allowed_devices"`
-	DeniedDevices   []string  `json:"denied_devices,omitempty"`
-	AllowedTools    []string  `json:"allowed_tools,omitempty"` // Story 54.1: persisted authoritative tool whitelist; omitempty keeps legacy checkpoints clean
-	Intent          string    `json:"intent"`
-	IntentID        string    `json:"intent_id,omitempty"`
-	MaxSteps        int       `json:"max_steps"`
-	UsedTokens      int       `json:"used_tokens"`
+	// Story 79.3: drop_block latch, persisted on purpose (see Process field).
+	ThinkingBindingDrop bool     `json:"thinking_binding_drop,omitempty"`
+	Skills              []string `json:"skills"`
+	AllowedDevices      []string `json:"allowed_devices"`
+	DeniedDevices       []string `json:"denied_devices,omitempty"`
+	AllowedTools        []string `json:"allowed_tools,omitempty"` // Story 54.1: persisted authoritative tool whitelist; omitempty keeps legacy checkpoints clean
+	Intent              string   `json:"intent"`
+	IntentID            string   `json:"intent_id,omitempty"`
+	MaxSteps            int      `json:"max_steps"`
+	UsedTokens          int      `json:"used_tokens"`
 	// Story 74.2 — four-way cumulative token spend snapshotted at checkpoint
 	// time (omitempty keeps legacy checkpoints clean → resume reads 0).
 	CumInputTokens              int     `json:"cum_input_tokens,omitempty"`
@@ -156,6 +158,7 @@ func buildCheckpointData(proc *Process, step int, contextSnapshot json.RawMessag
 			Provider:                    proc.Provider,
 			Model:                       proc.Model,
 			ReasoningEffort:             proc.ReasoningEffort,
+			ThinkingBindingDrop:         proc.ThinkingBindingDrop,
 			Skills:                      skills,
 			AllowedDevices:              allowedDevices,
 			DeniedDevices:               deniedDevices,

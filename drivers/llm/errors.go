@@ -17,7 +17,17 @@ var (
 	ErrTransient        = errors.New("llm: transient error")
 	ErrStreamIncomplete = errors.New("llm: stream ended without result")
 	ErrMaxTurns         = errors.New("llm: agent loop exhausted max turns")
+	// ErrThinkingBindingMismatch: a Claude 5.x thinking block failed the
+	// prefix check ("The block is bound to a different conversation") —
+	// system/tools/an earlier message changed after the block was produced.
+	// Not transient: resending the same history cannot pass. The kernel
+	// recovers by latching the process to drop_block (Story 79.3).
+	ErrThinkingBindingMismatch = errors.New("llm: thinking block bound to a different conversation")
 )
+
+// ThinkingBindingDropBlock is the LLMRequest.ThinkingBinding value the kernel
+// sets on a process latched after ErrThinkingBindingMismatch (Story 79.3).
+const ThinkingBindingDropBlock = "drop_block"
 
 // Rate-limit trichotomy sentinels (Story 73.1 / AC2). They form the stable
 // errors.Is judgement surface; the structured payload that carries wait

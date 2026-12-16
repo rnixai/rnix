@@ -170,6 +170,29 @@ anthropic driver 的 thinking 由三个独立字段组合而成，全部**原样
 
 **保留值 `thinking_mode: omit`**：这是唯一一个**不透传**的取值，含义是完全不发 `thinking` 字段，但 effort 照常发送。它用于恢复 79.1 之前「只发 effort」的请求形态，适用于只想控制 effort、又不想指定 thinking 类型的端点。此时默认 `max_tokens` 保持 4096。
 
+## Claude 5.x 思考块前缀绑定 `thinking_binding`（Story 79.3）
+
+rnix 在 compact、擦除等操作中会改写对话历史，这会让 Claude 5.x 已经回传过的思考块失效：Fable 5.2 返回 400，Opus/Sonnet/Haiku 5.5 则可能不报错，直接把失效的推理喂给模型。
+
+默认处理方式：收到这个 400 后，rnix 会让该进程之后的请求都带上 `drop_block`，然后自动重发一次。这个选择会跨 resume 保留。默认情况下请求不发任何额外字段。
+
+如果想让 5.5 系列的静默失效也暴露出来，可以开启严格模式：
+
+```yaml
+providers:
+  - name: claude
+    driver: anthropic
+    default_model: claude-opus-5-5
+    reasoning_effort: high
+    thinking_binding: error   # 每个 adaptive 请求都带 beta 头 + prefix_mismatch_behavior: error
+```
+
+- 只接受 `error`；写其他值时 `Validate` 直接报错。不提供全局 `drop_block`，官方明确不建议这样掩盖错误。
+- 只在 thinking 为 adaptive 或未设置时生效。`thinking_mode` 为 `disabled`、`enabled`、`between_tools` 或 `omit` 时会记 warning，且不发送。`omit` 表示用户明确不发 thinking 字段，严格模式会尊重这个设置。
+- ⚠️ **未设置 thinking 时开启严格模式的副作用**：请求会显式带上 `thinking: {type: adaptive}`，随之启用 `display: summarized` 和开思考时的默认 `max_tokens`（流式 32000 / 非流式 16000，见上方 79.1 小节）。同一 provider 上如果覆盖成**不支持 adaptive 的旧模型**（Claude ≤ 4.5），请求会 400，此时不要开严格模式。
+- 只对 `anthropic` 驱动生效。
+
+
 ## OpenAI 输出上限字段 `max_tokens_field`（Story 79.4）
 
 OpenAI 已弃用 Chat Completions 的 `max_tokens`，o 系列等推理模型只认 `max_completion_tokens`；而 DeepSeek 等兼容端点的文档只写了 `max_tokens`。两边不能一刀切，所以由 provider 显式选择：

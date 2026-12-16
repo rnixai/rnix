@@ -70,6 +70,8 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 		proc.Provider = info.Provider
 		proc.Model = info.Model
 		proc.ReasoningEffort = info.ReasoningEffort
+		// Story 79.3: drop_block latch survives daemon restart on purpose.
+		proc.ThinkingBindingDrop = info.ThinkingBindingDrop
 		// PrimaryDevice — Epic 44 follow-up fix: persist + restore so a
 		// daemon-restart placeholder routes through resumeOneForSubtree's
 		// reasonStep-driven branch instead of falling into the PrimaryDevice==""

@@ -38,6 +38,7 @@ type AnthropicDriver struct {
 	effort            string
 	thinkingMode      string
 	thinkingDisplay   string
+	thinkingBinding   string
 }
 
 // Story 79.1 AC5: default max_tokens when a request carries thinking and no
@@ -60,6 +61,10 @@ const (
 	// sent), restoring the pre-79.1 effort-only request shape for endpoints
 	// that reject "adaptive" (e.g. Claude 4.5) without forcing a thinking type.
 	anthropicThinkingModeOmit = "omit"
+	// Story 79.3 — preserved-thinking prefix-check controls (official:
+	// build-with-claude/preserved-thinking/prefix-checks).
+	anthropicThinkingBindingBeta   = "thinking-binding-controls-2026-08-01"
+	anthropicBindingMismatchMarker = "The block is bound to a different conversation"
 )
 
 // AnthropicOption configures an AnthropicDriver.
@@ -75,6 +80,7 @@ type anthropicDriverConfig struct {
 	effort            string
 	thinkingMode      string
 	thinkingDisplay   string
+	thinkingBinding   string
 }
 
 func WithAnthropicModel(model string) AnthropicOption {
@@ -153,6 +159,15 @@ func WithAnthropicThinkingDisplay(display string) AnthropicOption {
 	return func(c *anthropicDriverConfig) { c.thinkingDisplay = display }
 }
 
+// WithAnthropicThinkingBinding sets the strict prefix-check mode (Story 79.3
+// AC4): "error" sends the thinking-binding beta header with
+// prefix_mismatch_behavior "error" on every adaptive request, so the silent
+// "invalid thinking reaches the model" case on Claude 5.5 becomes an explicit
+// 400 that the kernel recovers from. "" (default) sends nothing.
+func WithAnthropicThinkingBinding(mode string) AnthropicOption {
+	return func(c *anthropicDriverConfig) { c.thinkingBinding = mode }
+}
+
 // WithAnthropicSDKOption appends a raw SDK request option.
 func WithAnthropicSDKOption(opt option.RequestOption) AnthropicOption {
 	return func(c *anthropicDriverConfig) {
@@ -189,6 +204,7 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 		effort:            cfg.effort,
 		thinkingMode:      cfg.thinkingMode,
 		thinkingDisplay:   cfg.thinkingDisplay,
+		thinkingBinding:   cfg.thinkingBinding,
 	}
 }
 
@@ -381,6 +397,34 @@ func (d *AnthropicDriver) buildParams(req LLMRequest, tools []ToolDef) anthropic
 func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, streaming bool) (anthropic.MessageNewParams, []option.RequestOption) {
 	effort := d.resolveEffort(req)
 	mode := d.resolveThinkingMode(effort)
+
+	// Story 79.3: prefix-check controls. A latched process (kernel-set
+	// drop_block) overrides the provider's strict "error" mode.
+	binding := d.thinkingBinding
+	if d.thinkingMode == anthropicThinkingModeOmit {
+		// Strict mode respects an explicit "send no thinking field" (omit is
+		// for endpoints that reject it). The kernel latch below still applies:
+		// it is only ever set after the real Anthropic prefix-check 400.
+		binding = ""
+	}
+	if req.ThinkingBinding != "" {
+		binding = req.ThinkingBinding
+	}
+	bindable := mode == "" || mode == "adaptive"
+	if binding != "" && mode == "" {
+		// Models with preserved thinking think adaptively by default, so
+		// stating adaptive explicitly changes nothing else (official docs) —
+		// and block_binding needs a thinking object to live in.
+		mode = "adaptive"
+	}
+	if binding == ThinkingBindingDropBlock && !bindable {
+		// drop_block is a 400 unless thinking is adaptive. Fall back to the
+		// documented manual removal: strip EVERY thinking/redacted_thinking
+		// block (rnix sends consecutive same-role tool-result messages, where
+		// the docs require removing all of them, not just a suffix). req is a
+		// value copy; stripReasoningBlocks never touches the caller's slice.
+		req.Messages = stripReasoningBlocks(req.Messages)
+	}
 	thinkingOn := mode != "" && mode != "disabled"
 
 	maxTokens := int64(req.MaxTokens)
@@ -440,6 +484,11 @@ func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, stream
 	default:
 		// Outside the SDK union (e.g. "between_tools"): inject verbatim, no display.
 		reqOpts = append(reqOpts, option.WithJSONSet("thinking", map[string]any{"type": mode}))
+	}
+	if binding != "" && bindable {
+		reqOpts = append(reqOpts,
+			option.WithHeaderAdd("anthropic-beta", anthropicThinkingBindingBeta),
+			option.WithJSONSet("thinking.block_binding.prefix_mismatch_behavior", binding))
 	}
 
 	if req.SystemPrompt != "" {
@@ -525,6 +574,7 @@ func (d *AnthropicDriver) convertMessage(msg *anthropic.Message) *LLMResponse {
 		CacheCreationInputTokens: int(msg.Usage.CacheCreationInputTokens),
 		TokensUsed:               int(msg.Usage.InputTokens + msg.Usage.OutputTokens),
 		StopReason:               string(msg.StopReason), // Story 79.2, verbatim
+		ThinkingDropped:          countPrefixBindingDrops(msg.RawJSON()),
 	}
 
 	var textParts, thinkingParts []string
@@ -594,12 +644,18 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 		defer stream.Close()
 
 		acc := anthropic.Message{}
+		var thinkingDropped int
 
 		for stream.Next() {
 			idle.Reset()
 			event := stream.Current()
 			if err := acc.Accumulate(event); err != nil {
 				log.Printf("[llm] anthropic [%s]: accumulate error: %v", d.name, err)
+			}
+			// Story 79.3: input_transformations rides on message_start.message
+			// when streaming.
+			if ms, ok := event.AsAny().(anthropic.MessageStartEvent); ok {
+				thinkingDropped = countPrefixBindingDrops(ms.Message.RawJSON())
 			}
 
 			switch variant := event.AsAny().(type) {
@@ -643,6 +699,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 			CacheCreationInputTokens: int(acc.Usage.CacheCreationInputTokens),
 			TokensUsed:               int(acc.Usage.InputTokens + acc.Usage.OutputTokens),
 			StopReason:               string(acc.StopReason), // Story 79.2, verbatim
+			ThinkingDropped:          thinkingDropped,
 		}
 
 		// Extract reasoning blocks and tool calls from accumulated content.
@@ -718,6 +775,12 @@ func (d *AnthropicDriver) classifyError(err error) error {
 		case 404:
 			return NewLLMError(d.name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
 		case 400:
+			// Story 79.3: checked FIRST — the context/token substring rule
+			// below would otherwise claim it. Official guidance: match only
+			// this sentence; the rest of the message wording can change.
+			if strings.Contains(msg, anthropicBindingMismatchMarker) {
+				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrThinkingBindingMismatch))
+			}
 			lower := strings.ToLower(msg)
 			if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
 				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
@@ -831,4 +894,53 @@ func extractDeepSeekThinking(text string) (clean, reasoning string, hadSeparator
 			return cleanB.String(), reasoningB.String(), true
 		}
 	}
+}
+
+// stripReasoningBlocks returns a copy of msgs with every thinking /
+// redacted_thinking block removed (Story 79.3 AC3 fallback when drop_block
+// cannot be sent). The caller's slice and its ReasoningBlocks backing arrays
+// are never written — they are shared with the process context (same red
+// line as Story 71.2 AC4). Non-Anthropic block types are kept.
+func stripReasoningBlocks(msgs []Message) []Message {
+	out := make([]Message, len(msgs))
+	copy(out, msgs)
+	for i := range out {
+		if len(out[i].ReasoningBlocks) == 0 {
+			continue
+		}
+		var kept []ReasoningBlock
+		for _, rb := range out[i].ReasoningBlocks {
+			if rb.Type != "thinking" && rb.Type != "redacted_thinking" {
+				kept = append(kept, rb)
+			}
+		}
+		out[i].ReasoningBlocks = kept
+	}
+	return out
+}
+
+// countPrefixBindingDrops counts input_transformations entries whose reason is
+// prefix_binding_mismatch in a raw Message JSON (present only when the
+// thinking-binding beta header was sent). Unknown types/reasons are ignored,
+// per the official guidance. Story 79.3 AC5.
+func countPrefixBindingDrops(raw string) int {
+	if raw == "" || !strings.Contains(raw, "input_transformations") {
+		return 0
+	}
+	var v struct {
+		InputTransformations []struct {
+			Type   string `json:"type"`
+			Reason string `json:"reason"`
+		} `json:"input_transformations"`
+	}
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range v.InputTransformations {
+		if e.Reason == "prefix_binding_mismatch" {
+			n++
+		}
+	}
+	return n
 }

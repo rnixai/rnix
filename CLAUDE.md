@@ -228,6 +228,25 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 - 🔴 **openai-go v3.111 遇到非对象的 `error` 会丢失状态码**：响应体为 `{"error":"..."}`、数字或数组时，`apierror.Error.UnmarshalJSON` 报错，SDK 直接返回 json 错误。代理和兼容端点会发这种形状。`openaiErrorBodyShim` 把这类值包成 `{"message": 原值}`。anthropic-sdk-go 的 `Error()` 仍带响应体，由 `TestATDD_79_4_Anthropic_ErrorKeepsBody` 锁住这个前提。
 - **`max_tokens_field`**（`providers.yaml`，仅 openai 驱动有效）：取值 `max_tokens`（默认）或 `max_completion_tokens`。直连 OpenAI 的推理模型用后者；DeepSeek 等兼容端点保持默认。这个字段决定的是 rnix 自己往哪个参数写值，所以由 `Validate` 校验取值，不透传；其他驱动配置了会记 warning 并忽略。
 
+### Claude 思考块前缀绑定防护 (Story 79.3)
+
+Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。根治方案（改为只追加）是 Story 79.7，本节只负责检测和恢复：
+
+- **闩锁**：anthropic 驱动把这个 400 识别为 `ErrThinkingBindingMismatch`，只匹配上面那一句（官方要求，其余措辞会变），并且排在 context/token 子串判断之前。
+  - 内核收到后置 `proc.ThinkingBindingDrop`（`kernel/thinking_binding.go`），从此每个请求都带 `LLMRequest.ThinkingBinding = "drop_block"`，然后重发一次。这次重发**不占用**瞬时重试和限流重试的预算。
+  - 闩锁已置位时再收到同一错误，就走终止路径，不再重试。官方解释这种情况是「设置没有送达 API」。
+  - 🔴 这个错误在 `isTransientLLMError` 的永久错误否决名单里。官方说报错文本可能写明「变了什么」，措辞里一旦带上 `connection`、`timeout`、`stream` 之类的词，就会被关键词兜底误判为瞬时错误、盲目重试。`TestATDD_79_3_MismatchNeverTransient` 是护栏。
+- 🔴 **compact 路径必须同样恢复**：compact 用的是**另一套** system prompt，所以历史里的思考块在 Claude 5.x 上**每次**都会失效。`BuildCompactLLMCall` 会带上闩锁值；遇到 mismatch 就置闩锁，按同样的 gate 规则重发一次。否则这个 400 会触发 71.4 的 compact 闩锁，自动 compact 从此被关掉。
+- 🔴 **闩锁跨 resume 保留，与 71.4 的 `CompactLatched` 刻意相反**：失效的思考块就在历史数据里，resume 之后依然存在（官方：store the setting with the conversation）。它经 `procInfoDisk`、checkpoint 和 `LoadSuspendedFromDisk` 占位进程三条路径恢复，**不要「对齐」**成和 `CompactLatched` 一样不持久化。三条路径都有端到端测试，并做过变异验证。
+- **驱动怎么执行 `drop_block`**：
+  - thinking 为 `adaptive` 或未设置时：发 beta 头 `thinking-binding-controls-2026-08-01`（`WithHeaderAdd`，不覆盖已有的 beta 头），并设置 `thinking.block_binding.prefix_mismatch_behavior`。未设置时显式写成 adaptive；官方说明带 preserved thinking 的模型默认就是 adaptive。
+  - 其他模式不能发这个字段（会 400），改为在**请求副本**上剥离**全部** thinking / redacted_thinking 块。rnix 的工具结果是一串连续的同角色消息，官方要求这种情况必须全剥；剥离时不得改动共享的 `req.Messages`。
+- **严格模式**（可选）：providers.yaml 配 `thinking_binding: error`，每个 adaptive 请求都会带头和 `"error"`，把 5.5 的静默失效变成显式 400，再走同一条闩锁路径。只接受 `error` 这一个值，`Validate` 会拒绝其他值；**不提供**全局 `drop_block`，官方明确反对。严格模式尊重 `thinking_mode: omit`，不会发送；但闩锁恢复仍然生效。
+- **可观测**：
+  - 闩锁置位时发 `ThinkingBinding` 事件（`action: drop_block_latched`，`source: reason|compact`），并记日志；`ProcInfoWire.thinking_binding_drop` 上 wire。
+  - 发了 beta 头的响应里，`input_transformations` 中 `prefix_binding_mismatch` 的条目数会上报为 `LLMResponse.ThinkingDropped`，内核发 `ThinkingBinding`（`action: dropped`, `count`）。
+- 默认（未配置且没发生 mismatch）时，请求和基线逐字节一致；DeepSeek `/anthropic` 不受影响，它不做签名校验。
+
 ### 工具 Input/Result 权威回填与 flush 时序 (Story 40-4 / 62-5)
 
 CLI driver（`/dev/llm/claude`、qwen 等）的工具调用 Input 经 **assistant 块权威回填 + flush 时序修正**，Result 经 **user(tool_result) 精确回填**，不再受 `--include-partial-messages` 下的交错时序影响：

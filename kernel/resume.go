@@ -601,6 +601,8 @@ func (k *KernelImpl) resumeFromCheckpoint(uuid string, opts ResumeOpts, start ti
 	proc.Provider = cp.Provider
 	proc.Model = cp.Model
 	proc.ReasoningEffort = cp.ReasoningEffort
+	// Story 79.3: the drop_block latch survives resume on purpose.
+	proc.ThinkingBindingDrop = cp.ThinkingBindingDrop
 	proc.AllowedDevices = append([]string(nil), cp.AllowedDevices...)
 	proc.DeniedDevices = append([]string(nil), cp.DeniedDevices...)
 	// Story 54.1 (NFR87) — restore the tool-name whitelist; legacy checkpoints
@@ -953,6 +955,8 @@ func (k *KernelImpl) resumeFromHistory(uuid string, opts ResumeOpts, start time.
 	proc.Provider = provider
 	proc.Model = diskInfo.Model
 	proc.ReasoningEffort = diskInfo.ReasoningEffort
+	// Story 79.3: the drop_block latch survives resume on purpose.
+	proc.ThinkingBindingDrop = diskInfo.ThinkingBindingDrop
 	proc.PrimaryDevice = llmDevice // must be set before rehydrate so the caller
 	// can route reasonStep-driven processes correctly on later resume legs.
 	proc.AllowedDevices = append([]string(nil), diskInfo.AllowedDevices...)

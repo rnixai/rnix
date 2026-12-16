@@ -30,7 +30,10 @@ type llmRequest struct {
 	// ReasoningEffort overrides the driver instance's configured reasoning
 	// effort/level for this request. JSON tag MUST match drivers/llm.LLMRequest
 	// (reasoning_effort) or the field is silently dropped across the VFS boundary.
-	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ThinkingBinding — Story 79.3: "drop_block" on a latched process. JSON
+	// tag MUST match drivers/llm.LLMRequest (thinking_binding).
+	ThinkingBinding string            `json:"thinking_binding,omitempty"`
 	MaxTurns        int               `json:"max_turns,omitempty"`
 	TimeoutMs       int64             `json:"timeout_ms,omitempty"`
 	Messages        []rnixctx.Message `json:"messages,omitempty"`
@@ -82,4 +85,5 @@ type llmResponse struct {
 	ReasoningBlocks          []reasoningBlock `json:"reasoning_blocks,omitempty"`
 	CostUSD                  float64          `json:"cost_usd,omitempty"`
 	StopReason               string           `json:"stop_reason,omitempty"`
+	ThinkingDropped          int              `json:"thinking_dropped,omitempty"` // Story 79.3
 }

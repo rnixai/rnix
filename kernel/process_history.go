@@ -261,6 +261,9 @@ type procInfoDisk struct {
 	Provider        string   `json:"provider,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"` // Story 55.2: snapshotted reasoning-effort/level
+	// Story 79.3: drop_block latch — persisted ON PURPOSE (unlike
+	// compact_latched): the stale thinking blocks live in the history.
+	ThinkingBindingDrop bool `json:"thinking_binding_drop,omitempty"`
 	// PrimaryDevice — Epic 44 follow-up: persist the LLM VFS path so daemon
 	// restart can rebuild reasonStep-driven placeholders. Without this,
 	// LoadSuspendedFromDisk leaves PrimaryDevice="" and resumeOneForSubtree
@@ -353,6 +356,7 @@ func procInfoToDisk(info vfs.ProcInfo) procInfoDisk {
 		Provider:                    info.Provider,
 		Model:                       info.Model,
 		ReasoningEffort:             info.ReasoningEffort,
+		ThinkingBindingDrop:         info.ThinkingBindingDrop,
 		PrimaryDevice:               info.PrimaryDevice,
 		ProjectDir:                  info.ProjectDir,
 		ContextWindow:               info.ContextWindow,
@@ -436,6 +440,7 @@ func procInfoFromDisk(d procInfoDisk) vfs.ProcInfo {
 		Provider:                    d.Provider,
 		Model:                       d.Model,
 		ReasoningEffort:             d.ReasoningEffort,
+		ThinkingBindingDrop:         d.ThinkingBindingDrop,
 		PrimaryDevice:               d.PrimaryDevice,
 		ProjectDir:                  d.ProjectDir,
 		ContextWindow:               d.ContextWindow,
