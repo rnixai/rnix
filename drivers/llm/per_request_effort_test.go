@@ -100,18 +100,21 @@ func TestAnthropicDriver_Effort_RequestEmpty_FallsBackToInstance(t *testing.T) {
 	}
 }
 
-// TestAnthropicDriver_Effort_RequestOverride_PriorityOverBudget verifies the
-// mutual-exclusion switch still picks effort (now from the request) over budget.
-func TestAnthropicDriver_Effort_RequestOverride_PriorityOverBudget(t *testing.T) {
-	// No instance effort, only a budget — the REQUEST supplies the effort and must
-	// still win the switch, leaving the budget path disengaged.
+// TestAnthropicDriver_Effort_RequestOverride_DerivesAdaptive: a per-request
+// effort feeds Story 79.1's thinking-mode derivation exactly like an instance
+// effort — the type becomes "adaptive" (no budget) even though the instance
+// only configured a budget.
+func TestAnthropicDriver_Effort_RequestOverride_DerivesAdaptive(t *testing.T) {
 	d := NewAnthropicDriver("test", WithAnthropicThinkingBudget(8192))
 	params := d.buildParams(LLMRequest{Intent: "hi", ReasoningEffort: "high"}, nil)
 	if string(params.OutputConfig.Effort) != "high" {
-		t.Errorf("OutputConfig.Effort = %q, want high (request effort beats instance budget)", params.OutputConfig.Effort)
+		t.Errorf("OutputConfig.Effort = %q, want high (request effort)", params.OutputConfig.Effort)
+	}
+	if params.Thinking.OfAdaptive == nil {
+		t.Errorf("Thinking = %+v, want adaptive (derived from request effort)", params.Thinking)
 	}
 	if params.Thinking.GetBudgetTokens() != nil {
-		t.Errorf("Thinking budget set despite request effort priority, want nil")
+		t.Errorf("adaptive thinking must not carry budget_tokens")
 	}
 }
 

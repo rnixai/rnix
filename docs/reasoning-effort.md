@@ -43,8 +43,8 @@ models:
 
 | Driver | 机制 | 已知取值 | 备注 |
 |--------|------|----------|------|
-| `openai` | API 参数 `reasoning_effort` | none/minimal/low/medium/high/**xhigh**（小写） | — |
-| `anthropic` | API 参数 `OutputConfig.Effort` | low/medium/high/max（小写） | 迁移目标；`thinking_budget` 保留为降级 |
+| `openai` | API 参数 `reasoning_effort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 各模型支持的子集不同 |
+| `anthropic` | API 参数 `OutputConfig.Effort` | low/medium/high/xhigh/max（小写） | effort 与 thinking 类型独立；`thinking_mode` 留空且设了 effort 时自动发 `thinking:{type:"adaptive"}`（见下节） |
 | `gemini` | API 参数 `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | 与 `thinking_budget` **互斥** |
 | `claude-cli` | CLI flag `--effort <value>` | 透传 | 旧版 CLI 不识别会自行报错 |
 | `codex-cli` | CLI flag `-c model_reasoning_effort=<value>` | 透传 | — |
@@ -82,12 +82,12 @@ providers:
     api_key_env: DEEPSEEK_API_KEY
     reasoning_effort: high               # DeepSeek 取值 none/low/high/max；思考默认开启
 
-  # Anthropic 原生 —— OutputConfig.Effort（迁移目标，stable）
+  # Anthropic 原生（Claude 4.6+ / 5.x）—— effort + 自动 adaptive thinking
   - name: claude-api
     driver: anthropic
-    default_model: claude-opus-4-6
+    default_model: claude-opus-5-5
     api_key_env: ANTHROPIC_API_KEY
-    reasoning_effort: high          # low/medium/high/max（小写）
+    reasoning_effort: high          # low/medium/high/xhigh/max（小写）；thinking_mode 留空 → adaptive
 
   # DeepSeek 经 Anthropic-兼容端点 —— 官方文档：budget_tokens 被忽略，
   # 思考默认开启，深度用 output_config.effort（low/high/max）控制
@@ -123,9 +123,56 @@ providers:
     default_model: sonnet-4.5-thinking-high   # ← thinking level 在这里，不用 reasoning_effort
 ```
 
+## Anthropic thinking 配置（Story 79.1）
+
+anthropic driver 的 thinking 由三个独立字段组合而成，全部**原样透传、不校验、不按模型名推断**。值写错时由 API 返回 400。
+
+| 字段 | 写入位置 | 说明 |
+|---|---|---|
+| `thinking_mode` | `thinking.type` | 保留值 `omit` 表示不发 thinking 字段（见下文）；留空时按三级推导：设了 effort → `adaptive`；否则设了 `thinking_budget` → `enabled`；否则不发 thinking。`between_tools` 等 SDK union 之外的类型以 raw JSON 注入 |
+| `thinking_display` | `thinking.display` | 仅 `adaptive` / `enabled` 时发送；留空默认 `summarized`（部分模型默认 `omitted`，会让 dashboard 看不到推理；计费不受影响） |
+| `thinking_budget` | `thinking.budget_tokens` | 仅 extended thinking（`enabled`）：Claude 4.5 系列唯一的思考模式；4.6 已废弃；**4.7+ 返回 400**；DeepSeek `/anthropic` 忽略此字段 |
+
+`reasoning_effort` 与以上字段相互独立，设了就发 `output_config.effort`。
+
+**默认 max_tokens**：请求会开思考（类型非空且非 `disabled`），且没有显式配置 `max_tokens` 时，流式默认 32000，非流式（`mode: call`）默认 16000。非流式取较小值是为了避开 SDK 的客户端限制：非流式下 max_tokens 超过约 21333 时，SDK 会直接报错要求改用流式。其他情况仍为 4096。
+
+按模型的配置示例：
+
+```yaml
+# Claude 4.5 系列（只支持 extended thinking；发 adaptive 会 400）
+- name: claude-45
+  driver: anthropic
+  default_model: claude-opus-4-5
+  thinking_mode: enabled
+  thinking_budget: 16000
+  reasoning_effort: high        # Opus 4.5 官方要求 effort 与 budget 同时设
+
+# Claude Opus 4.6–4.8 / Sonnet 4.6（thinking 默认关闭；effort 只在 adaptive 下控制思考深度）
+- name: claude-47
+  driver: anthropic
+  default_model: claude-opus-4-8
+  reasoning_effort: xhigh       # thinking_mode 留空 → adaptive
+
+# Claude Sonnet 5.5，不先思考（不能发 disabled，会 400）
+- name: sonnet-55-fast
+  driver: anthropic
+  default_model: claude-sonnet-5-5
+  thinking_mode: between_tools  # 仅在 effort 为 high 及以下时合法
+  reasoning_effort: medium
+```
+
+非 anthropic driver 配置了 `thinking_mode` / `thinking_display` 时，只记一条 warning 并忽略。
+
+⚠️ **存量配置迁移**：Story 79.1 之前，只配 `reasoning_effort` 的 anthropic provider 不会发 `thinking` 字段；之后会自动带上 `thinking:{type:"adaptive"}`。以下情况需要显式配置 `thinking_mode`：
+- **Claude 4.5 系列**只配了 effort：发 adaptive 会返回 400，需改为 `thinking_mode: enabled` 并配上 `thinking_budget`。
+- **不认 adaptive 的 Anthropic 兼容端点**：同样需要显式设定 `thinking_mode`。
+
+**保留值 `thinking_mode: omit`**：这是唯一一个**不透传**的取值，含义是完全不发 `thinking` 字段，但 effort 照常发送。它用于恢复 79.1 之前「只发 effort」的请求形态，适用于只想控制 effort、又不想指定 thinking 类型的端点。此时默认 `max_tokens` 保持 4096。
+
 ## 防回归红线
 
-- **anthropic budget 不可删**：`thinking_budget` 是 DeepSeek V4 Anthropic-兼容端点多轮工具调用的必需项，缺失会 HTTP 400。迁移 = 新增 effort 优先路径 + budget 保留为降级；effort 非空时优先 effort、跳过 budget。
+- **anthropic effort 与 budget 不再互斥**（Story 79.1 取代 Epic 55 的「effort 优先、跳过 budget」）：两者是不同字段，只有 `thinking_mode` 决定发哪种 thinking 类型。旧的「DeepSeek `/anthropic` 必须配 budget，否则 400」的说法已被 DeepSeek 官方文档否定（该端点忽略 `budget_tokens`），不再作为保留 budget 的理由。
 - **gemini level/budget 互斥**：Gemini 3 同时传 `thinking_level` 与 `thinking_budget` 会 API 报错。effort 非空时 rnix 不再传 budget。
 - **空值零回归**：所有 driver 在 `reasoning_effort` 为空时行为与配置前完全一致。
 
@@ -134,5 +181,7 @@ providers:
 - 调查与官方核查对照表：`_bmad-output/implementation-artifacts/investigations/llm-driver-effort-level-investigation.md`
 - OpenAI Reasoning: https://developers.openai.com/api/docs/guides/reasoning
 - Anthropic Effort: https://platform.claude.com/docs/en/build-with-claude/effort
+- Anthropic thinking 各模型支持表: https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
+- DeepSeek Anthropic 兼容字段: https://api-docs.deepseek.com/guides/anthropic_api
 - Gemini Thinking: https://ai.google.dev/gemini-api/docs/thinking
 - Codex config: https://developers.openai.com/codex/config-advanced

@@ -93,6 +93,8 @@ type ProviderConfig struct {
 	MaxTokens       int                    `yaml:"max_tokens"`       // default max output tokens; 0 = use API default
 	CostPerToken    float64                `yaml:"cost_per_token"`   // cost per token in USD; 0 = cost tracking disabled
 	ThinkingBudget  int                    `yaml:"thinking_budget"`  // thinking budget tokens (anthropic/gemini; 0 = disabled); legacy — newest models prefer reasoning_effort
+	ThinkingMode    string                 `yaml:"thinking_mode"`    // anthropic only: thinking.type passed through verbatim, NO validation (adaptive/enabled/disabled/between_tools/...); "" = derive from effort/budget; reserved "omit" = send no thinking field (Story 79.1)
+	ThinkingDisplay string                 `yaml:"thinking_display"` // anthropic only: thinking.display passed through verbatim for adaptive/enabled; "" = summarized (Story 79.1)
 	ReasoningEffort string                 `yaml:"reasoning_effort"` // discrete reasoning effort/level; passed through verbatim to each driver, NO validation/mapping; "" = unset. See CLAUDE.md "Reasoning Effort"
 	ExtraArgs       []string               `yaml:"extra_args"`       // additional CLI arguments (claude-cli/cursor-cli only)
 	TimeoutSec      int                    `yaml:"timeout_sec"`      // per-request timeout in seconds; 0 = driver default (5 min for CLI)

@@ -32,6 +32,11 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			"sandbox_mode applies only to codex-cli",
 			cfg.Name, cfg.Driver, cfg.SandboxMode)
 	}
+	if (cfg.ThinkingMode != "" || cfg.ThinkingDisplay != "") && cfg.Driver != DriverAnthropic {
+		log.Printf("[llm] warning: provider %q (%s): thinking_mode=%q / thinking_display=%q ignored — "+
+			"they apply only to the anthropic driver",
+			cfg.Name, cfg.Driver, cfg.ThinkingMode, cfg.ThinkingDisplay)
+	}
 
 	switch cfg.Driver {
 	case DriverClaudeCLI:
@@ -202,6 +207,18 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		}
 		if cfg.ReasoningEffort != "" {
 			opts = append(opts, WithAnthropicEffort(cfg.ReasoningEffort))
+		}
+		if cfg.ThinkingMode != "" {
+			opts = append(opts, WithAnthropicThinkingMode(cfg.ThinkingMode))
+		}
+		if cfg.ThinkingDisplay != "" {
+			opts = append(opts, WithAnthropicThinkingDisplay(cfg.ThinkingDisplay))
+		}
+		if cfg.ThinkingMode == "enabled" && cfg.ThinkingBudget <= 0 {
+			// Story 79.1 AC3: the API requires budget_tokens >= 1024 for type
+			// "enabled". Sent as-is (passthrough); the API reports the error.
+			log.Printf("[llm] warning: provider %q: thinking_mode=enabled without thinking_budget — "+
+				"the API requires budget_tokens >= 1024", cfg.Name)
 		}
 		if cfg.BaseURL != "" {
 			opts = append(opts, WithAnthropicBaseURL(cfg.BaseURL))

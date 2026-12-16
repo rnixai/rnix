@@ -13,6 +13,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 )
 
 var (
@@ -29,20 +30,51 @@ type AnthropicDriver struct {
 	defaultModel     string
 	defaultTimeout   time.Duration
 	defaultMaxTokens int
-	thinkingBudget   int
-	effort           string
+	// maxTokensExplicit records whether max_tokens came from configuration
+	// (WithAnthropicMaxTokens) rather than the 4096 constructor default, so the
+	// thinking-aware default (Story 79.1 AC5) never overrides an operator value.
+	maxTokensExplicit bool
+	thinkingBudget    int
+	effort            string
+	thinkingMode      string
+	thinkingDisplay   string
 }
+
+// Story 79.1 AC5: default max_tokens when a request carries thinking and no
+// max_tokens was configured. Thinking tokens count toward max_tokens, and the
+// official guidance for high effort levels starts at tens of thousands
+// (platform.claude.com/docs/en/build-with-claude/effort). The call-path value
+// stays below anthropic-sdk-go's CalculateNonStreamingTimeout guard
+// (expected time = 1h × max_tokens / 128000 > 10min ⇒ client-side error at
+// ~21333), which rejects large non-streaming requests before they are sent.
+const (
+	anthropicThinkingMaxTokensStream = 32000
+	anthropicThinkingMaxTokensCall   = 16000
+	anthropicBaseMaxTokens           = 4096
+	// anthropicDefaultThinkingDisplay (Story 79.1 D2): some models default
+	// display to "omitted" (signature only, empty text), which hides reasoning
+	// from the dashboard. Billing is identical either way.
+	anthropicDefaultThinkingDisplay = "summarized"
+	// anthropicThinkingModeOmit is the ONE reserved thinking_mode value that is
+	// not passed through: it sends no thinking field at all (effort still
+	// sent), restoring the pre-79.1 effort-only request shape for endpoints
+	// that reject "adaptive" (e.g. Claude 4.5) without forcing a thinking type.
+	anthropicThinkingModeOmit = "omit"
+)
 
 // AnthropicOption configures an AnthropicDriver.
 type AnthropicOption func(*anthropicDriverConfig)
 
 type anthropicDriverConfig struct {
-	model          string
-	timeout        time.Duration
-	sdkOpts        []option.RequestOption
-	maxTokens      int
-	thinkingBudget int
-	effort         string
+	model             string
+	timeout           time.Duration
+	sdkOpts           []option.RequestOption
+	maxTokens         int
+	maxTokensExplicit bool
+	thinkingBudget    int
+	effort            string
+	thinkingMode      string
+	thinkingDisplay   string
 }
 
 func WithAnthropicModel(model string) AnthropicOption {
@@ -78,35 +110,47 @@ func WithAnthropicHTTPClient(client option.HTTPClient) AnthropicOption {
 
 // WithAnthropicMaxTokens sets the default max output tokens.
 func WithAnthropicMaxTokens(n int) AnthropicOption {
-	return func(c *anthropicDriverConfig) { c.maxTokens = n }
+	return func(c *anthropicDriverConfig) { c.maxTokens = n; c.maxTokensExplicit = n > 0 }
 }
 
-// WithAnthropicThinkingBudget enables extended thinking with the given token
-// budget. Believed required for DeepSeek V4+ models via their
-// Anthropic-compatible endpoint — without it, multi-turn conversations with
-// tool calls were reported to fail with HTTP 400 "reasoning_content must be
-// passed back to the API".
-//
-// UNVERIFIED for this endpoint. A 2026-08-04 probe disproved the equivalent
-// claim on DeepSeek's OpenAI-compatible endpoint (/v1/chat/completions returns
-// 200 with reasoning_content omitted, tool calls included). That probe does NOT
-// cover the Anthropic-compatible endpoint (/anthropic), which is a separate
-// wire protocol and may genuinely require this. Verify before relying on
-// either reading.
+// WithAnthropicThinkingBudget sets thinking.budget_tokens for extended
+// (manual) thinking — thinking.type "enabled". Per the official docs
+// (platform.claude.com/docs/en/build-with-claude/extended-thinking): it is the
+// only thinking mode on Claude 4.5-series models, deprecated on Claude 4.6,
+// and rejected with HTTP 400 on Claude 4.7 and later. DeepSeek's /anthropic
+// endpoint ignores budget_tokens (api-docs.deepseek.com/guides/anthropic_api).
+// When thinking_mode is unset and no effort is configured, a positive budget
+// selects type "enabled" (Story 79.1 AC2 rule 3).
 func WithAnthropicThinkingBudget(n int) AnthropicOption {
 	return func(c *anthropicDriverConfig) { c.thinkingBudget = n }
 }
 
-// WithAnthropicEffort sets MessageNewParams.OutputConfig.Effort (the migration
-// target replacing thinking_budget for Opus 4.6/Sonnet 4.6+). The value is
+// WithAnthropicEffort sets MessageNewParams.OutputConfig.Effort. The value is
 // passed through verbatim — OutputConfigEffort is an open string type with no
 // runtime validation, so vendor-future levels work without a code change; the
-// SDK predefined constants (low/medium/high/max) are reference only, NOT a
-// whitelist. When set it takes priority and the thinkingBudget path is skipped;
-// the budget path is RETAINED as the fallback for DeepSeek V4 Anthropic-compat
-// endpoints (see WithAnthropicThinkingBudget). Empty = unset.
+// SDK predefined constants are reference only, NOT a whitelist. Story 79.1
+// AC3: effort is independent of the thinking type — it is always sent when
+// set, alongside budget_tokens when thinking_mode is "enabled" (the official
+// Claude Opus 4.5 shape). Empty = unset.
 func WithAnthropicEffort(effort string) AnthropicOption {
 	return func(c *anthropicDriverConfig) { c.effort = effort }
+}
+
+// WithAnthropicThinkingMode sets thinking.type verbatim (Story 79.1 D1). No
+// validation and no model-name inference: "adaptive", "enabled", "disabled",
+// "between_tools" (Claude Sonnet 5.5) and any future type pass through; a value
+// the model rejects comes back as the API's own HTTP 400. Empty = derive:
+// effort set → "adaptive"; else thinking_budget > 0 → "enabled"; else omit.
+// The single reserved value "omit" is NOT passed through: it suppresses the
+// thinking field entirely (effort is still sent).
+func WithAnthropicThinkingMode(mode string) AnthropicOption {
+	return func(c *anthropicDriverConfig) { c.thinkingMode = mode }
+}
+
+// WithAnthropicThinkingDisplay sets thinking.display verbatim for the adaptive
+// and enabled types (Story 79.1 D2). Empty = "summarized".
+func WithAnthropicThinkingDisplay(display string) AnthropicOption {
+	return func(c *anthropicDriverConfig) { c.thinkingDisplay = display }
 }
 
 // WithAnthropicSDKOption appends a raw SDK request option.
@@ -121,7 +165,7 @@ func WithAnthropicSDKOption(opt option.RequestOption) AnthropicOption {
 func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 	cfg := anthropicDriverConfig{
 		timeout:   DefaultTimeout,
-		maxTokens: 4096,
+		maxTokens: anthropicBaseMaxTokens,
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -132,13 +176,16 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
 	client := anthropic.NewClient(cfg.sdkOpts...)
 	return &AnthropicDriver{
-		client:           client,
-		name:             name,
-		defaultModel:     cfg.model,
-		defaultTimeout:   cfg.timeout,
-		defaultMaxTokens: cfg.maxTokens,
-		thinkingBudget:   cfg.thinkingBudget,
-		effort:           cfg.effort,
+		client:            client,
+		name:              name,
+		defaultModel:      cfg.model,
+		defaultTimeout:    cfg.timeout,
+		defaultMaxTokens:  cfg.maxTokens,
+		maxTokensExplicit: cfg.maxTokensExplicit,
+		thinkingBudget:    cfg.thinkingBudget,
+		effort:            cfg.effort,
+		thinkingMode:      cfg.thinkingMode,
+		thinkingDisplay:   cfg.thinkingDisplay,
 	}
 }
 
@@ -299,10 +346,58 @@ func (d *AnthropicDriver) resolveEffort(req LLMRequest) string {
 	return d.effort
 }
 
+// resolveThinkingMode implements Story 79.1 AC2's three-level fallback:
+// explicit thinking_mode > "adaptive" when effort is set > "enabled" when a
+// budget is set > "" (no thinking field). Verbatim — no whitelist.
+func (d *AnthropicDriver) resolveThinkingMode(effort string) string {
+	switch {
+	case d.thinkingMode == anthropicThinkingModeOmit:
+		return ""
+	case d.thinkingMode != "":
+		return d.thinkingMode
+	case effort != "":
+		return "adaptive"
+	case d.thinkingBudget > 0:
+		return "enabled"
+	default:
+		return ""
+	}
+}
+
+// buildParams builds params for the default (streaming) transport. Kept as
+// the two-argument entry point used across the test suite.
 func (d *AnthropicDriver) buildParams(req LLMRequest, tools []ToolDef) anthropic.MessageNewParams {
+	params, _ := d.buildParamsFor(req, tools, true)
+	return params
+}
+
+// buildParamsFor builds the request params plus any request options needed
+// for fields the SDK union cannot express (a thinking.type outside
+// enabled/disabled/adaptive is injected as raw JSON, Story 79.1 AC2).
+// streaming selects the thinking-aware default max_tokens (AC5).
+func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, streaming bool) (anthropic.MessageNewParams, []option.RequestOption) {
+	effort := d.resolveEffort(req)
+	mode := d.resolveThinkingMode(effort)
+	thinkingOn := mode != "" && mode != "disabled"
+
 	maxTokens := int64(req.MaxTokens)
 	if maxTokens <= 0 {
-		maxTokens = int64(d.defaultMaxTokens)
+		switch {
+		case d.maxTokensExplicit:
+			maxTokens = int64(d.defaultMaxTokens)
+		case thinkingOn && streaming:
+			maxTokens = anthropicThinkingMaxTokensStream
+		case thinkingOn:
+			maxTokens = anthropicThinkingMaxTokensCall
+			// The SDK also enforces per-model non-streaming caps (e.g. 8192 for
+			// Claude Opus 4 / 4.1); stay under them so the default never fails
+			// client-side.
+			if limit, ok := constant.ModelNonStreamingTokens[string(d.resolveModel(req))]; ok && int64(limit) < maxTokens {
+				maxTokens = int64(limit)
+			}
+		default:
+			maxTokens = int64(d.defaultMaxTokens)
+		}
 	}
 
 	params := anthropic.MessageNewParams{
@@ -311,20 +406,37 @@ func (d *AnthropicDriver) buildParams(req LLMRequest, tools []ToolDef) anthropic
 		MaxTokens: maxTokens,
 	}
 
-	// Reasoning effort (migration target): OutputConfig.Effort takes priority
-	// when set; the thinkingBudget path is RETAINED as the fallback (believed
-	// required by DeepSeek V4 Anthropic-compat endpoints — see
-	// WithAnthropicThinkingBudget, whose doc comment records that this HTTP 400
-	// claim is unverified for /anthropic). Effort is an open string type →
-	// passed through verbatim, no validation/mapping.
-	switch effort := d.resolveEffort(req); {
-	case effort != "":
+	// AC3: effort is independent of the thinking type.
+	if effort != "" {
 		params.OutputConfig.Effort = anthropic.OutputConfigEffort(effort)
-	case d.thinkingBudget > 0:
-		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(d.thinkingBudget))
-		if params.MaxTokens <= int64(d.thinkingBudget) {
-			params.MaxTokens = int64(d.thinkingBudget) + params.MaxTokens
+	}
+
+	display := d.thinkingDisplay
+	if display == "" {
+		display = anthropicDefaultThinkingDisplay
+	}
+	var reqOpts []option.RequestOption
+	switch mode {
+	case "":
+		// No thinking field — byte-identical to the pre-79.1 request.
+	case "adaptive":
+		params.Thinking.OfAdaptive = &anthropic.ThinkingConfigAdaptiveParam{
+			Display: anthropic.ThinkingConfigAdaptiveDisplay(display),
 		}
+	case "enabled":
+		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(d.thinkingBudget))
+		params.Thinking.OfEnabled.Display = anthropic.ThinkingConfigEnabledDisplay(display)
+		// budget_tokens must be < max_tokens. Add the 4096 base as headroom —
+		// not the (larger) thinking default — so a call-path request does not
+		// overshoot the SDK's non-streaming guard (see constants above).
+		if params.MaxTokens <= int64(d.thinkingBudget) {
+			params.MaxTokens = int64(d.thinkingBudget) + anthropicBaseMaxTokens
+		}
+	case "disabled":
+		params.Thinking.OfDisabled = &anthropic.ThinkingConfigDisabledParam{}
+	default:
+		// Outside the SDK union (e.g. "between_tools"): inject verbatim, no display.
+		reqOpts = append(reqOpts, option.WithJSONSet("thinking", map[string]any{"type": mode}))
 	}
 
 	if req.SystemPrompt != "" {
@@ -344,7 +456,7 @@ func (d *AnthropicDriver) buildParams(req LLMRequest, tools []ToolDef) anthropic
 
 	applyCacheControlToMessageHistory(params.Messages)
 
-	return params
+	return params, reqOpts
 }
 
 // --- Cache control helpers ---
@@ -383,8 +495,8 @@ func (d *AnthropicDriver) callInternal(ctx context.Context, req LLMRequest, tool
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	params := d.buildParams(req, tools)
-	msg, err := d.client.Messages.New(ctx, params)
+	params, reqOpts := d.buildParamsFor(req, tools, false)
+	msg, err := d.client.Messages.New(ctx, params, reqOpts...)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, NewLLMError(d.name, 0, ErrTimeout)
@@ -467,8 +579,8 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 	// Timeout applies as an idle timeout on the SSE event stream (see streamtimeout.go).
 	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
 
-	params := d.buildParams(req, tools)
-	stream := d.client.Messages.NewStreaming(ctx, params)
+	params, reqOpts := d.buildParamsFor(req, tools, true)
+	stream := d.client.Messages.NewStreaming(ctx, params, reqOpts...)
 
 	ch := make(chan StreamEvent, streamChanBuffer)
 

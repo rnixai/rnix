@@ -276,8 +276,8 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 
 | Driver | 机制 | 写入位置 | 已知取值 | 备注 |
 |--------|------|----------|----------|------|
-| `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**（小写） | 空=省略字段 |
-| `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/max（小写） | **迁移**：effort 优先；`thinking_budget` 路径**保留为降级**（DeepSeek V4 Anthropic-兼容端点多轮工具调用必需，缺失 HTTP 400） |
+| `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 空=省略字段；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时不能调工具（Epic 79.5 Responses driver） |
+| `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/xhigh/max（小写） | **Story 79.1**：effort 与 thinking 类型独立；`thinking_mode`（透传到 `thinking.type`）留空时按三级推导：设了 effort → `adaptive`、设了 budget → `enabled`、都没设 → 不发；唯一保留值 `omit` 不透传，表示不发 thinking 字段，用于恢复「只发 effort」的旧请求形态；`thinking_display` 默认 `summarized`；`thinking_budget` 仅用于 extended thinking（Claude 4.5；4.7+ 返回 400；DeepSeek `/anthropic` 忽略）；开思考且未配 `max_tokens` 时默认 32000（流式）/ 16000（call） |
 | `gemini` | API 参数 | `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | **迁移**：level 与 `thinking_budget` **互斥**（Gemini 3 同传两者报错）；level 非空时不传 budget；budget 保留给 Gemini ≤2.5 |
 | `claude-cli` | CLI flag | `--effort <value>`（内置 args → effort → extraArgs） | 透传 | 旧版 CLI 不识别 `--effort` 会自行报错（见「Claude CLI Driver 兼容性约定」，MVP 不做 probe） |
 | `codex-cli` | CLI flag | `-c model_reasoning_effort=<value>` | 透传 | 空=不追加 |

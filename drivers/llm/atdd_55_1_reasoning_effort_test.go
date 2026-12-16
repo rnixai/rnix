@@ -130,24 +130,31 @@ func TestAnthropicDriver_Effort_Empty_NoRegression(t *testing.T) {
 	}
 }
 
-// TestAnthropicDriver_Effort_PriorityOverBudget verifies effort takes priority:
-// when both are set, OutputConfig.Effort is used and the budget path is skipped.
-func TestAnthropicDriver_Effort_PriorityOverBudget(t *testing.T) {
+// TestAnthropicDriver_Effort_WithBudget_DefaultsToAdaptive: Story 79.1 replaced
+// the old "effort wins, budget dropped" exclusivity. With effort + budget and no
+// thinking_mode, the type derives to "adaptive" (which carries no budget) and
+// effort is still sent; an explicit thinking_mode "enabled" makes all three
+// coexist (covered by TestATDD_79_1_EnabledBudgetAndEffortCoexist).
+func TestAnthropicDriver_Effort_WithBudget_DefaultsToAdaptive(t *testing.T) {
 	d := NewAnthropicDriver("test",
 		WithAnthropicThinkingBudget(8192),
 		WithAnthropicEffort("high"),
 	)
 	params := d.buildParams(LLMRequest{Intent: "hi"}, nil)
 	if string(params.OutputConfig.Effort) != "high" {
-		t.Errorf("OutputConfig.Effort = %q, want high (priority)", params.OutputConfig.Effort)
+		t.Errorf("OutputConfig.Effort = %q, want high", params.OutputConfig.Effort)
+	}
+	if params.Thinking.OfAdaptive == nil {
+		t.Errorf("Thinking = %+v, want adaptive (derived from effort)", params.Thinking)
 	}
 	if params.Thinking.GetBudgetTokens() != nil {
-		t.Errorf("Thinking budget set despite effort priority, want nil")
+		t.Errorf("adaptive thinking must not carry budget_tokens")
 	}
 }
 
-// TestAnthropicDriver_Budget_RetainedWithoutEffort locks 防回归: with no effort,
-// the thinking-budget path (DeepSeek V4 Anthropic-compat, HTTP 400 防回归) is intact.
+// TestAnthropicDriver_Budget_RetainedWithoutEffort locks 防回归: with no effort and
+// no thinking_mode, a budget still selects extended thinking (type "enabled") —
+// the only thinking mode on Claude 4.5-series models.
 func TestAnthropicDriver_Budget_RetainedWithoutEffort(t *testing.T) {
 	d := NewAnthropicDriver("test", WithAnthropicThinkingBudget(8192))
 	params := d.buildParams(LLMRequest{Intent: "hi"}, nil)
