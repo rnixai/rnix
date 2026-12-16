@@ -213,9 +213,11 @@ type LLMResponse struct {
 	// ReasoningTokens is the provider-reported reasoning/thinking token count
 	// (Story 79.6). Informational only: never folded into TokensUsed,
 	// OutputTokens or any cumulative counter. Semantics differ per provider —
-	// OpenAI / Anthropic / codex report it as a subset of OutputTokens, Gemini
-	// reports thoughts separately from candidates (not included in
-	// OutputTokens). Zero when the provider exposes no such count.
+	// OpenAI / Anthropic / codex report it as a subset of OutputTokens; Gemini
+	// is treated as reporting thoughts separately from candidates (not in
+	// OutputTokens) — inferred from the Interactions API docs, not verbatim
+	// documented for generateContent's usageMetadata. Zero when the provider
+	// exposes no such count.
 	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
 	CostUSD         float64 `json:"cost_usd,omitempty"`
 	StopReason      string  `json:"stop_reason,omitempty"`

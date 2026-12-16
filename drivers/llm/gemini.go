@@ -333,8 +333,10 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 		out.InputTokens = int(resp.UsageMetadata.PromptTokenCount)
 		out.OutputTokens = int(resp.UsageMetadata.CandidatesTokenCount)
 		out.CachedInputTokens = int(resp.UsageMetadata.CachedContentTokenCount)
-		// Story 79.6: thoughts are reported separately from candidates and are
-		// NOT part of OutputTokens here (unlike OpenAI / Anthropic).
+		// Story 79.6: thoughts are treated as separate from candidates, so NOT
+		// part of OutputTokens here (unlike OpenAI / Anthropic). Inferred from
+		// the Interactions API docs (thought tokens a separate additive bucket);
+		// not verbatim documented for generateContent's usageMetadata.
 		out.ReasoningTokens = int(resp.UsageMetadata.ThoughtsTokenCount)
 		out.TokensUsed = int(resp.UsageMetadata.TotalTokenCount)
 	}
