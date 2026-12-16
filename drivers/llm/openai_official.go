@@ -355,6 +355,9 @@ func (d *OpenAIDriver) convertCompletion(c *openai.ChatCompletion) *LLMResponse 
 		CachedInputTokens: int(c.Usage.PromptTokensDetails.CachedTokens),
 	}
 	if len(c.Choices) > 0 {
+		// Story 79.2: provider value verbatim (OpenAI stop/length/tool_calls/
+		// content_filter; DeepSeek adds insufficient_system_resource/aborted).
+		resp.StopReason = c.Choices[0].FinishReason
 		msg := c.Choices[0].Message
 		resp.Content = msg.Content
 		resp.ToolCalls = convertSDKToolCalls(msg.ToolCalls)
@@ -499,6 +502,7 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 		}
 		if len(acc.Choices) > 0 {
 			evt.ToolCalls = convertSDKToolCalls(acc.Choices[0].Message.ToolCalls)
+			evt.StopReason = acc.Choices[0].FinishReason // Story 79.2, verbatim
 		}
 		select {
 		case ch <- evt:

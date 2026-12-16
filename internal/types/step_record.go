@@ -38,8 +38,11 @@ type StepRecord struct {
 	CachedInputTokens int             `json:"cached_input_tokens,omitempty"`
 	// CacheCreationInputTokens counts prompt-cache write tokens for the step
 	// (Story 74.1). omitempty → old rows/files decode as 0 (NFR5).
-	CacheCreationInputTokens int              `json:"cache_creation_input_tokens,omitempty"`
-	ToolCalls                []ToolCallRecord `json:"tool_calls,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// StopReason is the provider's stop/finish reason for the step, verbatim
+	// (Story 79.2). omitempty → old rows/files decode as "".
+	StopReason string           `json:"stop_reason,omitempty"`
+	ToolCalls  []ToolCallRecord `json:"tool_calls,omitempty"`
 }
 
 // ToolCallRecord 承载一次工具调用的完整 I/O 记录。

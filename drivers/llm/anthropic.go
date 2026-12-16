@@ -521,6 +521,7 @@ func (d *AnthropicDriver) convertMessage(msg *anthropic.Message) *LLMResponse {
 		CachedInputTokens:        int(msg.Usage.CacheReadInputTokens),
 		CacheCreationInputTokens: int(msg.Usage.CacheCreationInputTokens),
 		TokensUsed:               int(msg.Usage.InputTokens + msg.Usage.OutputTokens),
+		StopReason:               string(msg.StopReason), // Story 79.2, verbatim
 	}
 
 	var textParts, thinkingParts []string
@@ -638,6 +639,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 			CachedInputTokens:        int(acc.Usage.CacheReadInputTokens),
 			CacheCreationInputTokens: int(acc.Usage.CacheCreationInputTokens),
 			TokensUsed:               int(acc.Usage.InputTokens + acc.Usage.OutputTokens),
+			StopReason:               string(acc.StopReason), // Story 79.2, verbatim
 		}
 
 		// Extract reasoning blocks and tool calls from accumulated content.

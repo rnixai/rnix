@@ -1163,6 +1163,10 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			return
 		}
 
+		// Story 79.2: surface abnormal stop reasons (truncated / refusal /
+		// incomplete / unknown). Observation only — behaviour unchanged.
+		k.observeStopReason(proc, step, &resp)
+
 		// Guard: detect empty LLM response (common symptom of misconfigured provider)
 		if resp.Content == "" && resp.TokensUsed == 0 && len(resp.ToolCalls) == 0 {
 			emptyErr := fmt.Errorf("LLM returned empty response (content=\"\", tokens=0, no tool_calls) — check provider/model configuration")

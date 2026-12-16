@@ -335,6 +335,12 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 		out.CachedInputTokens = int(resp.UsageMetadata.CachedContentTokenCount)
 		out.TokensUsed = int(resp.UsageMetadata.TotalTokenCount)
 	}
+	// Story 79.2: read FinishReason BEFORE the Content == nil guard — safety
+	// refusals (SAFETY, PROHIBITED_CONTENT, ...) arrive with no content at all,
+	// so reading it later would drop exactly the case that most needs recording.
+	if len(resp.Candidates) > 0 {
+		out.StopReason = string(resp.Candidates[0].FinishReason)
+	}
 	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
 		return out
 	}
@@ -435,6 +441,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			totalTokens       int
 			toolCalls         []ToolCall
 			reasoningBlocks   []ReasoningBlock
+			stopReason        string
 		)
 
 		for resp, err := range client.Models.GenerateContentStream(
@@ -465,6 +472,11 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 				totalTokens = int(resp.UsageMetadata.TotalTokenCount)
 			}
 
+			// Story 79.2: last non-empty FinishReason wins; read before the
+			// Content == nil guard (content-less safety refusals).
+			if len(resp.Candidates) > 0 && resp.Candidates[0].FinishReason != "" {
+				stopReason = string(resp.Candidates[0].FinishReason)
+			}
 			if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
 				continue
 			}
@@ -518,6 +530,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			CachedInputTokens: cachedInputTokens,
 			ToolCalls:         toolCalls,
 			ReasoningBlocks:   reasoningBlocks,
+			StopReason:        stopReason,
 		}
 		select {
 		case ch <- evt:
