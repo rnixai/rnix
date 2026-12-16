@@ -96,7 +96,7 @@ func (k *KernelImpl) reapProcess(proc *Process) {
 		// It uses default-send so it won't block.
 		if proc.checkpointErrCh != nil {
 			select {
-			case <-proc.checkpointErrCh:
+			case <-proc.checkpointErrCh: //nolint:errcheck // draining a stale checkpoint error on teardown
 			default:
 			}
 		}

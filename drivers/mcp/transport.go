@@ -852,7 +852,7 @@ func (t *StdioTransport) closeProcessLocked() error {
 
 	start := time.Now()
 	select {
-	case <-done:
+	case <-done: //nolint:errcheck // only completion matters; the exit error of a child we are terminating is irrelevant
 		// Graceful path — child honoured SIGTERM (or had already exited).
 		return nil
 	case <-time.After(gracefulShutdownTimeout):
@@ -873,7 +873,7 @@ func (t *StdioTransport) closeProcessLocked() error {
 		// the Wait goroutine's fds; SIGKILL on a child completes in <100ms in
 		// practice. We do NOT hard-bound this wait — runaway here implies a
 		// kernel bug, and adding a watchdog would mask it.
-		<-done
+		<-done //nolint:errcheck // waiting for reap only; the kill already decided the outcome
 
 		return types.NewDriverError("Close", "",
 			fmt.Errorf("SIGTERM ignored after %v, force-killed", gracefulShutdownTimeout),

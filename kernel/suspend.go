@@ -45,7 +45,7 @@ func (k *KernelImpl) suspendProcess(proc *Process, reason string, exitCode int) 
 	// Drain checkpoint error channel (Story 30.2)
 	if proc.checkpointErrCh != nil {
 		select {
-		case <-proc.checkpointErrCh:
+		case <-proc.checkpointErrCh: //nolint:errcheck // draining a stale checkpoint error before suspend
 		default:
 		}
 	}
