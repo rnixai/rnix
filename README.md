@@ -83,16 +83,19 @@ rnix dashboard
 │  /dev/web · /dev/lsp · /dev/tasks · /dev/tty · /dev/cron│
 ├─────────────────────────────────────────────────────────┤
 │  Host OS + Multi-LLM Providers                          │
-│  Claude · Gemini · Qwen · Anthropic SDK · OpenAI-compat │
+│  Claude · Gemini · Qwen · Codex · Anthropic · OpenAI    │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ## Highlights
 
-- **7 LLM Drivers** — Claude CLI / Cursor CLI / Qwen CLI / Anthropic SDK / Gemini / OpenAI Official / OpenAI-compatible (Ollama, Groq, DeepSeek, etc.)
+- **8 LLM Drivers** — Claude CLI / Cursor CLI / Qwen CLI / Codex CLI / Anthropic SDK / Gemini / OpenAI Chat Completions (also serves DeepSeek, Ollama, Groq, OpenRouter, GLM) / OpenAI Responses API — plus a replay driver for deterministic agent-behavior tests (`rnix agtest`)
+- **Rate-Limit Resilience** — Server-declared waits honored, quota exhaustion suspends and auto-resumes the process, per-provider concurrency caps
+- **Token-Based Context Management** — Compaction and pressure hints driven by real token usage and per-model context windows, with cache-friendly prompts
 - **14 VFS Devices** — LLM, filesystem, shell, memory (commit/recall/profile), web, LSP, tasks, TTY, cron, ProcFS, MCP
 - **Agent Memory** — Persistent cross-session knowledge with security scanning and async writeback
 - **50+ Syscalls** — Stable ABI covering process, context, VFS, IPC, signal, capability, and supervisor
+- **Thinking-Aware Drivers** — Reasoning effort, Claude thinking modes and thinking-block prefix-binding protection, reasoning items replayed across turns, per-step stop reasons and reasoning token counts
 - **Interactive Debugging** — gdb-style debugger + time-travel event navigation + fork-based continuation (not deterministic replay)
 - **Multi-Pane Dashboard** — Process tree, timeline, heatmap, LLM conversation replay, debug mode
 - **Token Economy** — Budget pools (compose quota engine + per-process runtime budgets), post-hoc SLA contract evaluation feeding agent reputation scoring, skill synergy matrix

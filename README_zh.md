@@ -83,13 +83,16 @@ rnix dashboard
 │  /dev/web · /dev/lsp · /dev/tasks · /dev/tty · /dev/cron│
 ├─────────────────────────────────────────────────────────┤
 │  宿主 OS + 多 LLM 提供商                                │
-│  Claude · Gemini · Qwen · Anthropic SDK · OpenAI-compat │
+│  Claude · Gemini · Qwen · Codex · Anthropic · OpenAI    │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ## 特性亮点
 
-- **7 种 LLM 驱动** — Claude CLI / Cursor CLI / Qwen CLI / Anthropic SDK / Gemini / OpenAI 官方 / OpenAI 兼容（Ollama、Groq、DeepSeek 等）
+- **8 种 LLM 驱动** — Claude CLI / Cursor CLI / Qwen CLI / Codex CLI / Anthropic SDK / Gemini / OpenAI Chat Completions（同时服务 DeepSeek、Ollama、Groq、OpenRouter、GLM）/ OpenAI Responses API，另有用于确定性行为测试（`rnix agtest`）的 replay 驱动
+- **限流韧性** — 遵从服务端声明的等待时长，额度耗尽时挂起并在窗口重置后自动恢复，按 provider 限制并发
+- **按 token 管理上下文** — compact 与压力提示基于真实 token 用量和各模型的上下文窗口，提示词对缓存友好
+- **感知推理的驱动** — reasoning effort、Claude 思考模式与思考块前缀绑定防护、推理项跨轮回放、逐步记录停止原因与推理 token 数
 - **14 种 VFS 设备** — LLM、文件系统、Shell、记忆（commit/recall/profile）、Web、LSP、任务、TTY、Cron、ProcFS、MCP
 - **智能体记忆** — 跨会话持久知识存储，安全扫描和异步回写
 - **50+ 系统调用** — 覆盖进程、上下文、VFS、IPC、信号、能力和 Supervisor 的稳定 ABI
