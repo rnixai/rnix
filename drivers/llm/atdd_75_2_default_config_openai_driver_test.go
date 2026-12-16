@@ -34,17 +34,24 @@ func TestATDD_75_2_DefaultConfig_DeepseekUsesOpenAIDriver(t *testing.T) {
 		t.Errorf("deepseek.Driver = %q, want %q (75.2 migration)", deepseek.Driver, DriverOpenAI)
 	}
 	// 其余字段在 75.2 不得变动（AC1）。
-	if deepseek.BaseURL != "https://api.deepseek.com/v1" {
-		t.Errorf("deepseek.BaseURL = %q, want %q", deepseek.BaseURL, "https://api.deepseek.com/v1")
+	if deepseek.BaseURL != "https://api.deepseek.com" {
+		t.Errorf("deepseek.BaseURL = %q, want %q", deepseek.BaseURL, "https://api.deepseek.com")
 	}
 	if deepseek.APIKeyEnv != "DEEPSEEK_API_KEY" {
 		t.Errorf("deepseek.APIKeyEnv = %q, want %q", deepseek.APIKeyEnv, "DEEPSEEK_API_KEY")
 	}
-	if deepseek.DefaultModel != "deepseek-v4-flash" {
-		t.Errorf("deepseek.DefaultModel = %q, want %q", deepseek.DefaultModel, "deepseek-v4-flash")
+	if deepseek.DefaultModel != "deepseek-flash" {
+		t.Errorf("deepseek.DefaultModel = %q, want %q", deepseek.DefaultModel, "deepseek-flash")
 	}
-	if len(deepseek.Models) != 2 {
-		t.Errorf("len(deepseek.Models) = %d, want 2", len(deepseek.Models))
+	// deepseek-flash (current) + deepseek-v4-pro + deepseek-v4-flash (retired
+	// alias kept so configs still naming it keep a context window).
+	if len(deepseek.Models) != 3 {
+		t.Errorf("len(deepseek.Models) = %d, want 3", len(deepseek.Models))
+	}
+	for _, m := range []string{"deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"} {
+		if _, ok := deepseek.Models[m]; !ok {
+			t.Errorf("deepseek.Models missing %q", m)
+		}
 	}
 }
 
@@ -110,8 +117,8 @@ func TestATDD_75_2_Factory_CreatesOpenAIDriverForDeepseek(t *testing.T) {
 	if info.Name != "deepseek" {
 		t.Errorf("Info().Name = %q, want %q", info.Name, "deepseek")
 	}
-	if info.DefaultModel != "deepseek-v4-flash" {
-		t.Errorf("Info().DefaultModel = %q, want %q", info.DefaultModel, "deepseek-v4-flash")
+	if info.DefaultModel != "deepseek-flash" {
+		t.Errorf("Info().DefaultModel = %q, want %q", info.DefaultModel, "deepseek-flash")
 	}
 }
 

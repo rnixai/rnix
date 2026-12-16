@@ -218,8 +218,8 @@ func TestAgentLoader_Load_RealCodeAnalyst(t *testing.T) {
 	if info.Manifest.Models.Provider != "deepseek" {
 		t.Errorf("Models.Provider = %q, want %q", info.Manifest.Models.Provider, "deepseek")
 	}
-	if info.Manifest.Models.Preferred != "deepseek-v4-flash" {
-		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-v4-flash")
+	if info.Manifest.Models.Preferred != "deepseek-flash" {
+		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-flash")
 	}
 	if info.Manifest.Models.Fallback != "deepseek-v4-pro" {
 		t.Errorf("Models.Fallback = %q, want %q", info.Manifest.Models.Fallback, "deepseek-v4-pro")
@@ -554,8 +554,8 @@ func TestAgentLoader_Load_RealOrchestrator(t *testing.T) {
 	if info.Manifest.Models.Provider != "" {
 		t.Errorf("Models.Provider = %q, want empty (follows CLI --provider / default_provider)", info.Manifest.Models.Provider)
 	}
-	if info.Manifest.Models.Preferred != "deepseek-v4-flash" {
-		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-v4-flash")
+	if info.Manifest.Models.Preferred != "deepseek-flash" {
+		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-flash")
 	}
 
 	if len(info.Skills) != 1 {

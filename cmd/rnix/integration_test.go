@@ -782,8 +782,8 @@ func TestE2E_CodeAnalystAgent(t *testing.T) {
 		t.Errorf("AllowedDevices[1] = %q, want %q", proc.AllowedDevices[1], "/dev/shell")
 	}
 
-	if lastReq.Model != "deepseek-v4-flash" {
-		t.Errorf("Model = %q, want %q", lastReq.Model, "deepseek-v4-flash")
+	if lastReq.Model != "deepseek-flash" {
+		t.Errorf("Model = %q, want %q", lastReq.Model, "deepseek-flash")
 	}
 
 	output := w.String()

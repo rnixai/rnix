@@ -457,14 +457,14 @@ func TestDefaultProvidersConfig(t *testing.T) {
 	if deepseek.Driver != DriverOpenAI {
 		t.Errorf("Providers[2].Driver = %q, want %q", deepseek.Driver, DriverOpenAI)
 	}
-	if deepseek.DefaultModel != "deepseek-v4-flash" {
-		t.Errorf("Providers[2].DefaultModel = %q, want %q", deepseek.DefaultModel, "deepseek-v4-flash")
+	if deepseek.DefaultModel != "deepseek-flash" {
+		t.Errorf("Providers[2].DefaultModel = %q, want %q", deepseek.DefaultModel, "deepseek-flash")
 	}
 	if deepseek.APIKeyEnv != "DEEPSEEK_API_KEY" {
 		t.Errorf("Providers[2].APIKeyEnv = %q, want %q", deepseek.APIKeyEnv, "DEEPSEEK_API_KEY")
 	}
-	if got := deepseek.Models["deepseek-v4-flash"].ContextWindow; got != 1_000_000 {
-		t.Errorf("deepseek-v4-flash ContextWindow = %d, want %d", got, 1_000_000)
+	if got := deepseek.Models["deepseek-flash"].ContextWindow; got != 1_000_000 {
+		t.Errorf("deepseek-flash ContextWindow = %d, want %d", got, 1_000_000)
 	}
 }
 

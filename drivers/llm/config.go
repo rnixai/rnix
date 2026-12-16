@@ -246,8 +246,13 @@ func (c *ProvidersConfig) ResolveDefaultProvider() string {
 
 // DefaultProvidersConfig returns a built-in config with deepseek (default),
 // claude-cli, and cursor-cli providers. DeepSeek is the default provider so the
-// built-in agents reason on deepseek-v4 out of the box; it requires the
+// built-in agents reason on deepseek-flash out of the box; it requires the
 // DEEPSEEK_API_KEY environment variable at call time.
+//
+// Model/URL follow api-docs.deepseek.com (2026-12): `deepseek-flash` is the
+// current name (V4.1 Flash); `deepseek-v4-flash` was retired 2026-09-10 and is
+// only temporarily routed, so it stays in Models solely so configs still naming
+// it keep a context window. The documented OpenAI-format base URL has no /v1.
 func DefaultProvidersConfig() *ProvidersConfig {
 	return &ProvidersConfig{
 		Version:         "1",
@@ -258,11 +263,12 @@ func DefaultProvidersConfig() *ProvidersConfig {
 			{
 				Name:         "deepseek",
 				Driver:       DriverOpenAI,
-				BaseURL:      "https://api.deepseek.com/v1",
+				BaseURL:      "https://api.deepseek.com",
 				APIKeyEnv:    "DEEPSEEK_API_KEY",
-				DefaultModel: "deepseek-v4-flash",
+				DefaultModel: "deepseek-flash",
 				Models: map[string]ModelConfig{
-					"deepseek-v4-flash": {ContextWindow: 1_000_000},
+					"deepseek-flash":    {ContextWindow: 1_000_000},
+					"deepseek-v4-flash": {ContextWindow: 1_000_000}, // retired alias, temporarily routed
 					"deepseek-v4-pro":   {ContextWindow: 1_000_000},
 				},
 			},

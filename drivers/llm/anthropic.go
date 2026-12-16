@@ -592,6 +592,12 @@ func (d *AnthropicDriver) classifyError(err error) error {
 			// Story 73.1 / AC3: server overload is its own class — not a rate
 			// limit — so 73.3's quota suspension never swallows a service blip.
 			return NewLLMError(d.name, apiErr.StatusCode, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
+		case 402:
+			// DeepSeek "Insufficient Balance" (api-docs.deepseek.com/quick_start/error_codes),
+			// served on both its OpenAI-format and /anthropic endpoints. Terminal:
+			// retrying cannot top up the account, so it joins the quota class
+			// (73.3 suspension) instead of falling through as a generic error.
+			return NewLLMError(d.name, 402, NewRateLimitErrorWithWait(KindQuota, msg, retryAfter, resetAt, source))
 		case 404:
 			return NewLLMError(d.name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
 		case 400:

@@ -187,6 +187,7 @@ var knownModelContextWindows = []struct {
 	prefix string
 	window int
 }{
+	{"deepseek-flash", 1_000_000},
 	{"deepseek-v4", 1_000_000},
 	{"deepseek-r1", 128_000},
 	{"deepseek-v3", 128_000},

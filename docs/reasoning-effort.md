@@ -77,11 +77,10 @@ providers:
   # 注意：reasoning_effort 与 thinking_budget 正交，可同时配置
   - name: deepseek
     driver: openai
-    base_url: https://api.deepseek.com/v1
-    default_model: deepseek-chat
+    base_url: https://api.deepseek.com   # 官方文档地址（无 /v1）
+    default_model: deepseek-flash        # deepseek-chat/reasoner 已于 2026-07-24 停用；deepseek-v4-flash 已退役仅临时路由
     api_key_env: DEEPSEEK_API_KEY
-    reasoning_effort: high
-    thinking_budget: 8192           # DeepSeek 多轮工具调用仍需 budget，保留
+    reasoning_effort: high               # DeepSeek 取值 none/low/high/max；思考默认开启
 
   # Anthropic 原生 —— OutputConfig.Effort（迁移目标，stable）
   - name: claude-api
@@ -90,14 +89,14 @@ providers:
     api_key_env: ANTHROPIC_API_KEY
     reasoning_effort: high          # low/medium/high/max（小写）
 
-  # DeepSeek V4 经 Anthropic-兼容端点 —— 用 thinking_budget（缺失会 HTTP 400）
-  # 此处不配 reasoning_effort，沿用 budget 降级路径
+  # DeepSeek 经 Anthropic-兼容端点 —— 官方文档：budget_tokens 被忽略，
+  # 思考默认开启，深度用 output_config.effort（low/high/max）控制
   - name: deepseek-anthropic
     driver: anthropic
     base_url: https://api.deepseek.com/anthropic
-    default_model: deepseek-v4
+    default_model: deepseek-flash
     api_key_env: DEEPSEEK_API_KEY
-    thinking_budget: 8192
+    reasoning_effort: high
 
   # Gemini —— ThinkingConfig.ThinkingLevel（大写！与 thinking_budget 互斥）
   - name: gemini-high
