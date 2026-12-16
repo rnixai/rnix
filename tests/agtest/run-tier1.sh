@@ -53,7 +53,19 @@ cleanup() {
     sleep 0.1
     tries=$((tries + 1))
   done
-  rm -rf "$RNIX_RUN_XDG_RUNTIME_DIR" "$RNIX_RUN_DATA_DIR" "$RNIX_RUN_XDG_CONFIG_HOME"
+  # The socket disappearing is not the last write: CI still hit "Directory
+  # not empty" under .../global/steps after it (2026-12-16, v0.15.0 release
+  # run), so retry the removal briefly. A leftover temp dir must never turn
+  # a passing suite into a failure — the exit status is the suite's alone.
+  local rmtries=0
+  until rm -rf "$RNIX_RUN_XDG_RUNTIME_DIR" "$RNIX_RUN_DATA_DIR" "$RNIX_RUN_XDG_CONFIG_HOME" 2>/dev/null; do
+    rmtries=$((rmtries + 1))
+    if [ "$rmtries" -ge 50 ]; then
+      echo "[run-tier1] warning: could not fully remove temp dirs (ignored)" >&2
+      break
+    fi
+    sleep 0.1
+  done
   exit "$status"
 }
 trap cleanup EXIT
