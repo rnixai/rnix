@@ -420,8 +420,10 @@ func (d *OpenAIDriver) convertCompletion(c *openai.ChatCompletion) *LLMResponse 
 			}
 		}
 
-		// DeepSeek V4 特性：仅 reasoning 无 content 时，回填 content
-		if resp.Content == "" && resp.Reasoning != "" {
+		// DeepSeek V4 特性：仅 reasoning 无 content 时，回填 content。
+		// 带工具调用的轮次 content 本来就空，不回填——否则回传时推理会以
+		// 正文身份与 reasoning_content 重复出现（审计 X3，真实 API 已证实）。
+		if resp.Content == "" && resp.Reasoning != "" && len(resp.ToolCalls) == 0 {
 			resp.Content = resp.Reasoning
 		}
 	}

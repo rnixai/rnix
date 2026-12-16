@@ -371,7 +371,11 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 	}
 
 	finalContent := content.String()
-	if finalContent == "" && reasoning.Len() > 0 {
+	// A reasoning-only final answer is backfilled so it is not empty. A turn
+	// with tool calls has no content by nature: backfilling it would replay
+	// the reasoning as visible assistant text next to reasoning_content
+	// (seen on the real DeepSeek API, audit X3).
+	if finalContent == "" && reasoning.Len() > 0 && len(toolCalls) == 0 {
 		finalContent = reasoning.String()
 	}
 

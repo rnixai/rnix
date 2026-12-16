@@ -27,7 +27,7 @@
 | D4 | P3 | DeepSeek | 回传的额外字段 `reasoning`（为 OpenRouter/GLM 准备）DeepSeek 文档未提及 | 目前生产可用，但属未文档化行为，需实测确认不会 422 |
 | O2 | P2 | OpenAI | 发送已弃用的 `max_tokens`（o 系列不兼容），应为 `max_completion_tokens` | 直连 OpenAI 推理模型可能被拒；**但 DeepSeek 文档只认 `max_tokens`，不能一刀切替换** |
 | O3 | P3 | OpenAI | 未读 `completion_tokens_details.reasoning_tokens`、未设 `prompt_cache_key`、429 靠 body 文本分类 | 观测偏差 / 旧模型缓存命中率偏低 / 分类脆弱 |
-| X3 | P3 | OpenAI 驱动 + VFS | content 为空时把 reasoning 拷进 content：非流式在 `convertCompletion`，流式在 `vfsfile.go`（`finalContent == ""` 分支），两路一致 | 回传时 reasoning 同时出现在 `content` 和 `reasoning_content` 中，在 DeepSeek 上浪费上下文。需实测确认实际发生频率（带工具调用时 content 常为空） |
+| X3 | P3（✅ 已修复，见文末联调） | OpenAI 驱动 + VFS | content 为空时把 reasoning 拷进 content：非流式在 `convertCompletion`，流式在 `vfsfile.go`（`finalContent == ""` 分支），两路一致 | 回传时 reasoning 同时出现在 `content` 和 `reasoning_content` 中，在 DeepSeek 上浪费上下文。需实测确认实际发生频率（带工具调用时 content 常为空） |
 
 ---
 
@@ -205,3 +205,17 @@ provider `claude-api`（`driver: anthropic`，`claude-sonnet-5-5`，effort mediu
 | Story 79.7：resume 后主动 `drop_block` | ✅ beta 头被接受；API 报告丢弃 1 个 `prefix_binding_mismatch` 块，无 400；内核发 `prefix_rewritten` + `dropped` 事件 |
 
 仍未在真实端点验证：compact 请求的 `drop_block`、79.3 的 400 闩锁恢复（需要 Fable 5.2 才会稳定触发）、「`drop_block` 只丢失配块、保留匹配块」、OpenAI Responses 驱动、DeepSeek。
+
+## 真实端点联调（2026-12-16，DeepSeek 官方 API）
+
+provider `ds`（项目级，`driver: openai`，`deepseek-flash`，`reasoning_effort: max` 开启思考模式）与全局 `deepseek`：
+
+| 项 | 结果 |
+|---|---|
+| 连通与鉴权（base URL 不带 `/v1`，即 D3） | ✅ |
+| 思考模式 + 多步工具调用，`reasoning_content` 每轮回传 | ✅ |
+| 额外回传字段 `reasoning`（D4） | ✅ 无 422 |
+| 推理 token（`completion_tokens_details.reasoning_tokens`）、停止原因、缓存命中落盘 | ✅ |
+| X3：工具调用轮把 reasoning 回填进 content | ❌→✅ 实测确认存在：同一段推理回传了三遍（`content` / `reasoning_content` / `reasoning`），模型会把它当成已对用户说过的话。改为只在**无工具调用**时回填（只有推理的最终回答仍回填，避免空答案），非流式与流式两处同改；复测 content 为空、API 正常 |
+
+仍未在真实端点验证：DeepSeek `/anthropic` 端点（是否返回思考内容、`display` 字段）。
