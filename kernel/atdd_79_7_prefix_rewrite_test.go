@@ -98,13 +98,24 @@ func (v *bindingVerifier) handle(w http.ResponseWriter, r *http.Request) {
 		var msg struct {
 			Role    string `json:"role"`
 			Content []struct {
-				Type      string `json:"type"`
-				Signature string `json:"signature"`
+				Type      string          `json:"type"`
+				Signature string          `json:"signature"`
+				Input     json.RawMessage `json:"input"`
 			} `json:"content"`
 		}
 		_ = json.Unmarshal(m, &msg)
 		if msg.Role != "assistant" {
 			continue
+		}
+		// Like the real API: a replayed tool_use input must be a JSON object.
+		for j, c := range msg.Content {
+			if c.Type == "tool_use" && (len(c.Input) == 0 || c.Input[0] != '{') {
+				v.rejected++
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(400)
+				_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":"messages.%d.content.%d.tool_use.input: Input should be an object"}}`, i, j)
+				return
+			}
 		}
 		for j, c := range msg.Content {
 			if c.Type != "thinking" || c.Signature == prefixSig(req.System, req.Tools, req.Messages[:i]) {

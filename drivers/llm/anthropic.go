@@ -310,12 +310,11 @@ func buildAnthropicAssistantMsg(m Message) anthropic.MessageParam {
 		blocks = append(blocks, anthropic.NewTextBlock(m.Content))
 	}
 	for _, tc := range m.ToolCalls {
-		inputJSON, _ := json.Marshal(tc.Input)
 		blocks = append(blocks, anthropic.ContentBlockParamUnion{
 			OfToolUse: &anthropic.ToolUseBlockParam{
 				ID:    tc.ID,
 				Name:  tc.Name,
-				Input: inputJSON,
+				Input: anthropicToolInput(tc.Input),
 			},
 		})
 	}
@@ -323,6 +322,24 @@ func buildAnthropicAssistantMsg(m Message) anthropic.MessageParam {
 		blocks = append(blocks, anthropic.NewTextBlock(""))
 	}
 	return anthropic.NewAssistantMessage(blocks...)
+}
+
+// anthropicToolInput encodes a replayed tool_use input as a JSON object.
+// ToolUseBlockParam.Input is `any`: a []byte there is marshalled by
+// encoding/json as a base64 STRING, which the API rejects with 400
+// "tool_use.input: Input should be an object" on every request that echoes a
+// tool call. json.RawMessage is marshalled verbatim. A nil or empty input
+// (no arguments, or arguments that failed to parse) is sent as {} — the API
+// requires an object, never null.
+func anthropicToolInput(in map[string]any) json.RawMessage {
+	if len(in) == 0 {
+		return json.RawMessage("{}")
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(b)
 }
 
 // --- Tool conversion ---
