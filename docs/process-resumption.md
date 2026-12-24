@@ -10,7 +10,7 @@
 
 - **A5 状态机零改动**：不引入新的"Frozen"状态，沿用 Dead/Zombie/Suspended。Resume 不是状态转换，而是基于历史"造一个新进程"。
 - **B1 双模式 UUID**：默认 `rnix resume <uuid>` 继承原 UUID（续跑语义），`--fork` 切到新 UUID + `origin_uuid` 链路（探索语义）。
-- **C1 周期 best-effort checkpoint**：每 5 步或 30 秒写一次 `checkpoint.json`，避免长任务从头重放。失败不阻塞主推理循环。
+- **C1 best-effort checkpoint**：运行中每 5 步或 30 秒写一次 `checkpoint.json`；挂起和 daemon 正常停机时再同步写一次，记下准确的停止位置。失败不阻塞主推理循环。
 
 设计文档详见 `_bmad-output/test-artifacts/decision-42-4-time-travel-reuse.md` 和 ADR `Decision 40`。
 
@@ -18,20 +18,41 @@
 
 | 模式 | 命令 | UUID | 用途 |
 |------|------|------|------|
-| 续跑 | `rnix resume <uuid>` | 继承原 UUID | daemon 崩溃后无损恢复 |
+| 续跑 | `rnix resume <uuid>` | 继承原 UUID | 挂起、退出或 daemon 崩溃后接着跑 |
 | 分叉 | `rnix resume --fork <uuid>` | 新 UUID + origin_uuid | git 式探索 |
 | 截断分叉 | `rnix resume --fork --from-step N <uuid>` | 新 UUID | 从历史中段重试 |
 | Compose 节点 | `rnix compose resume --node <name>` | 复用上述 | DAG 失败节点单独恢复 |
 
 实现层面：
-- 续跑 + Suspended 状态：走 `checkpoint.json` 全量上下文恢复（Story 30.4 / 42.2 路径），效率最高。
-- 续跑 + Dead/Zombie：走 `resumeFromHistory`（steps.jsonl 重放），无 checkpoint 兜底。
+- 所有状态（Suspended / Dead / Zombie，在内存或只在磁盘）走同一个函数 `resumeFromDisk`（`kernel/resume.go`）。
+- 对话历史从 `checkpoint.json` 和 `steps.jsonl` 里取较新的一份。checkpoint 损坏时自动改用 `steps.jsonl`。
 - 分叉：新 PID + 新 UUID，`OriginUUID` 字段链接到父，便于 Dashboard 显示血缘。
-- 截断分叉：`--from-step` 仅在 history 路径生效；和 checkpoint 冲突时直接报错（ErrInvalid）。
+- 截断分叉：`--fork --from-step N` 从 `steps.jsonl` 截断重放，有没有 checkpoint 都可以。不带 `--fork` 时，只要存在 checkpoint 就不能回退到别的步。
+
+## 恢复哪些内容
+
+| 内容 | 来源 |
+|------|------|
+| system prompt | `process-meta.json` 里冻结的原文，恢复前后逐字节相同；文件缺失时重新合成（有损，会记日志） |
+| 对话历史 | `checkpoint.json` 或 `steps.jsonl` |
+| provider、model、工具白名单、MCP 挂载、token 累计 | `proc-info.json` |
+| 启动参数：step timeout、token/花费上限、fallback、循环检测阈值、compact 阈值、grace period、planning、language 等 | `proc-info.json` 的 `launch`；旧数据没有这一项，step timeout 回落 5 分钟，其余用默认值 |
+
+- **正在等子进程的父进程**：恢复后继续等同一个子进程；子进程已经结束的，直接取它的结果，不会重复派生。分叉出来的进程不接管原来的子进程。
+- **挂起时被打断的其他工具调用**：补一条「已中断，可能没有执行」的结果，由模型自行确认当前状态。
+- **因 `context_full` 挂起的进程**：恢复时先压缩上下文，再继续推理。
+
+### CLI provider 的限制
+
+`claude-cli`、`codex-cli`、`cursor-cli`、`qwen-cli` 由外部 CLI 自己管理会话，rnix 目前不能续接。恢复这类进程时会开一个新会话，**从原始任务重新开始，已经做过的步骤可能重复执行**。rnix 会：
+
+- 打印警告，并记录 `ResumeWarning` 事件；
+- 在任务文本后面注明「这是继续之前的任务」，并附上 `--new-input` 的内容和上一轮的结果；
+- 不对这类进程做自动 compact（它们不会收到 rnix 保存的历史）。
 
 ## 韧性与 gc 协同
 
-42-2 周期 checkpoint（默认每 5 步 / 30 秒）保证：daemon crash 时可以从最近的 checkpoint 而非进程起点重放。checkpoint.json 也是 `.rnix/data/steps/<uuid>/` 下的文件之一，gc 清理 UUID 目录时一并清除——这是预期行为，因为 gc 只清 Dead/Zombie 进程（AC#3），而 Suspended/Running 进程永久豁免（用户主动 resume 之前 checkpoint 不会被回收）。
+daemon 崩溃时来不及写最后的 checkpoint，此时用 `steps.jsonl` 里更新的步骤，最多丢失正在进行的那一步。checkpoint.json 也是 `.rnix/data/steps/<uuid>/` 下的文件之一，gc 清理 UUID 目录时一并清除——这是预期行为，因为 gc 只清 Dead/Zombie 进程（AC#3），而 Suspended/Running 进程永久豁免（用户主动 resume 之前 checkpoint 不会被回收）。
 
 gc 策略（Story 42.5）：
 
@@ -67,14 +88,12 @@ rnix gc --json           # JSON 输出（隐含 --force）
   — gc 已自动清理。检查 `gc.retention_days` / `max_entries` 配置；如果想保留更久，调大数值并重启 daemon。
 - `ErrNotFound: no data found for UUID xxx: never spawned or never persisted`
   — UUID 拼写错误，或被手动 `rm -rf .rnix/data/steps/<uuid>` 删除。`rnix ps --history` 查实际可用 UUID。
-- `ErrNotFound: checkpoint not found for UUID xxx`
-  — Suspended 路径必需 checkpoint.json。如果是 Dead 进程，应该走 history 路径，检查 ResumeWithOpts 的状态分支是否正确。
 - `ErrInvalid: from_step N invalid (must be >= 0)`
   — `--from-step` 必须非负。
 - `ErrInvalid: from_step N exceeds total steps M`
   — `--from-step` 超过 steps.jsonl 的实际行数。
-- `ErrInvalid: from_step N requires history path; checkpoint at step M (full snapshot, no partial replay)`
-  — `--from-step` 与 checkpoint 不兼容。先 `--fork` 切到 history 路径。
+- `ErrInvalid: from_step N requires history path; checkpoint at step M (full snapshot, no partial replay); use --fork`
+  — 不带 `--fork` 不能回退到别的步，加上 `--fork` 重试。
 - `ErrInvalid: process with UUID xxx is in Running state, cannot resume`
   — 进程还在跑。先 `rnix kill -SIGPAUSE <pid>` 暂停，或等待 complete。
 

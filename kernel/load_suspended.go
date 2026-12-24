@@ -66,12 +66,24 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 		// the daemon restart. UUID-based BuildProcessTree relies on
 		// ParentUUID, not PPID, so the tree linkage survives.
 		proc.CtxSize = info.CtxSize
-		proc.MaxSteps = info.MaxSteps
-		proc.Provider = info.Provider
-		proc.Model = info.Model
-		proc.ReasoningEffort = info.ReasoningEffort
-		// Story 79.3: drop_block latch survives daemon restart on purpose.
-		proc.ThinkingBindingDrop = info.ThinkingBindingDrop
+		// Re-attach ProjectConfig so project-only LLM providers are available.
+		projectDirCandidate := info.ProjectDir
+		if projectDirCandidate == "" {
+			log.Printf("[load_suspended] uuid=%s: project_dir missing in proc-info.json — skipping project context", info.UUID)
+		}
+		if projectDirCandidate != "" && k.projectConfigLoader != nil {
+			if pcfg, perr := k.projectConfigLoader(projectDirCandidate); perr != nil {
+				log.Printf("[load_suspended] uuid=%s: projectConfigLoader(%q) failed: %v — placeholder loaded without project context",
+					info.UUID, projectDirCandidate, perr)
+			} else if pcfg != nil {
+				proc.ProjectConfig = pcfg
+				if pcfg.ProjectDir != "" {
+					k.vfs.SetWorkDir(proc.PID, pcfg.ProjectDir)
+				}
+			}
+		}
+
+		k.restoreProcState(proc, info)
 		// PrimaryDevice — Epic 44 follow-up fix: persist + restore so a
 		// daemon-restart placeholder routes through resumeOneForSubtree's
 		// reasonStep-driven branch instead of falling into the PrimaryDevice==""
@@ -93,32 +105,7 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 					info.UUID, info.Provider, derr)
 			}
 		}
-		proc.ContextWindow = info.ContextWindow
-		proc.AllowedDevices = append([]string(nil), info.AllowedDevices...)
-		// Story 37.6 — restore the device blocklist symmetric to AllowedDevices so
-		// a Suspended process revived after a daemon restart keeps the
-		// anti-recursive-orchestration guard (deny /dev/intent) installed at spawn.
-		proc.DeniedDevices = append([]string(nil), info.DeniedDevices...)
-		// Story 54.1 (NFR87) — restore the tool-name whitelist symmetric to
-		// AllowedDevices; legacy suspended snapshots without it rebuild by
-		// expanding AllowedDevices so revived processes keep tool-level enforcement.
-		k.restoreAllowedTools(proc, info.AllowedTools)
-		proc.ContextBudget = info.ContextBudget
-		proc.ComposeNode = info.ComposeNode
-		proc.ComposeDeps = append([]string(nil), info.ComposeDeps...)
-		proc.PipelineIndex = info.PipelineIndex
-		proc.PipelineTotal = info.PipelineTotal
 		proc.ResumedFromStep = info.ResumedFromStep
-		// Story 71.3 AC5 — restore the explicit compact timeout so rehydrate's
-		// resolveCompactTimeout sees a non-zero field and skips derivation.
-		// Without this, daemon restart silently replaces the operator's explicit
-		// value with a derived one, and the next SaveProcInfo (flag=false)
-		// permanently erases it from disk. Shape copied from resume.go:965-967.
-		if info.CompactTimeout > 0 {
-			proc.CompactTimeout = info.CompactTimeout
-			proc.compactTimeoutExplicit = true
-		}
-
 		proc.mu.Lock()
 		proc.SuspendReason = info.SuspendReason
 		// Story 73.3 / D1 — restore the quota wake instant: daemon restart must
@@ -128,52 +115,9 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 		proc.ResumeAt = info.ResumeAt
 		proc.pausedAt = info.PausedAt
 		proc.pausedTotal = info.PausedTotal
-		proc.TokensUsed = info.TokensUsed
-		// Story 74.2 — third restore path (epic 漏列, create-story 修正 3):
-		// daemon-restart placeholder revival must carry the four-way
-		// cumulatives or suspend → restart → resume zeroes them.
-		proc.CumInputTokens = info.CumInputTokens
-		proc.CumCachedInputTokens = info.CumCachedInputTokens
-		proc.CumCacheCreationInputTokens = info.CumCacheCreationInputTokens
-		proc.CumOutputTokens = info.CumOutputTokens
-		// Story 71.1 code-review P1: same rationale as resumeFromHistory — the
-		// backpressure numerator must be live from step one, not 0 until the
-		// first post-resume LLM response.
-		proc.LastInputTokens = info.LastInputTokens
 		proc.CreatedAt = info.CreatedAt
 		proc.LastHeartbeat = info.LastHeartbeat
-		// Story 48.1 — pre-populate MCPMounts / mcpConfigs from disk so
-		// downstream rehydrate consumers (mcp_instructions section if the
-		// SystemPrompt fallback path triggers) see the original set BEFORE
-		// reattachMCPMounts (called after Resurrect emit) prunes failures.
-		if len(info.MCPMounts) > 0 {
-			paths := make([]string, 0, len(info.MCPMounts))
-			cfgs := make([]vfs.MCPConfig, 0, len(info.MCPMounts))
-			for _, m := range info.MCPMounts {
-				paths = append(paths, m.Path)
-				cfgs = append(cfgs, m.Config)
-			}
-			proc.MCPMounts = paths
-			proc.mcpConfigs = cfgs
-		}
 		proc.mu.Unlock()
-
-		// Re-attach ProjectConfig so project-only LLM providers are available.
-		projectDirCandidate := info.ProjectDir
-		if projectDirCandidate == "" {
-			log.Printf("[load_suspended] uuid=%s: project_dir missing in proc-info.json — skipping project context", info.UUID)
-		}
-		if projectDirCandidate != "" && k.projectConfigLoader != nil {
-			if pcfg, perr := k.projectConfigLoader(projectDirCandidate); perr != nil {
-				log.Printf("[load_suspended] uuid=%s: projectConfigLoader(%q) failed: %v — placeholder loaded without project context",
-					info.UUID, projectDirCandidate, perr)
-			} else if pcfg != nil {
-				proc.ProjectConfig = pcfg
-				if pcfg.ProjectDir != "" {
-					k.vfs.SetWorkDir(proc.PID, pcfg.ProjectDir)
-				}
-			}
-		}
 
 		// Rehydrate the in-memory runtime state (ctx + tool defs + skill
 		// bodies + mcp paths) before the state transition so an observable
@@ -190,7 +134,7 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 		// Reasoned-tool placeholders are required to carry primary_device on
 		// disk. When the snapshot predates this field (legacy data) we still
 		// load the placeholder so the user can manually `rnix resume <uuid>`
-		// — that path goes through ResumeWithOpts → resumeFromHistory which
+		// — that path goes through ResumeWithOpts → resumeFromDisk which
 		// re-derives PrimaryDevice from Provider. The dashboard `r` path,
 		// however, will misroute legacy placeholders into the script-runner
 		// branch until a re-resume rewrites their proc-info.json.
@@ -313,16 +257,23 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 // execution state so `rnix apply` reconnection (Phase 1) finds them Running
 // rather than Suspended.
 func (k *KernelImpl) AutoResumeDaemonShutdown() int {
-	var targets []string
+	var procs []*Process
 	k.procTable.Range(func(_ types.PID, proc *Process) bool {
 		if proc.GetState() == types.StateSuspended && proc.GetSuspendReason() == "daemon_shutdown" {
-			targets = append(targets, proc.UUID)
+			procs = append(procs, proc)
 		}
 		return true
 	})
+	// Parents first: resuming one also wakes the children it was waiting for.
+	slices.SortFunc(procs, func(a, b *Process) int { return a.CreatedAt.Compare(b.CreatedAt) })
 
 	resumed := 0
-	for _, uuid := range targets {
+	for _, proc := range procs {
+		uuid := proc.UUID
+		if live, ok := k.GetProcessByUUID(uuid); ok && live.GetState() != types.StateSuspended {
+			resumed++ // woken together with its parent
+			continue
+		}
 		if _, err := k.ResumeWithOpts(uuid, ResumeOpts{}); err != nil {
 			log.Printf("[kernel] auto-resume daemon_shutdown uuid=%s failed: %v", uuid, err)
 			continue

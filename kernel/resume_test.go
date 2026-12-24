@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -526,7 +528,12 @@ func TestResume_ContextDeserialized(t *testing.T) {
 		t.Fatalf("writeCheckpoint: %v", err)
 	}
 
-	result, err := k.Resume(uuid)
+	// Hold the first round: the mock answers at once and would append to the
+	// context before the assertions below.
+	launch := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(launch) })
+	result, err := k.ResumeWithOpts(uuid, ResumeOpts{LaunchReady: launch})
 	if err != nil {
 		t.Fatalf("Resume failed: %v", err)
 	}
@@ -547,8 +554,11 @@ func TestResume_ContextDeserialized(t *testing.T) {
 		t.Fatalf("BuildPrompt: %v", buildErr)
 	}
 
-	if promptResult.SystemPrompt != "You are a test agent" {
-		t.Errorf("SystemPrompt = %q, want %q", promptResult.SystemPrompt, "You are a test agent")
+	// Without process-meta.json the prompt is rebuilt around the instructions the
+	// checkpoint carries, not reduced to them.
+	if !strings.Contains(promptResult.SystemPrompt, "You are a test agent") ||
+		len(promptResult.SystemPrompt) < 1000 {
+		t.Errorf("SystemPrompt (%d bytes) must be the full prompt including the agent instructions", len(promptResult.SystemPrompt))
 	}
 	_ = ctx // used above via GetContext
 
@@ -556,6 +566,7 @@ func TestResume_ContextDeserialized(t *testing.T) {
 		t.Errorf("Messages count = %d, want 2", len(promptResult.Messages))
 	}
 
+	release.Do(func() { close(launch) })
 	cleanupResumedProc(t, k, result.PID)
 }
 

@@ -18,7 +18,7 @@ import (
 
 // rehydrateRuntimeStateFromDisk reconstructs the in-memory runtime state that a
 // reasonStep-driven process needs to behave like a freshly-spawned one. Used by
-// both kernel/resume.go:resumeFromHistory (full resume) and
+// both kernel/resume.go:resumeFromDisk (full resume) and
 // kernel/load_suspended.go:LoadSuspendedFromDisk (Suspended placeholder
 // revival). Keeping the two paths funneled through one helper prevents the
 // silent-divergence bug that caused dashboard `r` on a daemon-restart
@@ -40,7 +40,7 @@ import (
 //
 // Returns (lastStep, totalSteps, err). totalSteps is the highest step number
 // observed in steps.jsonl regardless of any caller-side truncation; callers
-// use it for FromStep range validation (resumeFromHistory).
+// use it for FromStep range validation (resumeFromDisk).
 //
 // On success proc now has:
 //   - proc.CtxSize / proc.CtxID — freshly-allocated ctx with messages +
@@ -56,12 +56,27 @@ import (
 // On failure no partial state is published: any allocated ctx is freed.
 // Returned error is already a SyscallError suitable for IPC propagation.
 func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir string, ctxSizeHint int, maxStep int) (int, int, error) {
+	var cp *CheckpointData
+	if proc != nil && stepsDir != "" {
+		if data, err := readCheckpoint(stepsDir); err == nil && data.UUID == proc.UUID {
+			cp = data
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[rehydrate] uuid=%s: ignoring unusable checkpoint: %v", proc.UUID, err)
+		}
+	}
+	src, err := k.rehydrate(proc, stepsDir, cp, ctxSizeHint, maxStep)
+	return src.lastStep, src.totalSteps, err
+}
+
+// rehydrate is rehydrateRuntimeStateFromDisk with an already loaded checkpoint
+// (nil = none). It also reports where the conversation came from.
+func (k *KernelImpl) rehydrate(proc *Process, stepsDir string, cp *CheckpointData, ctxSizeHint int, maxStep int) (conversation, error) {
 	if proc == nil {
-		return 0, 0, NewSyscallError("Rehydrate", 0, "",
+		return conversation{}, NewSyscallError("Rehydrate", 0, "",
 			fmt.Errorf("nil proc"), types.ErrInvalid)
 	}
 	if stepsDir == "" {
-		return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+		return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 			fmt.Errorf("empty stepsDir"), types.ErrInvalid)
 	}
 
@@ -83,24 +98,27 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 			SystemPrompt string `json:"system_prompt"`
 		}
 		if err := json.Unmarshal(metaData, &meta); err != nil {
-			return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+			return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 				fmt.Errorf("parse process-meta.json: %w", err), types.ErrInternal)
 		}
 		systemPrompt = meta.SystemPrompt
 	case os.IsNotExist(metaErr):
 		log.Printf("[rehydrate] uuid=%s: process-meta.json missing (legacy snapshot or pre-suspend-meta daemon) — will synthesize fallback prompt", proc.UUID)
 	default:
-		return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+		return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 			fmt.Errorf("read process-meta.json: %w", metaErr), types.ErrInternal)
 	}
 
-	// 2. Parse steps.jsonl. maxStep applies the Story 42.3 FromStep truncation
-	//    semantics when > 0; 0 keeps the legacy "use last record" behavior used
-	//    by LoadSuspendedFromDisk.
-	stepsPath := filepath.Join(stepsDir, "steps.jsonl")
-	lastStep, messages, totalSteps, err := k.parseStepsJSONL(stepsPath, maxStep)
+	// 2. Restore the conversation. maxStep > 0 applies the Story 42.3 FromStep
+	//    truncation.
+	src, err := k.loadConversation(stepsDir, cp, maxStep)
 	if err != nil {
-		return 0, 0, err
+		return conversation{}, err
+	}
+	messages := src.messages
+	if len(messages) == 0 && proc.Intent != "" {
+		// Interrupted before the first step was recorded: start from the task.
+		messages = []rnixctx.Message{{Role: rnixctx.RoleUser, Content: proc.Intent}}
 	}
 
 	// 3. Rebuild toolMap + nativeToolDefs from VFS DeviceRegistry +
@@ -126,11 +144,11 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	//    and claude-cli bundle symlink creation fails. Loader-less or
 	//    skill-less processes leave the maps empty — that matches the
 	//    fresh-spawn path's behavior.
-	if k.skillLoader != nil && len(proc.Skills) > 0 {
+	if loadSkill, ok := k.resolveSpecializeSkillLoader(proc); ok && len(proc.Skills) > 0 {
 		bodies := make(map[string]string, len(proc.Skills))
 		dirs := make(map[string]string, len(proc.Skills))
 		for _, skillName := range proc.Skills {
-			info, err := k.skillLoader(skillName)
+			info, err := loadSkill(skillName)
 			if err != nil || info == nil {
 				log.Printf("[rehydrate] skill %q not loadable: %v (continuing with degraded prompt)", skillName, err)
 				continue
@@ -179,7 +197,7 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	proc.CtxSize = resumeCtxSize
 	cid, allocErr := k.ctxMgr.CtxAlloc(resumeCtxSize)
 	if allocErr != nil {
-		return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+		return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 			fmt.Errorf("context alloc: %w", allocErr), types.ErrInternal)
 	}
 	proc.CtxID = cid
@@ -188,7 +206,7 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	if getErr != nil {
 		_ = k.ctxMgr.CtxFree(cid)
 		proc.CtxID = 0
-		return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+		return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 			fmt.Errorf("context get: %w", getErr), types.ErrInternal)
 	}
 
@@ -201,16 +219,25 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	// are enough for the LLM to keep operating. The legacy resume is
 	// intentionally lossy and surfaced via the log line above.
 	if systemPrompt == "" {
-		sections := registerSections(proc, k, "")
+		sections := registerSections(proc, k, src.basePrompt)
 		proc.mu.Lock()
 		proc.HasSections = true
 		proc.sections = sections
 		proc.synthesizedPrompt = true
 		proc.mu.Unlock()
 		systemPrompt = sections.Build()
-		log.Printf("[rehydrate] uuid=%s: synthesized fallback SystemPrompt (%d bytes, agent_instructions empty)",
-			proc.UUID, len(systemPrompt))
+		log.Printf("[rehydrate] uuid=%s: synthesized fallback SystemPrompt (%d bytes, agent_instructions %d bytes)",
+			proc.UUID, len(systemPrompt), len(src.basePrompt))
 	}
+	if proc.OriginUUID != "" {
+		// A fork must not write into the original's scratch directory.
+		systemPrompt = strings.ReplaceAll(systemPrompt,
+			filepath.Join("scratch", proc.OriginUUID), filepath.Join("scratch", proc.UUID))
+	}
+	// Pin the prompt so process-meta.json keeps this exact text across resumes.
+	proc.mu.Lock()
+	proc.FinalSystemPrompt = systemPrompt
+	proc.mu.Unlock()
 
 	snapshot := struct {
 		SystemPrompt string            `json:"system_prompt"`
@@ -225,12 +252,12 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	if err := ctxObj.Deserialize(snapJSON); err != nil {
 		_ = k.ctxMgr.CtxFree(cid)
 		proc.CtxID = 0
-		return 0, 0, NewSyscallError("Rehydrate", proc.PID, "",
+		return conversation{}, NewSyscallError("Rehydrate", proc.PID, "",
 			fmt.Errorf("context rebuild: %w", err), types.ErrInternal)
 	}
 
 	// 7. Story 69.2 — apply the token scale to the context just allocated above.
-	//    Both callers (resumeFromHistory and LoadSuspendedFromDisk) have already
+	//    Both callers (resumeFromDisk and LoadSuspendedFromDisk) have already
 	//    inherited ContextWindow / ContextBudget from their on-disk snapshot
 	//    (proc-info.json persists context_window), so this is the one place both
 	//    disk-backed paths get the connection. resolveContextBudget re-reads
@@ -242,7 +269,7 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	k.applyCtxTokenLimit(proc)
 
 	// Story 71.3 AC5 — re-derive the compact timeout on the disk-backed resume
-	// funnel (resumeFromHistory + LoadSuspendedFromDisk both reach here). When
+	// funnel (resumeFromDisk + LoadSuspendedFromDisk both reach here). When
 	// the process had an explicit compact_timeout (opts/manifest), the caller
 	// already restored it from proc-info.json into proc.CompactTimeout (+ the
 	// explicit flag) before invoking rehydrate, so resolveCompactTimeout sees a
@@ -259,7 +286,7 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	//     headroom to run.
 	//
 	//     Placed here because this function is the shared funnel for BOTH
-	//     disk-backed paths (resumeFromHistory and LoadSuspendedFromDisk), so a
+	//     disk-backed paths (resumeFromDisk and LoadSuspendedFromDisk), so a
 	//     single call covers two callers (same reasoning as the token-scale
 	//     hookup above). Order relative to applyCtxTokenLimit is irrelevant
 	//     (unloading edits Messages, the scale edits TokenLimit), but it MUST
@@ -273,17 +300,18 @@ func (k *KernelImpl) rehydrateRuntimeStateFromDisk(proc *Process, stepsDir strin
 	//    startStep without re-parsing steps.jsonl. Use the atomic setter
 	//    rather than touching the field directly so any future readers that
 	//    race with us see the value via Load().
-	if lastStep > 0 {
-		proc.LastCompletedStep.Store(int64(lastStep))
+	if src.lastStep > 0 {
+		proc.LastCompletedStep.Store(int64(src.lastStep))
 	}
+	k.repairInterruptedToolCalls(proc)
 
-	return lastStep, totalSteps, nil
+	return src, nil
 }
 
 // reattachMCPMounts re-mounts every MCP server persisted in info.MCPMounts
 // (Story 48.1). This is the ONLY entry point that issues mountMgr.Mount on
 // the resume / load_suspended hot path; do NOT call mountMgr.Mount directly
-// from resumeFromHistory or LoadSuspendedFromDisk.
+// from resumeFromDisk or LoadSuspendedFromDisk.
 //
 // MUST be invoked AFTER k.AddProcess(proc) AND after any AttachEventWriter
 // hook so emitEvent reaches both DebugChan and events.jsonl — calling it
@@ -496,6 +524,9 @@ func (k *KernelImpl) reattachMCPMounts(proc *Process, info vfs.ProcInfo) int {
 			if err := k.ctxMgr.SetSystemPrompt(proc.CtxID, rebuilt); err != nil {
 				log.Printf("[rehydrate] uuid=%s: rebuild system prompt after mount prune failed: %v", proc.UUID, err)
 			}
+			proc.mu.Lock()
+			proc.FinalSystemPrompt = rebuilt
+			proc.mu.Unlock()
 		}
 	}
 

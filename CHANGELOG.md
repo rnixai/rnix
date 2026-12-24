@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An agent or skill whose declared tools are **all** unrecognised now fails to start with an explicit error; unknown names are logged. Previously they were dropped silently. (Skills that rnix auto-selects for an agent with no tool list of its own only log a warning.)
 - A provider whose `api_key_env` is configured but unset now fails with an authentication error naming the variable, without sending a request. Remove `api_key_env` for endpoints that need no key.
+- Resuming a process on a CLI provider (`claude-cli`, `codex-cli`, `cursor-cli`, `qwen-cli`) now prints a warning: the external session cannot be continued, so the task starts over. The input given with `--new-input` and the previous result are passed along, and these processes are no longer auto-compacted.
+- `rnix resume --fork --from-step N` works whether or not a checkpoint exists.
 - Providers with a third-party `base_url` no longer pick up the vendor SDKs' environment defaults (`OPENAI_*`, `ANTHROPIC_*`); only the key configured for that provider is sent.
 
 ### Fixed
@@ -24,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rnix skill install --force` / `update` stage and validate the new version first: a failed upgrade leaves the installed skill untouched, and files you added to it are kept.
 - `rnix skill` commands run from a project subdirectory now use the project's skills.
 - Persistent memory: unknown targets are rejected, multi-line and hand-written entries survive rewrites, and files are replaced atomically.
+- Resuming a process keeps its system prompt byte for byte (agent instructions, project rules and skills were lost or changed before), and the prompt is saved before the first step so it survives a crash.
+- Resumed processes keep the limits they were started with: step timeout, token and cost budgets, fallback provider, loop-detection and compaction settings, planning.
+- Suspending a process or stopping the daemon saves the exact conversation; a resume uses the newer of checkpoint and step history, and a damaged checkpoint no longer blocks it.
+- A parent suspended while waiting for a child goes on waiting for that child after a resume or daemon restart instead of spawning it again; resuming the child with `rnix resume` no longer leaves the parent waiting forever.
+- Steps that only spawn a sub-agent are recorded.
+- A process whose context is full tries to compact before suspending, and compacts first when resumed from the Dashboard.
+- Pausing a previously resumed process no longer makes it restart at an old step number.
 - Dashboard: typing in the Timeline or Agent Tree search box no longer triggers global shortcuts, and the Timeline query is shown while typing.
 
 ## [0.15.0] - 2026-12-16

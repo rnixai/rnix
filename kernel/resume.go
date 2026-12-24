@@ -24,6 +24,7 @@ type ResumeResult struct {
 	PID             types.PID
 	UUID            string
 	ResumedFromStep int
+	Warning         string // non-empty when the resume cannot continue the earlier session
 }
 
 // ResumeOpts holds options for the extended Resume call.
@@ -32,9 +33,8 @@ type ResumeOpts struct {
 
 	// FromStep — Story 42.3 stub: truncates history replay to the first FromStep
 	// records, then continues reasoning from step FromStep+1. 0 = no truncation.
-	// Negative values are rejected at the resume entry. Effective only on the
-	// history path; checkpoint path rejects (FromStep>0 + FromStep<cpData.LastStep).
-	// Behavior wired in dev-story; ATDD red-phase: field exists, logic pending.
+	// Negative values are rejected at the resume entry. With a checkpoint on disk
+	// only a fork can rewind (it replays steps.jsonl into a new UUID).
 	FromStep int
 
 	// ProjectConfig — Epic 42 fix: per-resume project snapshot mirroring SpawnOpts.
@@ -65,23 +65,6 @@ type ResumeOpts struct {
 	// dashboard / auto-resume / one-shot handleResume) = launch immediately, zero
 	// behavior change.
 	LaunchReady <-chan struct{}
-}
-
-// readProcInfoResult best-effort reads the previous round's final assistant
-// output from proc-info.json's result field. Empty on any miss — the caller
-// simply skips the anti-replay restoration.
-func readProcInfoResult(stepsDir string) string {
-	data, err := os.ReadFile(filepath.Join(stepsDir, "proc-info.json"))
-	if err != nil {
-		return ""
-	}
-	var info struct {
-		Result string `json:"result"`
-	}
-	if json.Unmarshal(data, &info) != nil {
-		return ""
-	}
-	return info.Result
 }
 
 // snapshotEndsWithAssistant reports whether the checkpoint context snapshot's
@@ -277,8 +260,8 @@ const SuspendReasonCLIDisconnected = "cli_disconnected"
 
 // cleanupOldProcessAndHistory removes the old in-memory Process and procHistory
 // entry that share the resume UUID. It is a no-op when fork=true (preserving
-// the original lineage for the forked branch). Called by both resumeFromCheckpoint
-// and resumeFromHistory after all new-process allocations succeed.
+// the original lineage for the forked branch). Called by resumeFromDisk after all
+// new-process allocations succeed.
 //
 // Story 48.1 code-review P4 — also releases the old process's MCP mount
 // references. Without this, a non-fork resume of a Suspended process left
@@ -309,6 +292,23 @@ func (k *KernelImpl) cleanupOldProcessAndHistory(oldProc *Process, uuid string, 
 						uuid, path, err)
 				}
 			}
+		}
+		oldProc.mu.Lock()
+		ppid := oldProc.PPID
+		sw, ew, rw := oldProc.stepWriter, oldProc.eventWriter, oldProc.rawWriter
+		oldProc.stepWriter, oldProc.eventWriter, oldProc.rawWriter = nil, nil, nil
+		oldProc.mu.Unlock()
+		if parent, ok := k.GetProcess(ppid); ok {
+			parent.RemoveChild(oldProc.PID)
+		}
+		if sw != nil {
+			_ = sw.Close()
+		}
+		if ew != nil {
+			_ = ew.Close()
+		}
+		if rw != nil {
+			_ = rw.Close()
 		}
 		k.procTable.Delete(oldProc.PID)
 		if queue, ok := k.msgQueues.LoadAndDelete(oldProc.PID); ok {
@@ -355,8 +355,8 @@ func isValidUUIDFormat(uuid string) bool {
 // Resume is a thin wrapper over ResumeWithOpts(uuid, ResumeOpts{}) — kept for
 // backward compatibility with existing callers (30-4 tests, IPC client). All new
 // code paths should call ResumeWithOpts directly. The previous standalone
-// implementation has been removed; ResumeWithOpts → resumeFromCheckpoint is
-// the single source of truth.
+// implementation has been removed; ResumeWithOpts → resumeFromDisk is the single
+// source of truth.
 func (k *KernelImpl) Resume(uuid string) (*ResumeResult, error) {
 	return k.ResumeWithOpts(uuid, ResumeOpts{})
 }
@@ -385,11 +385,8 @@ func (k *KernelImpl) compareEnvSnapshot(proc *Process, snapshot map[string]strin
 }
 
 // ResumeWithOpts is the extended Resume that supports fork mode and history-based resume.
-// It routes to the appropriate path based on process state:
-//   - Suspended in procTable → original checkpoint-based path (30-4)
-//   - Dead/Zombie in procTable → ResumeFromHistory
-//   - Running in procTable → rejected
-//   - Not in procTable → disk lookup → ResumeFromHistory
+// Suspended, zombie and dead processes, in memory or only on disk, are revived by
+// resumeFromDisk; running ones are rejected.
 func (k *KernelImpl) ResumeWithOpts(uuid string, opts ResumeOpts) (*ResumeResult, error) {
 	start := time.Now()
 
@@ -441,29 +438,14 @@ func (k *KernelImpl) ResumeWithOpts(uuid string, opts ResumeOpts) (*ResumeResult
 		log.Printf("[resume-trace] live proc found uuid=%s pid=%d state=%s tokens=%d ctx_id=%d",
 			uuid, snap.PID, state, snap.TokensUsed, snap.CtxID)
 		switch state {
-		case types.StateSuspended:
-			// Story 44.3 AC#4 — daemon-restart placeholders (created by
-			// LoadSuspendedFromDisk) have no checkpoint.json. Fall back to
-			// the history path when checkpoint is absent, mirroring the
-			// Dead/Zombie branch below. The pre-44.3 behaviour always called
-			// resumeFromCheckpoint, which failed with ErrNotFound for these
-			// placeholders.
-			if checkpointExists(baseDir, uuid) {
-				log.Printf("[resume-trace] route=resumeFromCheckpoint (Suspended+checkpoint) uuid=%s", uuid)
-				return k.resumeFromCheckpoint(uuid, opts, start)
-			}
-			log.Printf("[resume-trace] route=resumeFromHistory (Suspended+no-checkpoint) uuid=%s pid=%d", uuid, found.PID)
-			return k.resumeFromHistory(uuid, opts, start)
 		case types.StateRunning:
 			return nil, NewSyscallError("Resume", found.PID, "",
 				fmt.Errorf("process with UUID %s is in Running state, cannot resume", uuid), types.ErrInvalid)
-		case types.StateDead, types.StateZombie:
-			// Prefer checkpoint.json if present (spec L114-117: checkpoint > history).
-			// Falls back to history-based resume when no checkpoint was written.
-			if checkpointExists(baseDir, uuid) {
-				return k.resumeFromCheckpoint(uuid, opts, start)
+		case types.StateSuspended, types.StateDead, types.StateZombie:
+			if state == types.StateSuspended {
+				waitSuspendSettled(found) // its files are the input of the resume
 			}
-			return k.resumeFromHistory(uuid, opts, start)
+			return k.resumeFromDisk(uuid, opts, start)
 		default:
 			return nil, NewSyscallError("Resume", found.PID, "",
 				fmt.Errorf("process with UUID %s is in %s state", uuid, state), types.ErrInvalid)
@@ -490,611 +472,214 @@ func (k *KernelImpl) ResumeWithOpts(uuid string, opts ResumeOpts) (*ResumeResult
 			fmt.Errorf("stat steps dir: %w", err), types.ErrInternal)
 	}
 
-	// Prefer checkpoint path if checkpoint.json exists (shared with the
-	// Dead/Zombie branch above via the checkpointExists helper).
+	return k.resumeFromDisk(uuid, opts, start)
+}
+
+// resumeFromDisk revives a process from its step directory. Identity, limits and
+// permissions come from proc-info.json, the system prompt from process-meta.json,
+// and the conversation from checkpoint.json or steps.jsonl, whichever is newer
+// (see loadConversation). A checkpoint alone is enough when the other files are
+// missing.
+func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Time) (*ResumeResult, error) {
+	fail := func(pid types.PID, dev string, code types.ErrCode, err error) (*ResumeResult, error) {
+		return nil, NewSyscallError("Resume", pid, dev, err, code)
+	}
+	baseDir := FindBaseDirByUUID(k.dataDir, uuid)
+	if baseDir == "" {
+		return fail(0, "", types.ErrNotFound, fmt.Errorf("no on-disk data for UUID %s", uuid))
+	}
+	stepsDir := filepath.Join(baseDir, "steps", uuid)
+
+	// Story 42.3 — zero means "no truncation"; the upper bound is checked once
+	// steps.jsonl has been read.
+	if opts.FromStep < 0 {
+		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
+			fmt.Errorf("ErrInvalid: from_step %d invalid (must be >= 0)", opts.FromStep))
+	}
+
+	info, infoErr := readProcInfo(stepsDir)
+	haveInfo := infoErr == nil
+	if infoErr != nil && !os.IsNotExist(infoErr) {
+		return fail(0, "", types.ErrInternal, fmt.Errorf("read proc-info.json: %w", infoErr))
+	}
+	// Story 56.6: disk-level guard; the in-memory one in ResumeWithOpts misses
+	// synthetic nodes evicted from procHistory.
+	if info.Synthetic {
+		return fail(0, "", types.ErrInvalid,
+			fmt.Errorf("UUID %s is a synthetic CLI-subagent observation node and is not resumable", uuid))
+	}
+
+	var cp *CheckpointData
 	if checkpointExists(baseDir, uuid) {
-		return k.resumeFromCheckpoint(uuid, opts, start)
-	}
-
-	return k.resumeFromHistory(uuid, opts, start)
-}
-
-// resumeFromCheckpoint handles the checkpoint-based resume path (original 30-4 logic).
-func (k *KernelImpl) resumeFromCheckpoint(uuid string, opts ResumeOpts, start time.Time) (*ResumeResult, error) {
-	baseDir := FindBaseDirByUUID(k.dataDir, uuid)
-	if baseDir == "" {
-		return nil, NewSyscallError("Resume", 0, "", fmt.Errorf("no on-disk data for UUID %s", uuid), types.ErrNotFound)
-	}
-	stepsDir := filepath.Join(baseDir, "steps", uuid)
-
-	// Story 42.3 — reject negative FromStep on this path too (defensive symmetry).
-	if opts.FromStep < 0 {
-		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
-			fmt.Errorf("ErrInvalid: from_step %d invalid (must be >= 0)", opts.FromStep))
-	}
-
-	cpData, err := ReadCheckpointPublic(stepsDir)
-	if err != nil {
-		if os.IsNotExist(err) || strings.Contains(err.Error(), "checkpoint read") {
-			return nil, NewSyscallError("Resume", 0, "", fmt.Errorf("checkpoint not found for UUID %s", uuid), types.ErrNotFound)
+		data, err := readCheckpoint(stepsDir)
+		if err == nil && data.UUID != uuid {
+			err = fmt.Errorf("checkpoint UUID mismatch: got %s, want %s", data.UUID, uuid)
 		}
-		return nil, NewSyscallError("Resume", 0, "", fmt.Errorf("checkpoint corrupted: %w", err), types.ErrInvalid)
+		_, stepsErr := os.Stat(filepath.Join(stepsDir, "steps.jsonl"))
+		switch {
+		case err == nil:
+			cp = data
+		case haveInfo && stepsErr == nil:
+			log.Printf("[resume] uuid=%s: ignoring unusable checkpoint, using steps.jsonl: %v", uuid, err)
+		default:
+			return fail(0, "", types.ErrInvalid, fmt.Errorf("checkpoint corrupted: %w", err))
+		}
+	}
+	if !haveInfo && cp == nil {
+		// Story 42.5 AC#6 — tell "garbage collected" from "never spawned".
+		if k.procHistory != nil && k.procHistory.HasEverSeen(uuid) {
+			return fail(0, "", types.ErrNotFound, fmt.Errorf("process data has been garbage collected (UUID %s)", uuid))
+		}
+		return fail(0, "", types.ErrNotFound, fmt.Errorf("no data found for UUID %s: never spawned or never persisted", uuid))
 	}
 
-	if cpData.UUID != uuid {
-		return nil, NewSyscallError("Resume", 0, "", fmt.Errorf("checkpoint UUID mismatch: got %s, want %s", cpData.UUID, uuid), types.ErrInvalid)
+	// Story 42.3 — a checkpoint is one snapshot and cannot be rewound. A fork can
+	// replay steps.jsonl instead; a non-fork resume keeps both files in place, so
+	// rewinding it would leave a checkpoint from the abandoned future behind.
+	if cp != nil && opts.FromStep > 0 && opts.FromStep != cp.LastStep {
+		_, stepsErr := os.Stat(filepath.Join(stepsDir, "steps.jsonl"))
+		if !opts.Fork || !haveInfo || stepsErr != nil {
+			return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
+				fmt.Errorf("ErrInvalid: from_step %d requires history path; checkpoint at step %d (full snapshot, no partial replay); use --fork",
+					opts.FromStep, cp.LastStep))
+		}
+	}
+	// FromStep equal to the checkpoint's step is what the checkpoint holds.
+	replayTo := opts.FromStep
+	if cp != nil && opts.FromStep == cp.LastStep {
+		replayTo = 0
 	}
 
-	// Story 42.3 — checkpoint + --from-step conflict.
-	// checkpoint.json is a complete ContextSnapshot at cpData.LastStep; we cannot
-	// partially deserialize it back to an arbitrary earlier step. Reject when the
-	// caller asks for any truncation that does not exactly match the checkpoint
-	// anchor: < cpData.LastStep (would need partial replay) AND > cpData.LastStep
-	// (caller asked for steps past the snapshot — user intent silently dropped).
-	if opts.FromStep > 0 && opts.FromStep != cpData.LastStep {
-		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
-			fmt.Errorf("ErrInvalid: from_step %d requires history path; checkpoint at step %d (full snapshot, no partial replay)",
-				opts.FromStep, cpData.LastStep))
+	if cp != nil {
+		fillProcInfoFromCheckpoint(&info, &cp.ProcState)
+	}
+	contextFull := info.SuspendReason == "context_full" ||
+		strings.Contains(strings.ToLower(info.ExitReason), "context_full") ||
+		// Snapshots from before exit_reason existed carry it in result.
+		(info.ExitReason == "" && strings.Contains(strings.ToLower(info.Result), "context_full")) ||
+		(!haveInfo && cp.ProcState.SuspendReason == "context_full")
+
+	if info.Provider == "" {
+		// No default: another provider would silently change behavior and cost.
+		return fail(0, "", types.ErrInvalid, fmt.Errorf("provider missing in proc-info.json for UUID %s", uuid))
 	}
 
-	cp := cpData.ProcState
-	startStep := cpData.LastStep + 1
-	if cp.MaxSteps > 0 && startStep > cp.MaxSteps {
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("checkpoint at max step %d/%d — nothing to resume", cpData.LastStep, cp.MaxSteps), types.ErrInvalid)
-	}
-
-	// Remove old process from procTable if Suspended
+	// The old instance is removed only after every allocation below succeeded,
+	// and not at all when forking.
 	var oldProc *Process
 	if found, ok := k.GetProcessByUUID(uuid); ok {
 		oldProc = found
 	}
 
-	// Resolve the effective ProjectConfig (process-own > opts > oldProc > loader)
-	// BEFORE the LLM-device check so project-level providers (defined only in
-	// .rnix/providers.yaml) survive the same way they do on the Spawn path.
-	// cp.ProjectDir is the process's OWN project, now persisted into the checkpoint
-	// (CheckpointProcState.ProjectDir), so resolveResumeProjectConfig can honor it
-	// over a wrong operator cwd. Empty on pre-fix checkpoints → opts/oldProc fallback.
-	effPC := k.resolveResumeProjectConfig(opts, oldProc, cp.ProjectDir)
-
-	llmDevice, resolveErr := k.resolveResumeLLMDevice(effPC, cp.Provider)
+	// Resolved before the LLM-device check so providers defined only in the
+	// project's .rnix/providers.yaml are found.
+	effPC := k.resolveResumeProjectConfig(opts, oldProc, info.ProjectDir)
+	llmDevice, resolveErr := k.resolveResumeLLMDevice(effPC, info.Provider)
 	if resolveErr != nil {
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("LLM provider %q not available: %w", cp.Provider, resolveErr), types.ErrDriver)
+		return fail(0, "", types.ErrDriver, fmt.Errorf("LLM provider %q not available: %w", info.Provider, resolveErr))
 	}
 
-	if oldProc != nil {
-		// Defer cleanup of old process to AFTER all allocations succeed
-		// (see post-Open block). This avoids destroying the original on early failure.
-		// fork=true skips cleanup entirely so original keeps running.
-		_ = oldProc
-	}
-
-	proc := NewProcess(0, cp.Intent, cp.Skills)
-	// Epic 42 fix: inherit ProjectConfig so openLLMDeviceForResume + per-process
-	// VFS WorkDir match the original Spawn path. Use the resolved effPC (not
-	// opts.ProjectConfig directly) so auto-resume's empty ResumeOpts still
-	// inherits a rebuilt ProjectConfig.
+	proc := NewProcess(0, info.Intent, info.Skills)
 	proc.ProjectConfig = effPC
-	if proc.ProjectConfig != nil && proc.ProjectConfig.ProjectDir != "" {
-		k.vfs.SetWorkDir(proc.PID, proc.ProjectConfig.ProjectDir)
+	if effPC != nil && effPC.ProjectDir != "" {
+		k.vfs.SetWorkDir(proc.PID, effPC.ProjectDir)
 	}
 	if opts.Fork {
-		// Fork mode: NewProcess already generated a fresh UUIDv7; assert it
-		// differs from the origin to make the intent explicit (defensive against
-		// future NewProcess refactors).
 		if proc.UUID == "" || proc.UUID == uuid {
-			return nil, NewSyscallError("Resume", proc.PID, "",
-				fmt.Errorf("fork: new UUID generation produced empty or duplicate UUID %q", proc.UUID), types.ErrInternal)
+			return fail(proc.PID, "", types.ErrInternal,
+				fmt.Errorf("fork: new UUID generation produced empty or duplicate UUID %q", proc.UUID))
 		}
 		proc.OriginUUID = uuid
 	} else {
-		// Non-fork: inherit original UUID
 		proc.UUID = uuid
 	}
-	// Restore parent linkage from the checkpoint snapshot. Older checkpoints
-	// (written before ParentUUID was persisted) leave the field empty, which
-	// no-ops the helper — the resumed process becomes a true root, matching
-	// pre-fix behavior.
-	k.restoreParentLinkage(proc, cp.ParentUUID)
-	proc.Provider = cp.Provider
-	proc.Model = cp.Model
-	proc.ReasoningEffort = cp.ReasoningEffort
-	// Story 79.3: the drop_block latch survives resume on purpose.
-	proc.ThinkingBindingDrop = cp.ThinkingBindingDrop
-	proc.AllowedDevices = append([]string(nil), cp.AllowedDevices...)
-	proc.DeniedDevices = append([]string(nil), cp.DeniedDevices...)
-	// Story 54.1 (NFR87) — restore the tool-name whitelist; legacy checkpoints
-	// without it rebuild from AllowedDevices.
-	k.restoreAllowedTools(proc, cp.AllowedTools)
-	proc.MaxSteps = cp.MaxSteps
-	proc.ResumedFromStep = startStep
-	proc.mu.Lock()
-	proc.TokensUsed = cp.UsedTokens
-	// Story 74.2 — restore the four-way cumulatives; legacy checkpoints
-	// without them read 0 (omitempty).
-	proc.CumInputTokens = cp.CumInputTokens
-	proc.CumCachedInputTokens = cp.CumCachedInputTokens
-	proc.CumCacheCreationInputTokens = cp.CumCacheCreationInputTokens
-	proc.CumOutputTokens = cp.CumOutputTokens
-	// LastInputTokens is NOT in the checkpoint schema (only UsedTokens is), so
-	// backpressure stays silent until the first post-resume LLM response reports
-	// it. The disk path (resumeFromHistory) restores it from proc-info.json.
-	proc.Budget = ProcessBudget{MaxTokens: cp.MaxTokens, MaxCost: cp.MaxCost, UsedCost: cp.UsedCost}
-	proc.mu.Unlock()
-
-	// Story 71.1 AC4/AC6: resumed processes run with NO slot ceiling.
-	//
-	// This is forced rather than chosen: the Deserialize call below sets
-	// ctx.MaxSize to 0 unconditionally (AC6-④, so a pre-71.1 snapshot's
-	// `max_size: 256` cannot resurrect the ceiling), so whatever we allocate with
-	// here is overwritten moments later. Passing cp.CtxSize would therefore only
-	// make proc.CtxSize advertise a ceiling the context does not actually enforce.
-	//
-	// Honest consequence, recorded in deferred-work: an explicitly configured
-	// ctx_size escape hatch does NOT survive a resume. cp.CtxSize is still
-	// persisted, so re-honouring it is a one-line change if that turns out to
-	// matter.
-	resumeCtxSize := 0
-	proc.CtxSize = resumeCtxSize
-	cid, err := k.ctxMgr.CtxAlloc(resumeCtxSize)
-	if err != nil {
-		return nil, NewSyscallError("Resume", proc.PID, "", fmt.Errorf("context alloc: %w", err), types.ErrInternal)
-	}
-	proc.CtxID = cid
-
-	ctx, getErr := k.ctxMgr.GetContext(cid)
-	if getErr != nil {
-		_ = k.ctxMgr.CtxFree(cid)
-		return nil, NewSyscallError("Resume", proc.PID, "", fmt.Errorf("context get: %w", getErr), types.ErrInternal)
-	}
-	if err := ctx.Deserialize(cpData.ContextSnapshot); err != nil {
-		_ = k.ctxMgr.CtxFree(cid)
-		return nil, NewSyscallError("Resume", proc.PID, "", fmt.Errorf("context deserialize: %w", err), types.ErrInternal)
-	}
-
-	// Story 69.2 — the checkpoint snapshot schema (kernel/checkpoint.go) carries
-	// only CtxSize, never ContextWindow / ContextBudget, so this path has no
-	// window to inherit and must RECOMPUTE from the Provider / Model restored
-	// above. Recomputing rather than widening the snapshot schema is deliberate:
-	// it also fixes existing checkpoint files (a new field would only help ones
-	// written from now on), and it picks up a providers.yaml that changed after
-	// the checkpoint was taken. Without this, ContextBudget stays 0, the
-	// applyCtxTokenLimit guard skips silently, and every `rnix resume` degrades
-	// the token scale back to DefaultTokenLimit — exactly how the incident
-	// replayed itself four times in a row. Scale chain: kernel/ctx_token_limit.go.
-	k.resolveContextBudget(proc)
-	k.applyCtxTokenLimit(proc)
-
-	// Story 71.3 AC5 — re-derive the compact timeout on the checkpoint path.
-	// The checkpoint schema carries no CompactTimeout (only CtxSize), so this
-	// path always derives from the current providers.yaml — the field is 0 here.
-	k.resolveCompactTimeout(proc)
-
-	// Story 69.3 AC6 — preventive unload, checkpoint-path twin of the call in
-	// rehydrate.go. This path does NOT go through rehydrate (it CtxAllocs and
-	// Deserializes on its own, just above), so covering only the funnel would
-	// leave `rnix resume`'s checkpoint branch with no headroom — the same path
-	// split Story 69.2 discovered. Runs before the launch goroutine's
-	// proc.Start(), so the first reasonStep already sees the reclaimed context.
-	k.unloadForResume(proc, resumeCtxSize, "resume(checkpoint)")
-
-	// apex 10-11: checkpoint-path NewInput. Checkpoints are written on the step's
-	// INPUT side (last_step anchors before that round's final assistant output),
-	// so the snapshot usually lacks the previous round's final output — same
-	// replay hazard as the history path (verified against a real daemon: R4 of
-	// the 10-11 e2e "restarted from zero" because R3's checkpoint tail ended at
-	// a user+tool turn). Restore it from proc-info.json's result unless the
-	// snapshot tail already carries it (guard against double-append for
-	// checkpoints that do include the final output).
-	if strings.TrimSpace(opts.NewInput) != "" {
-		finalOutput := ""
-		if res := strings.TrimSpace(readProcInfoResult(stepsDir)); res != "" && !snapshotEndsWithAssistant(cpData.ContextSnapshot, res) {
-			finalOutput = res
-		}
-		if injErr := k.injectResumeNewInput(proc, uuid, opts.NewInput, finalOutput, "checkpoint"); injErr != nil {
-			_ = k.ctxMgr.CtxFree(cid)
-			return nil, NewSyscallError("Resume", proc.PID, "", injErr, types.ErrInternal)
-		}
-	}
-
-	proc.mu.Lock()
-	proc.StepTimeout = 5 * time.Minute
-	proc.LastHeartbeat = time.Now()
-	proc.mu.Unlock()
-
-	if len(cp.EnvSnapshot) > 0 {
-		k.compareEnvSnapshot(proc, cp.EnvSnapshot)
-	}
-
 	proc.PrimaryDevice = llmDevice
-	llmFD, openErr := k.openLLMDeviceForResume(proc, llmDevice)
-	if openErr != nil {
-		_ = k.ctxMgr.CtxFree(cid)
-		return nil, NewSyscallError("Resume", proc.PID, llmDevice,
-			fmt.Errorf("LLM device open failed: %w", openErr), types.ErrDriver)
-	}
-	proc.FDTable[llmFD] = nil
-	k.setupDriverStreamHandler(proc, llmFD)
+	k.restoreProcState(proc, info)
 
-	// All allocations and Open succeeded — now safe to clean up old process and
-	// procHistory entry (skip entirely when forking, so original keeps running).
-	log.Printf("[resume-trace] resumeFromCheckpoint pre-cleanup uuid=%s newPID=%d oldProc=%v",
-		uuid, proc.PID, oldProc != nil)
-	k.cleanupOldProcessAndHistory(oldProc, uuid, opts.Fork)
-
-	if proc.cancel != nil {
-		proc.cancel() // release ctx created by NewProcess (no listeners yet, but be defensive)
-	}
-	gctx, cancel := gocontext.WithCancel(gocontext.Background())
-	gctx = ContextWithPID(gctx, proc.PID)
-	proc.cancel = cancel
-	proc.ctx = gctx
-
-	k.AddProcess(proc)
-	k.msgQueues.Store(proc.PID, newMessageQueue())
-	log.Printf("[resume-trace] resumeFromCheckpoint post-AddProcess uuid=%s newPID=%d state=%s tokens=%d",
-		uuid, proc.PID, proc.GetState(), proc.TokensUsed)
-
-	proc.mu.Lock()
-	proc.SuspendReason = cp.SuspendReason
-	proc.mu.Unlock()
-
-	spawnOpts := SpawnOpts{Model: cp.Model, StartStep: startStep}
-
-	k.emitEvent(proc, "Resume", map[string]any{
-		"uuid":          uuid,
-		"from_step":     startStep,
-		"provider":      cp.Provider,
-		"model":         cp.Model,
-		"checkpoint":    cpData.LastStep,
-		"fork":          opts.Fork,
-		"new_input_len": len(opts.NewInput),
-	}, proc.PID, nil, time.Since(start))
-
-	proc.wg.Go(func() {
-		defer k.recoverProcessPanic(proc) // covers the pre-loop compact too
-		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
-		// apex 10-11 started-semantics: when the caller supplied a LaunchReady
-		// gate (resume_watch IPC handler), hold the reasoning round until the
-		// handler has written its initial OK response, so the client learns the
-		// process launched before any LLM work happens. nil gate = launch now.
-		if opts.LaunchReady != nil {
-			select {
-			case <-opts.LaunchReady:
-			case <-gctx.Done():
-				return
-			}
-		}
-		_ = proc.Start()
-
-		if cp.SuspendReason == "context_full" {
-			proc.compactMu.Lock()
-			compactOpts := rnixctx.CompactOpts{
-				LLMCall:       k.BuildCompactLLMCall(proc),
-				Trigger:       "context_full_resume",
-				ReadFileState: k.SnapshotReadFileState(proc),
-				ActiveSkills:  k.BuildActiveSkills(proc),
-				ActivePlan:    k.extractActivePlan(proc.CtxID),
-			}
-			_, compactErr := k.ctxMgr.Compact(proc.CtxID, compactOpts)
-			proc.compactMu.Unlock()
-			if compactErr != nil {
-				// Story 69.3 F1 — this used to kill the process outright, which
-				// is what made "resume → compact → 30s timeout → dead" repeat
-				// four times in the incident. Try the deterministic reclamation
-				// before giving up; only a genuinely unrecoverable context ends
-				// the process now.
-				fallback, ok := k.reclaimForResume(proc)
-				postSlotUsed, _, _ := k.ctxMgr.SlotUsage(proc.CtxID)
-				args := map[string]any{
-					"step":       startStep,
-					"trigger":    "context_full_resume",
-					"error":      compactErr.Error(),
-					"post_slots": postSlotUsed,
-				}
-				addFallbackArgs(args, fallback)
-				// Story 71.4 AC2 — same classification as autoCompactIfNeeded:
-				// this error also traverses BuildCompactLLMCall, so the sentinels
-				// are on its chain (review decision 2026-08-01: AC2 covers ALL
-				// Compact failure events, not just the automatic loop).
-				args["failure_kind"] = classifyCompactFailure(compactErr)
-				k.emitEvent(proc, "Compact", args, nil, compactErr, 0)
-
-				if !ok {
-					log.Printf("[kernel] pid=%d resume compact failed and mechanical fallback could not free room: %v", proc.PID, compactErr)
-					k.finishProcess(proc, ExitStatus{Code: ExitContextFull, Reason: "context_full: resume compact failed", Err: compactErr})
-					return
-				}
-				log.Printf("[kernel] pid=%d resume compact failed (%v); mechanical fallback freed pruned=%d dropped_rounds=%d — continuing",
-					proc.PID, compactErr, fallback.Pruned, fallback.DroppedRounds)
-				proc.mu.Lock()
-				proc.SuspendReason = ""
-				proc.mu.Unlock()
-				k.reasonStep(proc, llmFD, spawnOpts)
-				return
-			}
-			k.ClearReadFileState(proc)
-			proc.mu.Lock()
-			proc.SuspendReason = ""
-			proc.mu.Unlock()
-		}
-
-		k.reasonStep(proc, llmFD, spawnOpts)
-	})
-
-	if k.callbacks != nil {
-		k.callbacks.OnSpawn(proc.PID, proc.Intent, proc.Provider, proc.Model, proc.UUID)
-	}
-
-	log.Printf("[kernel] resume(checkpoint) uuid=%s new_pid=%d from_step=%d fork=%v (took %v)",
-		uuid, proc.PID, startStep, opts.Fork, time.Since(start))
-
-	return &ResumeResult{
-		PID:             proc.PID,
-		UUID:            proc.UUID,
-		ResumedFromStep: startStep,
-	}, nil
-}
-
-// resumeFromHistory handles resume for Dead/Zombie processes using disk data
-// (steps.jsonl + process-meta.json + proc-info.json).
-func (k *KernelImpl) resumeFromHistory(uuid string, opts ResumeOpts, start time.Time) (*ResumeResult, error) {
-	baseDir := FindBaseDirByUUID(k.dataDir, uuid)
-	if baseDir == "" {
-		return nil, NewSyscallError("Resume", 0, "", fmt.Errorf("no on-disk data for UUID %s", uuid), types.ErrNotFound)
-	}
-	stepsDir := filepath.Join(baseDir, "steps", uuid)
-
-	// Story 42.3 — reject negative FromStep up-front (AC#2). Zero is valid (=
-	// "no truncation"); positive values get range-checked after we read steps.jsonl.
-	if opts.FromStep < 0 {
-		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
-			fmt.Errorf("ErrInvalid: from_step %d invalid (must be >= 0)", opts.FromStep))
-	}
-
-	// Read proc-info.json for provider/model/skills/intent
-	procInfoPath := filepath.Join(stepsDir, "proc-info.json")
-	procInfoData, err := os.ReadFile(procInfoPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Story 42.5 AC#6 — distinguish "garbage collected" from
-			// "never spawned". HasEverSeen returns true when the UUID was
-			// previously Add'd to procHistory and later RemoveByUUID'd
-			// (the path gc takes when reaping a directory).
-			if k.procHistory != nil && k.procHistory.HasEverSeen(uuid) {
-				return nil, NewSyscallError("Resume", 0, "",
-					fmt.Errorf("process data has been garbage collected (UUID %s)", uuid),
-					types.ErrNotFound)
-			}
-			return nil, NewSyscallError("Resume", 0, "",
-				fmt.Errorf("no data found for UUID %s: never spawned or never persisted", uuid),
-				types.ErrNotFound)
-		}
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("read proc-info.json: %w", err), types.ErrInternal)
-	}
-
-	var diskInfo procInfoDisk
-	if err := json.Unmarshal(procInfoData, &diskInfo); err != nil {
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("parse proc-info.json: %w", err), types.ErrInternal)
-	}
-
-	// Story 56.6: disk-level guard against resuming a synthetic CLI-subagent
-	// observation node. The in-memory guard in ResumeWithOpts covers the common
-	// case, but this path is reachable when procHistory is nil or the synthetic
-	// UUID was evicted from the in-memory FIFO cap while its proc-info.json
-	// remains on disk — a synthetic node is not a real rnix process and has no
-	// spawnable state, so reject it here too (defense in depth for AC6).
-	if diskInfo.Synthetic {
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("UUID %s is a synthetic CLI-subagent observation node and is not resumable", uuid),
-			types.ErrInvalid)
-	}
-
-	// Story 48.1 — promote diskInfo to vfs.ProcInfo so MCPMounts is in the
-	// shape reattachMCPMounts (called after AddProcess below) expects.
-	resumeInfo := procInfoFromDisk(diskInfo)
-
-	if diskInfo.Provider == "" {
-		// Don't silently fall back to "claude" — the original process may have
-		// been running on cursor/openai/etc and the behavior/cost/model contract
-		// would diverge silently.
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("provider missing in proc-info.json for UUID %s", uuid), types.ErrInvalid)
-	}
-	provider := diskInfo.Provider
-
-	// Locate old Dead/Zombie/Suspended process if present (cleanup deferred until
-	// all allocations succeed; skipped entirely when forking so original is
-	// preserved). Resolved BEFORE the LLM-device check so its rebuilt
-	// ProjectConfig can feed the effective-ProjectConfig resolution below.
-	var oldProc *Process
-	if found, ok := k.GetProcessByUUID(uuid); ok {
-		oldProc = found
-	}
-
-	// Resolve the effective ProjectConfig (opts > oldProc > loader) BEFORE the
-	// LLM-device check so project-level providers (defined only in
-	// .rnix/providers.yaml) survive the same way they do on the Spawn path.
-	// The loader fallback uses diskInfo.ProjectDir, which covers daemon-self-start
-	// AutoResumeDaemonShutdown (empty ResumeOpts; oldProc may itself be nil).
-	effPC := k.resolveResumeProjectConfig(opts, oldProc, diskInfo.ProjectDir)
-
-	llmDevice, resolveErr := k.resolveResumeLLMDevice(effPC, provider)
-	if resolveErr != nil {
-		return nil, NewSyscallError("Resume", 0, "",
-			fmt.Errorf("LLM provider %q not available: %w", provider, resolveErr), types.ErrDriver)
-	}
-
-	// Create new process
-	proc := NewProcess(0, diskInfo.Intent, diskInfo.Skills)
-	// Epic 42 fix: inherit ProjectConfig so openLLMDeviceForResume + per-process
-	// VFS WorkDir match the original Spawn path. Use the resolved effPC (not
-	// opts.ProjectConfig directly) so auto-resume's empty ResumeOpts still
-	// inherits the placeholder/loader-rebuilt ProjectConfig.
-	proc.ProjectConfig = effPC
-	if proc.ProjectConfig != nil && proc.ProjectConfig.ProjectDir != "" {
-		k.vfs.SetWorkDir(proc.PID, proc.ProjectConfig.ProjectDir)
-	}
-	if opts.Fork {
-		// Fork mode: NewProcess already generated a fresh UUIDv7; assert it
-		// differs from the origin to make the intent explicit. The UUIDv7
-		// time-ordered generator makes a collision practically impossible,
-		// but defensive checking guards against future refactors of NewProcess.
-		if proc.UUID == "" || proc.UUID == uuid {
-			return nil, NewSyscallError("Resume", proc.PID, "",
-				fmt.Errorf("fork: new UUID generation produced empty or duplicate UUID %q", proc.UUID), types.ErrInternal)
-		}
-		proc.OriginUUID = uuid
-	} else {
-		// Non-fork: inherit original UUID
-		proc.UUID = uuid
-	}
-	proc.Provider = provider
-	proc.Model = diskInfo.Model
-	proc.ReasoningEffort = diskInfo.ReasoningEffort
-	// Story 79.3: the drop_block latch survives resume on purpose.
-	proc.ThinkingBindingDrop = diskInfo.ThinkingBindingDrop
-	proc.PrimaryDevice = llmDevice // must be set before rehydrate so the caller
-	// can route reasonStep-driven processes correctly on later resume legs.
-	proc.AllowedDevices = append([]string(nil), diskInfo.AllowedDevices...)
-	proc.DeniedDevices = append([]string(nil), diskInfo.DeniedDevices...)
-	// Story 54.1 (NFR87) — restore tool whitelist; legacy disk snapshots rebuild
-	// from AllowedDevices.
-	k.restoreAllowedTools(proc, diskInfo.AllowedTools)
-	proc.MaxSteps = diskInfo.MaxSteps
-	// Restore additional state captured on disk so the resumed process is not a
-	// stripped-down shadow of the original (Edge Case Hunter Finding #5 & #10).
-	// restoreParentLinkage sets ParentUUID, plus PPID + parent.AddChild when the
-	// parent is still in procTable — fixes the "resume detaches from tree" bug.
-	k.restoreParentLinkage(proc, diskInfo.ParentUUID)
-	proc.ContextBudget = diskInfo.ContextBudget
-	proc.ContextWindow = diskInfo.ContextWindow
-	// Story 71.3 AC5 — replay the EXPLICIT compact timeout from proc-info.json.
-	// CompactTimeoutMs is non-zero only when the original process had an
-	// opts/manifest value (GetProcInfo fills it explicitly-only). Setting the
-	// explicit flag makes rehydrate's resolveCompactTimeout skip derivation and
-	// only check for inversion. A zero (legacy or derived-only snapshot) leaves
-	// both unset so rehydrate re-derives from the current providers.yaml.
-	if diskInfo.CompactTimeoutMs > 0 {
-		proc.CompactTimeout = time.Duration(diskInfo.CompactTimeoutMs) * time.Millisecond
-		proc.compactTimeoutExplicit = true
-	}
-	proc.ComposeNode = diskInfo.ComposeNode
-	proc.ComposeDeps = append([]string(nil), diskInfo.ComposeDeps...)
-	proc.PipelineIndex = diskInfo.PipelineIndex
-	proc.PipelineTotal = diskInfo.PipelineTotal
-	proc.mu.Lock()
-	proc.TokensUsed = diskInfo.TokensUsed
-	// Story 74.2 — restore the four-way cumulatives from proc-info.json;
-	// legacy snapshots without them read 0.
-	proc.CumInputTokens = diskInfo.CumInputTokens
-	proc.CumCachedInputTokens = diskInfo.CumCachedInputTokens
-	proc.CumCacheCreationInputTokens = diskInfo.CumCacheCreationInputTokens
-	proc.CumOutputTokens = diskInfo.CumOutputTokens
-	// Story 71.1 code-review P1: restore the provider-reported prompt tokens so
-	// the backpressure section is live from step one of a resumed process — the
-	// old slot numerator (len(Messages)) was always available post-deserialize,
-	// but LastInputTokens is a provider report that would otherwise stay 0
-	// (silent backpressure) until the first LLM response.
-	proc.LastInputTokens = diskInfo.LastInputTokens
-	// Story 48.1 — pre-populate MCPMounts / mcpConfigs from disk so
-	// downstream consumers that may run inside rehydrate's
-	// SystemPrompt-synthesis fallback path (sections registry → mcp_instructions
-	// section reads mcpConfigs) see the original set BEFORE reattachMCPMounts
-	// prunes failures. fork and non-fork take the same path because the
-	// snapshot belongs to the source UUID, not the new PID.
-	if len(resumeInfo.MCPMounts) > 0 {
-		paths := make([]string, 0, len(resumeInfo.MCPMounts))
-		cfgs := make([]vfs.MCPConfig, 0, len(resumeInfo.MCPMounts))
-		for _, m := range resumeInfo.MCPMounts {
-			paths = append(paths, m.Path)
-			cfgs = append(cfgs, m.Config)
-		}
-		proc.MCPMounts = paths
-		proc.mcpConfigs = cfgs
-	}
-	proc.mu.Unlock()
-
-	// Rehydrate the in-memory runtime state (toolMap + nativeToolDefs,
-	// SkillBodies + SkillDirs, mcpDevicePaths, freshly-allocated ctx with
-	// system prompt + messages deserialized in) from the on-disk artifacts.
-	// This is the same helper that LoadSuspendedFromDisk uses to revive
-	// placeholders — keeping both paths funneled through one function
-	// prevents the "daemon-restart placeholder misroutes through script
-	// runner branch" silent-divergence bug.
-	lastStep, totalSteps, rehydrateErr := k.rehydrateRuntimeStateFromDisk(proc, stepsDir, 0, opts.FromStep)
+	src, rehydrateErr := k.rehydrate(proc, stepsDir, cp, 0, replayTo)
 	if rehydrateErr != nil {
-		// rehydrate already freed any partial ctx it allocated; relabel the
-		// SyscallError's Syscall field as "Resume" so IPC consumers see the
-		// caller op and not the helper's name (the underlying error / code
-		// are preserved).
+		// Report the caller's operation, not the helper's.
 		if se, ok := rehydrateErr.(*SyscallError); ok {
 			se.Syscall = "Resume"
 		}
 		return nil, rehydrateErr
 	}
-
-	// Story 42.3 — out-of-range check (AC#2). Spec-literal error string.
-	// Done after rehydrate because totalSteps comes from parseStepsJSONL which
-	// rehydrate runs.
-	if opts.FromStep > 0 && opts.FromStep > totalSteps {
+	abort := func() {
 		_ = k.ctxMgr.CtxFree(proc.CtxID)
 		proc.CtxID = 0
-		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
-			fmt.Errorf("ErrInvalid: from_step %d exceeds total steps (actual: %d)", opts.FromStep, totalSteps))
 	}
-
-	// startStep semantics:
-	//   - opts.FromStep > 0: truncate at FromStep, continue from FromStep+1.
-	//   - opts.FromStep == 0: default → continue from lastStep+1.
-	var startStep int
-	if opts.FromStep > 0 {
-		startStep = opts.FromStep + 1
-	} else {
-		startStep = lastStep + 1
+	if replayTo > 0 && replayTo > src.totalSteps {
+		abort()
+		return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
+			fmt.Errorf("ErrInvalid: from_step %d exceeds total steps (actual: %d)", replayTo, src.totalSteps))
+	}
+	startStep := src.lastStep + 1
+	if replayTo > 0 {
+		startStep = replayTo + 1
+	}
+	if src.fromCheckpoint && proc.MaxSteps > 0 && startStep > proc.MaxSteps {
+		abort()
+		return fail(0, "", types.ErrInvalid,
+			fmt.Errorf("checkpoint at max step %d/%d — nothing to resume", src.lastStep, proc.MaxSteps))
 	}
 	proc.ResumedFromStep = startStep
 
-	// apex 10-11: history-path NewInput. parseStepsJSONL restores the LAST step's
-	// INPUT messages, which never include that round's final assistant output —
-	// restore it from proc-info.json's result before appending the new user turn,
-	// otherwise the resumed LLM replays its previous round (anti-replay,
-	// spike-verified). Injected before AddProcess so a failure aborts cleanly.
-	if strings.TrimSpace(opts.NewInput) != "" {
-		if injErr := k.injectResumeNewInput(proc, uuid, opts.NewInput, diskInfo.Result, "history"); injErr != nil {
-			_ = k.ctxMgr.CtxFree(proc.CtxID)
-			proc.CtxID = 0
-			return nil, NewSyscallError("Resume", proc.PID, "", injErr, types.ErrInternal)
+	if opts.Fork {
+		// The child belongs to the original; a fork never waits for it.
+		proc.mu.Lock()
+		pending := proc.pendingChild
+		proc.mu.Unlock()
+		if pending != nil {
+			result, _, found := k.finishedChildFromDisk(pending.ChildUUID)
+			if !found {
+				result = lostChildResult
+			}
+			k.answerPendingChild(proc, startStep, pending, result)
 		}
 	}
 
-	proc.mu.Lock()
-	proc.StepTimeout = 5 * time.Minute
-	proc.LastHeartbeat = time.Now()
-	proc.mu.Unlock()
+	if input := opts.NewInput; strings.TrimSpace(input) != "" {
+		// The restored messages usually stop before the last round's final answer.
+		// Put it back first, or the model repeats that round (apex 10-11).
+		finalOutput := strings.TrimSpace(info.Result)
+		proc.addCLIFollowUp(finalOutput, input)
+		if snapshotEndsWithAssistant(src.snapshot, finalOutput) {
+			finalOutput = ""
+		}
+		proc.mu.Lock()
+		waiting := proc.pendingChild != nil
+		if waiting {
+			proc.pendingInput = input // must follow the open call's result
+		}
+		proc.mu.Unlock()
+		if !waiting {
+			if err := k.injectResumeNewInput(proc, uuid, input, finalOutput, src.name()); err != nil {
+				abort()
+				return fail(proc.PID, "", types.ErrInternal, err)
+			}
+		}
+	}
+
+	if cp != nil && len(cp.ProcState.EnvSnapshot) > 0 {
+		k.compareEnvSnapshot(proc, cp.ProcState.EnvSnapshot)
+	}
 
 	llmFD, openErr := k.openLLMDeviceForResume(proc, llmDevice)
 	if openErr != nil {
-		_ = k.ctxMgr.CtxFree(proc.CtxID)
-		proc.CtxID = 0
-		return nil, NewSyscallError("Resume", proc.PID, llmDevice,
-			fmt.Errorf("LLM device open failed: %w", openErr), types.ErrDriver)
+		abort()
+		return fail(proc.PID, llmDevice, types.ErrDriver, fmt.Errorf("LLM device open failed: %w", openErr))
 	}
 	proc.FDTable[llmFD] = nil
 	k.setupDriverStreamHandler(proc, llmFD)
 
-	// All allocations and Open succeeded — now safe to clean up old process and
-	// procHistory entry (skip entirely when forking, so original keeps running).
-	log.Printf("[resume-trace] resumeFromHistory pre-cleanup uuid=%s newPID=%d oldProc=%v",
-		uuid, proc.PID, oldProc != nil)
+	log.Printf("[resume-trace] resumeFromDisk pre-cleanup uuid=%s newPID=%d oldProc=%v source=%s",
+		uuid, proc.PID, oldProc != nil, src.name())
 	k.cleanupOldProcessAndHistory(oldProc, uuid, opts.Fork)
+	// Linked only now: an earlier failure must not leave a phantom child behind.
+	k.restoreParentLinkage(proc, info.ParentUUID)
 
 	if proc.cancel != nil {
-		proc.cancel() // release ctx created by NewProcess (no listeners yet, but be defensive)
+		proc.cancel() // release the ctx created by NewProcess
 	}
 	gctx, cancel := gocontext.WithCancel(gocontext.Background())
 	gctx = ContextWithPID(gctx, proc.PID)
@@ -1103,62 +688,47 @@ func (k *KernelImpl) resumeFromHistory(uuid string, opts ResumeOpts, start time.
 
 	k.AddProcess(proc)
 	k.msgQueues.Store(proc.PID, newMessageQueue())
-	// Attach step / event writers BEFORE we emit ResumeFromHistory + Mount
-	// events so events.jsonl carries the full audit trail. Without this the
-	// reasonStep goroutine started below is the only attachment site and
-	// every emitEvent in this critical section falls into the [event-drop]
-	// warning path — Story 48.1 code-review P1.
+	if oldProc != nil && !opts.Fork {
+		oldProc.replaceWith(proc) // anyone waiting on the old instance follows
+	}
+	// Writers must exist before the events below (Story 48.1 code-review P1).
 	k.attachStepObservation(proc)
-	log.Printf("[resume-trace] resumeFromHistory post-AddProcess uuid=%s newPID=%d state=%s tokens=%d ctx_id=%d",
+	log.Printf("[resume-trace] resumeFromDisk post-AddProcess uuid=%s newPID=%d state=%s tokens=%d ctx_id=%d",
 		uuid, proc.PID, proc.GetState(), proc.TokensUsed, proc.CtxID)
 
-	// Story 42.3 — synchronously persist the resumed process's proc-info.json
-	// so downstream tooling (Dashboard lineage queries, test fixtures) can
-	// observe origin_uuid / resumed_from_step before the first checkpoint
-	// or reap. Best-effort: failure logged but not fatal — the reap path
-	// will write a fresh snapshot on exit.
+	// Story 42.3 — make origin_uuid / resumed_from_step visible on disk right away.
 	if procInfo, piErr := k.GetProcInfo(proc.PID); piErr == nil && procInfo != nil {
 		if saveErr := SaveProcInfo(baseDir, *procInfo); saveErr != nil {
 			log.Printf("[resume] SaveProcInfo(new uuid=%s) failed: %v", proc.UUID, saveErr)
 		}
 	}
 
-	// Determine if context_full exit — trigger compact after start.
-	// Read ExitReason field (written by reap from proc.Exit.Reason); fall back
-	// to legacy Result field for proc-info.json written before this field existed.
-	exitReason := diskInfo.ExitReason
-	if exitReason == "" {
-		exitReason = diskInfo.Result
-	}
-	isContextFull := strings.Contains(strings.ToLower(exitReason), "context_full")
-
-	spawnOpts := SpawnOpts{Model: diskInfo.Model, StartStep: startStep}
-
-	k.emitEvent(proc, "ResumeFromHistory", map[string]any{
+	event, args := "ResumeFromHistory", map[string]any{
 		"uuid":          uuid,
 		"from_step":     startStep,
-		"provider":      provider,
-		"model":         diskInfo.Model,
+		"provider":      proc.Provider,
+		"model":         proc.Model,
 		"fork":          opts.Fork,
-		"last_step":     lastStep,
 		"new_input_len": len(opts.NewInput),
-	}, proc.PID, nil, time.Since(start))
+	}
+	if src.fromCheckpoint {
+		event = "Resume"
+		args["checkpoint"] = src.lastStep
+	} else {
+		args["last_step"] = src.lastStep
+	}
+	k.emitEvent(proc, event, args, proc.PID, nil, time.Since(start))
+	warning := k.warnCLIRestart(proc)
 
-	// Story 48.1 — Re-mount MCP transports from the disk snapshot. Sequenced
-	// after AddProcess + ResumeFromHistory emit so events.jsonl ordering matches
-	// AC1 §Then 5 (ResumeFromHistory → Mount(source="resume") → ...) and the
-	// Mount events reach both DebugChan and the writer if any. Partial failure
-	// (AC3) is non-fatal; reattachMCPMounts records the err and prunes the
-	// failed paths from proc.MCPMounts / mcpConfigs / AllowedDevices internally.
-	k.reattachMCPMounts(proc, resumeInfo)
+	// Story 48.1 — after the resume event so events.jsonl keeps that order. A
+	// server that fails to come up is dropped, not fatal.
+	k.reattachMCPMounts(proc, info)
 
+	spawnOpts := SpawnOpts{Model: proc.Model, StartStep: startStep}
 	proc.wg.Go(func() {
 		defer k.recoverProcessPanic(proc) // covers the pre-loop compact too
 		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
-		// apex 10-11 started-semantics: when the caller supplied a LaunchReady
-		// gate (resume_watch IPC handler), hold the reasoning round until the
-		// handler has written its initial OK response, so the client learns the
-		// process launched before any LLM work happens. nil gate = launch now.
+		// apex 10-11: hold the first round until the IPC handler has sent its OK.
 		if opts.LaunchReady != nil {
 			select {
 			case <-opts.LaunchReady:
@@ -1167,113 +737,98 @@ func (k *KernelImpl) resumeFromHistory(uuid string, opts ResumeOpts, start time.
 			}
 		}
 		_ = proc.Start()
-
-		if isContextFull {
-			compactStart := time.Now()
-			proc.compactMu.Lock()
-			compactOpts := rnixctx.CompactOpts{
-				LLMCall:       k.BuildCompactLLMCall(proc),
-				Trigger:       "context_full_resume",
-				ReadFileState: k.SnapshotReadFileState(proc),
-				ActiveSkills:  k.BuildActiveSkills(proc),
-				ActivePlan:    k.extractActivePlan(proc.CtxID),
-			}
-			compactResult, compactErr := k.ctxMgr.Compact(proc.CtxID, compactOpts)
-			proc.compactMu.Unlock()
-			if compactErr != nil {
-				// Story 69.3 F1 — second, independent kill point (disk resume).
-				// Same treatment as the checkpoint path: reclaim mechanically
-				// first, terminate only if that leaves no room either.
-				fallback, ok := k.reclaimForResume(proc)
-				postSlotUsed, _, _ := k.ctxMgr.SlotUsage(proc.CtxID)
-				args := map[string]any{
-					"step":       startStep,
-					"trigger":    "context_full_resume",
-					"error":      compactErr.Error(),
-					"post_slots": postSlotUsed,
-				}
-				addFallbackArgs(args, fallback)
-				// Story 71.4 AC2 — same classification as the checkpoint resume
-				// path above (review decision 2026-08-01: AC2 covers ALL Compact
-				// failure events).
-				args["failure_kind"] = classifyCompactFailure(compactErr)
-				k.emitEvent(proc, "Compact", args, nil, compactErr, time.Since(compactStart))
-
-				if !ok {
-					log.Printf("[kernel] pid=%d resume(history) compact failed and mechanical fallback could not free room: %v", proc.PID, compactErr)
-					k.finishProcess(proc, ExitStatus{Code: ExitContextFull, Reason: "context_full: resume compact failed", Err: compactErr})
-					return
-				}
-				log.Printf("[kernel] pid=%d resume(history) compact failed (%v); mechanical fallback freed pruned=%d dropped_rounds=%d — continuing",
-					proc.PID, compactErr, fallback.Pruned, fallback.DroppedRounds)
-				proc.mu.Lock()
-				proc.SuspendReason = ""
-				proc.mu.Unlock()
-				k.reasonStep(proc, llmFD, spawnOpts)
-				return
-			}
-			k.emitEvent(proc, "Compact", map[string]any{
-				"step":           startStep,
-				"trigger":        "context_full_resume",
-				"pre_tokens":     compactResult.PreTokens,
-				"post_tokens":    compactResult.PostTokens,
-				"restored_items": compactResult.ItemsRestored,
-				"duration_ms":    float64(compactResult.Duration.Microseconds()) / 1000.0,
-			}, nil, nil, compactResult.Duration)
-			k.ClearReadFileState(proc)
+		if contextFull && !k.resumeFromContextFull(proc, startStep) {
+			return
 		}
-
 		k.reasonStep(proc, llmFD, spawnOpts)
 	})
 
-	// Story 44.3 AC#4 — subtree wakeup. When the just-resumed process is the
-	// parent of any disk-reloaded Suspended placeholders (LoadSuspendedFromDisk
-	// reconstructs ParentUUID-based linkage), trigger ResumeSubtree so the
-	// entire subtree comes back together. Without this the user would have to
-	// manually resume each descendant after every daemon restart, breaking the
-	// "整子树恢复" guarantee from Epic 44 §AC-EA1.
-	//
-	// Re-attach Suspended children scanned by ParentUUID — cleanupOldProcessAndHistory
-	// removed the old placeholder, so the new proc starts with empty Children.
-	// Done synchronously while we still hold resumeMu (we are inside a critical
-	// section started by ResumeWithOpts), and uses resumeSubtreeLocked to avoid
-	// the double-lock that would deadlock on the public ResumeSubtree entry.
+	// Story 44.3 AC#4 — bring the suspended subtree back together with its root.
+	// resumeMu is already held, hence the Locked variant.
 	if !opts.Fork {
 		k.procTable.Range(func(_ types.PID, candidate *Process) bool {
-			if candidate.PID == proc.PID {
+			if candidate.PID == proc.PID || candidate.ParentUUID != proc.UUID {
 				return true
 			}
-			if candidate.ParentUUID != proc.UUID {
-				return true
-			}
-			if candidate.GetState() != types.StateSuspended {
+			if st := candidate.GetState(); st != types.StateSuspended && st != types.StateRunning {
 				return true
 			}
 			if !slices.Contains(proc.GetChildren(), candidate.PID) {
 				proc.AddChild(candidate.PID)
-				candidate.PPID = proc.PID
 			}
+			candidate.mu.Lock()
+			candidate.PPID = proc.PID
+			candidate.mu.Unlock()
 			return true
 		})
-		// Best-effort: failures are logged inside resumeSubtreeLocked / per
-		// child; do not block the Resume return on subtree-wakeup errors.
 		if _, _, subErr := k.resumeSubtreeLocked(proc); subErr != nil {
-			log.Printf("[resume] subtree wakeup after history-resume uuid=%s failed: %v",
-				uuid, subErr)
+			log.Printf("[resume] subtree wakeup uuid=%s failed: %v", uuid, subErr)
 		}
 	}
 
 	if k.callbacks != nil {
 		k.callbacks.OnSpawn(proc.PID, proc.Intent, proc.Provider, proc.Model, proc.UUID)
 	}
-
-	log.Printf("[kernel] resume(history) uuid=%s new_pid=%d from_step=%d fork=%v (took %v)",
-		uuid, proc.PID, startStep, opts.Fork, time.Since(start))
+	log.Printf("[kernel] resume(%s) uuid=%s new_pid=%d from_step=%d fork=%v (took %v)",
+		src.name(), uuid, proc.PID, startStep, opts.Fork, time.Since(start))
 
 	return &ResumeResult{
 		PID:             proc.PID,
 		UUID:            proc.UUID,
 		ResumedFromStep: startStep,
+		Warning:         warning,
+	}, nil
+}
+
+// conversation is the restored message history and where it came from.
+type conversation struct {
+	messages       []rnixctx.Message
+	snapshot       json.RawMessage // checkpoint context snapshot; nil for steps.jsonl
+	basePrompt     string          // agent instructions stored in the checkpoint
+	lastStep       int
+	totalSteps     int // highest step in steps.jsonl, ignoring truncation
+	fromCheckpoint bool
+}
+
+func (c conversation) name() string {
+	if c.fromCheckpoint {
+		return "checkpoint"
+	}
+	return "history"
+}
+
+// loadConversation picks the newest record of the conversation. A checkpoint
+// contains the results of its step. steps.jsonl wins when it has steps the
+// checkpoint does not cover (daemon crash between two periodic checkpoints), or
+// when maxStep asks for an earlier point.
+func (k *KernelImpl) loadConversation(stepsDir string, cp *CheckpointData, maxStep int) (conversation, error) {
+	lastStep, messages, totalSteps, err := k.parseStepsJSONL(filepath.Join(stepsDir, "steps.jsonl"), maxStep)
+	fromSteps := conversation{messages: messages, lastStep: lastStep, totalSteps: totalSteps}
+	if cp == nil || maxStep > 0 {
+		return fromSteps, err
+	}
+	if err != nil {
+		if se, ok := errors.AsType[*SyscallError](err); !ok || se.Code != types.ErrNotFound {
+			log.Printf("[resume] %s: steps.jsonl unreadable, using checkpoint: %v", stepsDir, err)
+		}
+	} else if totalSteps > max(cp.LastStep, cp.CoversStep) && len(messages) > 0 {
+		return fromSteps, nil
+	}
+	var snap struct {
+		SystemPrompt string            `json:"system_prompt"`
+		Messages     []rnixctx.Message `json:"messages"`
+	}
+	if uerr := json.Unmarshal(cp.ContextSnapshot, &snap); uerr != nil {
+		return conversation{}, NewSyscallError("Resume", 0, "",
+			fmt.Errorf("context deserialize: %w", uerr), types.ErrInternal)
+	}
+	return conversation{
+		messages:       snap.Messages,
+		snapshot:       cp.ContextSnapshot,
+		basePrompt:     snap.SystemPrompt,
+		lastStep:       cp.LastStep,
+		totalSteps:     totalSteps,
+		fromCheckpoint: true,
 	}, nil
 }
 
@@ -1307,6 +862,7 @@ func (k *KernelImpl) parseStepsJSONL(path string, maxStep int) (int, []rnixctx.M
 	var lastStep int   // highest step considered for messages (bounded by maxStep)
 	var totalSteps int // highest step across the entire file (for range validation)
 	var lastMessagesRaw json.RawMessage
+	var lastCount int
 	var seenInWindow bool // true once we encountered any record within [0..maxStep]
 
 	// Story 72.1: unbounded line reads. The former 1 MB scanner limit made any
@@ -1327,17 +883,20 @@ func (k *KernelImpl) parseStepsJSONL(path string, maxStep int) (int, []rnixctx.M
 		if maxStep > 0 && record.Step > maxStep {
 			return nil
 		}
-		// Track the highest record within the [0..maxStep] window.
-		// Use strict `>` (not `>=`) so a later duplicate record at the same step
-		// cannot overwrite earlier captured messages with a shorter payload.
-		// `seenInWindow` ensures the first record is always captured even when
-		// `lastStep` is still zero-initialized.
+		// Track the highest record within the [0..maxStep] window. A step can be
+		// recorded more than once (a spawn plus the closing record, or a step run
+		// again after a resume): keep the one with the longer conversation, so a
+		// record without messages never replaces one that has them.
 		if !seenInWindow || record.Step > lastStep {
 			seenInWindow = true
 			lastStep = record.Step
 			if len(record.Messages) > 0 {
 				lastMessagesRaw = append(lastMessagesRaw[:0], record.Messages...)
+				lastCount = record.MessageCount
 			}
+		} else if record.Step == lastStep && record.MessageCount > lastCount && len(record.Messages) > 0 {
+			lastMessagesRaw = append(lastMessagesRaw[:0], record.Messages...)
+			lastCount = record.MessageCount
 		}
 		return nil
 	})
@@ -1364,6 +923,7 @@ func (k *KernelImpl) parseStepsJSONL(path string, maxStep int) (int, []rnixctx.M
 
 // stepRecordPartial is a minimal struct for parsing steps.jsonl during resume.
 type stepRecordPartial struct {
-	Step     int             `json:"step"`
-	Messages json.RawMessage `json:"messages"`
+	Step         int             `json:"step"`
+	Messages     json.RawMessage `json:"messages"`
+	MessageCount int             `json:"message_count"`
 }

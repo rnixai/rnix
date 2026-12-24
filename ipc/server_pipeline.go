@@ -189,6 +189,10 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 
 	for {
 		select {
+		case <-proc.ReplacedCh():
+			// `rnix resume` continued the child as a new instance; follow it.
+			proc = proc.Replacement()
+			pid = proc.PID
 		case exit := <-proc.Done:
 			// Story 44.5 AC7 — proc.Done double-loads "terminal exit" and
 			// "mid-state suspend" notifications (kernel/suspend.go

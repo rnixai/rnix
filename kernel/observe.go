@@ -174,6 +174,9 @@ func (k *KernelImpl) writeStepRecord(proc *Process, step int, promptResult *rnix
 	if sw == nil {
 		return
 	}
+	if int64(step) > proc.lastRecordedStep.Load() {
+		proc.lastRecordedStep.Store(int64(step))
+	}
 
 	var msgsRaw json.RawMessage
 	var msgCount int

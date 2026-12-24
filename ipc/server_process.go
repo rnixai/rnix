@@ -376,6 +376,7 @@ func (s *Server) handleResume(conn net.Conn, rawPayload json.RawMessage) {
 		PID:             result.PID,
 		UUID:            result.UUID,
 		ResumedFromStep: result.ResumedFromStep,
+		Warning:         result.Warning,
 	}
 	payload, _ := json.Marshal(resp)
 	writeResponse(conn, Response{OK: true, Payload: payload})
@@ -471,6 +472,7 @@ func (s *Server) handleResumeWatch(conn net.Conn, rawPayload json.RawMessage) {
 		PID:             result.PID,
 		UUID:            result.UUID,
 		ResumedFromStep: result.ResumedFromStep,
+		Warning:         result.Warning,
 	})
 	writeResponse(conn, Response{OK: true, Payload: respPayload})
 	// OK is on the wire — release the resumed process's reasoning round. From here

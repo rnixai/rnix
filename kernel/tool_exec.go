@@ -1013,7 +1013,20 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		// that may run for many minutes) and refreshes parent.LastHeartbeat
 		// periodically (so heartbeat_monitor does not escalate stall recovery
 		// on a parent legitimately blocked on its child).
-		childExit, cancelled := k.WaitChildInReason(proc, childPID)
+		var childExit ExitStatus
+		var cancelled bool
+		childProc, childFound := k.GetProcess(childPID)
+		if childFound {
+			childUUID := childProc.UUID
+			childProc, childExit, cancelled = k.waitChild(proc, childProc)
+			if cancelled {
+				// If this is a suspend, the resumed loop goes on waiting for the
+				// same child (settlePendingChild) instead of losing its result.
+				proc.mu.Lock()
+				proc.pendingChild = &vfs.PendingChild{ToolCallID: tc.ID, ToolName: tc.Name, ChildUUID: childUUID}
+				proc.mu.Unlock()
+			}
+		}
 		if cancelled {
 			// Parent ctx cancelled while waiting on child. Don't append a tool
 			// result — the conversation flow is broken (assistant.tool_calls
@@ -1043,15 +1056,18 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			}
 			return false
 		}
-		childProc, _ := k.GetProcess(childPID)
-		result := ""
-		if childProc != nil {
-			result = childProc.Result
-		}
-		if result == "" {
-			result = fmt.Sprintf("child PID %d exited: %s (code %d)", childPID, childExit.Reason, childExit.Code)
+		result := fmt.Sprintf("child PID %d exited: %s (code %d)", childPID, childExit.Reason, childExit.Code)
+		if childFound {
+			result = childResultText(childProc, childExit)
 		}
 		_ = k.appendToolResult(proc, step, tc.ID, tc.Name, result)
+		// A step that only spawns has no other record; without one a restart
+		// would replay the spawn.
+		recordPrompt := promptResult
+		if fresh, freshErr := k.ctxMgr.BuildPrompt(proc.CtxID); freshErr == nil {
+			recordPrompt = fresh
+		}
+		k.writeSpawnStepRecord(proc, step, tc, result, "", recordPrompt, rawResponseStr, resp, stepStart)
 		k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "spawn", "child_pid": childPID}, result, nil, time.Since(stepStart))
 		stepDur := time.Since(stepStart)
 		if k.callbacks != nil {
@@ -1458,18 +1474,26 @@ func (k *KernelImpl) vfsCloseWithEvent(proc *Process, fd types.FD) error {
 func (k *KernelImpl) writeSpawnFailureStepRecord(proc *Process, step int, tc llmToolCall,
 	errMsg string, promptResult *rnixctx.PromptResult, rawResponseStr string,
 	resp *llmResponse, stepStart time.Time) {
+	k.writeSpawnStepRecord(proc, step, tc, "", errMsg, promptResult, rawResponseStr, resp, stepStart)
+}
+
+// writeSpawnStepRecord persists an ActionSpawn outcome (result or errMsg).
+func (k *KernelImpl) writeSpawnStepRecord(proc *Process, step int, tc llmToolCall,
+	result, errMsg string, promptResult *rnixctx.PromptResult, rawResponseStr string,
+	resp *llmResponse, stepStart time.Time) {
 
 	inputJSON, _ := json.Marshal(tc.Input)
 	rec := types.ToolCallRecord{
-		ID:    tc.ID,
-		Name:  tc.Name,
-		Path:  "spawn",
-		Input: string(inputJSON),
-		Error: errMsg,
+		ID:     tc.ID,
+		Name:   tc.Name,
+		Path:   "spawn",
+		Input:  string(inputJSON),
+		Result: result,
+		Error:  errMsg,
 	}
 	k.writeStepRecord(proc, step, promptResult, rawResponseStr, resp,
-		"spawn", briefTextSummary(errMsg),
-		"spawn", string(inputJSON), "", errMsg, time.Since(stepStart),
+		"spawn", briefTextSummary(result+errMsg),
+		"spawn", string(inputJSON), result, errMsg, time.Since(stepStart),
 		[]types.ToolCallRecord{rec})
 }
 

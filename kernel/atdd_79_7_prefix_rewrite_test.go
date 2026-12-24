@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -308,36 +310,49 @@ func TestATDD_79_7_VerifierRejectsUnhandledRewrite(t *testing.T) {
 	}
 }
 
-// D8: resume rebuilds the system prompt and loses the in-memory baseline; a
-// history that already holds signed thinking makes its first request a
-// rewrite, so it carries drop_block from the start.
+// D8: a resume loses the in-memory baseline, so a history that already holds
+// signed thinking makes its first request count as a rewrite and carry
+// drop_block. Whether blocks really are stale depends on the saved prompt.
 func TestATDD_79_7_ResumeFirstRequestDropsBlock(t *testing.T) {
-	v := newBindingVerifier(t, 2)
-	k, p := runBindingKernel(t, v, adaptiveStrict, nil)
-	servedBefore, _, _, _ := v.stats()
-	res, err := k.ResumeWithOpts(p.UUID, ResumeOpts{})
-	if err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
-	rp, _ := k.GetProcess(res.PID)
-	waitExit(t, k, res.PID)
-	served, rejected, _, bodies := v.stats()
-	if served <= servedBefore {
-		t.Fatalf("resumed process sent no request")
-	}
-	if rejected != 0 {
-		t.Errorf("verifier rejected %d requests after resume", rejected)
-	}
-	if first := bodies[servedBefore]; !strings.Contains(first, `"prefix_mismatch_behavior":"drop_block"`) {
-		t.Errorf("first resumed request must carry drop_block: %.300s", first)
-	}
-	if rp == nil || !rp.GetPrefixRewritten() || rp.GetThinkingBindingDrop() {
-		t.Errorf("resumed process flags wrong (want prefixRewritten only)")
-	}
-	// The wire verifier really found stale blocks: resume does rewrite the
-	// prefix (the rule is needed, not merely conservative).
-	if _, _, dropped, _ := v.stats(); dropped == 0 {
-		t.Error("resume should have left stale blocks for drop_block (prefix rebuilt)")
+	for _, metaLost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metaLost=%v", metaLost), func(t *testing.T) {
+			v := newBindingVerifier(t, 2)
+			k, p := runBindingKernel(t, v, adaptiveStrict, nil)
+			servedBefore, _, _, _ := v.stats()
+			if metaLost {
+				if err := os.Remove(filepath.Join(k.ResolveStepBaseDir(p), "steps", p.UUID, "process-meta.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := k.ResumeWithOpts(p.UUID, ResumeOpts{})
+			if err != nil {
+				t.Fatalf("Resume: %v", err)
+			}
+			rp, _ := k.GetProcess(res.PID)
+			waitExit(t, k, res.PID)
+			served, rejected, dropped, bodies := v.stats()
+			if served <= servedBefore {
+				t.Fatalf("resumed process sent no request")
+			}
+			if rejected != 0 {
+				t.Errorf("verifier rejected %d requests after resume", rejected)
+			}
+			if first := bodies[servedBefore]; !strings.Contains(first, `"prefix_mismatch_behavior":"drop_block"`) {
+				t.Errorf("first resumed request must carry drop_block: %.300s", first)
+			}
+			if rp == nil || !rp.GetPrefixRewritten() || rp.GetThinkingBindingDrop() {
+				t.Errorf("resumed process flags wrong (want prefixRewritten only)")
+			}
+			// Judged on wire bytes: with its prompt on disk a resume reproduces
+			// the prefix exactly and the thinking stays valid; a rebuilt prompt
+			// makes it stale, which is what the rule is for.
+			if metaLost && dropped == 0 {
+				t.Error("a rebuilt prompt should have left stale blocks for drop_block")
+			}
+			if !metaLost && dropped != 0 {
+				t.Errorf("%d thinking blocks went stale: resume changed the prefix", dropped)
+			}
+		})
 	}
 }
 

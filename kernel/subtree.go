@@ -293,6 +293,10 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 		log.Printf("[resume-trace] resumeOneForSubtree exit  pid=%d uuid=%s state=%s tokens=%d ctx_id=%d",
 			postSnap.PID, postSnap.UUID, postSnap.State, postSnap.TokensUsed, postSnap.CtxID)
 	}()
+	if proc.GetState() == types.StateSuspended {
+		waitSuspendSettled(proc)
+	}
+	contextFull := proc.GetSuspendReason() == "context_full"
 	if err := proc.Unsuspend(); err != nil {
 		return fmt.Errorf("unsuspend: %w", err)
 	}
@@ -322,6 +326,7 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	// pre-existed for every in-place wake reason). Safe: the next suspend
 	// cycle stamps a fresh Exit before any reader (notifySuspendDone) runs.
 	proc.Exit = nil
+	proc.resumed = true
 	proc.mu.Unlock()
 
 	// Story 44.5 AC8 — drain any stale ExitSuspended event left in proc.Done
@@ -430,16 +435,20 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	// Use ResumedFromStep if set by suspendOneForSubtree (in-memory pause), or
 	// LastCompletedStep+1 as a fallback for processes that were Suspended by
 	// some other path (e.g. heartbeat stall → k.Suspend → SIGRESUME).
+	// The later of the two: ResumedFromStep is stale once the process has moved
+	// on, and restarting there would overwrite recorded steps.
 	startStep := proc.ResumedFromStep
-	if startStep == 0 {
-		if last := proc.LastCompletedStep.Load(); last > 0 {
-			startStep = int(last) + 1
-		}
+	if last := proc.LastCompletedStep.Load(); last > 0 {
+		startStep = max(startStep, int(last)+1)
 	}
+	k.warnCLIRestart(proc)
 	spawnOpts := SpawnOpts{Model: proc.Model, StartStep: startStep}
 	proc.wg.Go(func() {
 		defer k.recoverProcessPanic(proc)
 		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
+		if contextFull && !k.resumeFromContextFull(proc, max(startStep, 1)) {
+			return
+		}
 		k.reasonStep(proc, llmFD, spawnOpts)
 	})
 

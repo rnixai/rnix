@@ -124,7 +124,7 @@ func ctxMessages(t *testing.T, kern *KernelImpl, ctxMgr *rnixctx.Manager, uuid s
 func TestATDD_42_6_UNIT_001_HistoryResume_NewInput_AppendsFinalOutputThenUserTurn(t *testing.T) {
 	kern, ctxMgr, projBase := setupResumeNewInputTest(t)
 	uuid := "newinput-hist-0000-0000-000000000001"
-	writeHistoryFixture(t, projBase, uuid, 3, "final assistant answer of last round")
+	writeHistoryFixture(t, projBase, uuid, 2, "final assistant answer of last round")
 
 	result, err := kern.ResumeWithOpts(uuid, ResumeOpts{Fork: true, NewInput: "next user turn"})
 	if err != nil {
@@ -150,7 +150,7 @@ func TestATDD_42_6_UNIT_001_HistoryResume_NewInput_AppendsFinalOutputThenUserTur
 func TestATDD_42_6_UNIT_002_HistoryResume_EmptyNewInput_NoBehaviorChange(t *testing.T) {
 	kern, ctxMgr, projBase := setupResumeNewInputTest(t)
 	uuid := "newinput-hist-0000-0000-000000000002"
-	writeHistoryFixture(t, projBase, uuid, 3, "final assistant answer of last round")
+	writeHistoryFixture(t, projBase, uuid, 2, "final assistant answer of last round")
 
 	result, err := kern.ResumeWithOpts(uuid, ResumeOpts{Fork: true})
 	if err != nil {
@@ -193,7 +193,7 @@ func TestATDD_42_6_UNIT_004_CheckpointResume_SnapshotHasFinalOutput_AppendsUserT
 	kern, ctxMgr, projBase := setupResumeNewInputTest(t)
 	uuid := "newinput-ckpt-0000-0000-000000000001"
 	// proc-info result == 快照尾 assistant content：防重放补全必须识别为「已在」并跳过。
-	writeHistoryFixture(t, projBase, uuid, 3, "checkpoint assistant snapshot")
+	writeHistoryFixture(t, projBase, uuid, 2, "checkpoint assistant snapshot")
 	writeCheckpointFixtureForNewInput(t, projBase, uuid, []map[string]any{
 		{"role": "user", "content": "user turn 1"},
 		{"role": "assistant", "content": "checkpoint assistant snapshot"},
@@ -231,7 +231,7 @@ func TestATDD_42_6_UNIT_004_CheckpointResume_SnapshotHasFinalOutput_AppendsUserT
 func TestATDD_42_6_UNIT_005_CheckpointResume_SnapshotEndsAtInputSide_RestoresFinalOutput(t *testing.T) {
 	kern, ctxMgr, projBase := setupResumeNewInputTest(t)
 	uuid := "newinput-ckpt-0000-0000-000000000002"
-	writeHistoryFixture(t, projBase, uuid, 3, "final assistant answer of last round")
+	writeHistoryFixture(t, projBase, uuid, 2, "final assistant answer of last round")
 	writeCheckpointFixtureForNewInput(t, projBase, uuid, []map[string]any{
 		{"role": "user", "content": "user turn 1"},
 		{"role": "assistant", "content": "mid-step assistant tool call"},

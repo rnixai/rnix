@@ -302,6 +302,9 @@ type procInfoDisk struct {
 	DriverMeta     map[string]string `json:"driver_meta,omitempty"`
 	FeatureProfile string            `json:"feature_profile,omitempty"`
 
+	// Launch: spawn-time settings restored on resume. Absent on old snapshots.
+	Launch *vfs.LaunchConfig `json:"launch,omitempty"`
+
 	// Story 66.6 — usage provenance + tool-call liveness count. Additive
 	// omitempty: legacy snapshots without these keys load as "" / 0 (no usage
 	// label, no count), which the ps ACTIVE column renders as a placeholder.
@@ -372,6 +375,7 @@ func procInfoToDisk(info vfs.ProcInfo) procInfoDisk {
 		ExitCodeSet:     info.ExitCodeSet,
 		DriverMeta:      info.DriverMeta,
 		FeatureProfile:  info.FeatureProfile,
+		Launch:          info.Launch,
 		Synthetic:       info.Synthetic,
 		UsageProvenance: info.UsageProvenance,
 		ToolCallCount:   info.ToolCallCount,
@@ -457,6 +461,7 @@ func procInfoFromDisk(d procInfoDisk) vfs.ProcInfo {
 		ExitCodeSet:     d.ExitCodeSet,
 		DriverMeta:      d.DriverMeta,
 		FeatureProfile:  d.FeatureProfile,
+		Launch:          d.Launch,
 		Synthetic:       d.Synthetic,
 		UsageProvenance: d.UsageProvenance,
 		ToolCallCount:   d.ToolCallCount,

@@ -476,6 +476,7 @@ func (k *KernelImpl) GetProcInfo(pid types.PID) (*vfs.ProcInfo, error) {
 	if proc.ProjectConfig != nil {
 		info.ProjectDir = proc.ProjectConfig.ProjectDir
 	}
+	info.Launch = proc.launchConfigLocked()
 	proc.mu.Unlock()
 	return info, nil
 }

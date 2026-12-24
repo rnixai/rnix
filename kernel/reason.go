@@ -475,6 +475,11 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	// any mismatch is reported/degraded by the downstream API, consistent with
 	// the verbatim-passthrough rule and the Model-only fallback behavior.
 	req.Model = proc.FallbackModel
+	fbType := ""
+	if dtp, ok := k.vfs.GetFile(proc.PID, fbFD).(vfs.DriverTypeProvider); ok {
+		fbType = dtp.DriverType()
+	}
+	req.Intent = proc.intentFor(fbType, step > 1)
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
 		return nil, primaryErr
@@ -617,6 +622,10 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 	if opts.StartStep > 0 {
 		startStep = opts.StartStep
 	}
+	if !k.settlePendingChild(proc, startStep) {
+		return
+	}
+	contextFullCompacted := false // one compaction attempt per over-budget episode
 	for step := startStep; maxSteps == 0 || step <= maxSteps; step++ {
 		stepStart := time.Now()
 
@@ -734,12 +743,12 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			loadedSkills := make([]string, len(proc.Skills))
 			copy(loadedSkills, proc.Skills)
 			proc.mu.Unlock()
-			if len(loadedSkills) > 0 {
-				// R5: skill bodies are delivered out-of-band; here we only advertise
-				// which skills are loaded so the agent knows about them.
-				sysPrompt += "\n\n# Loaded Skills\nCurrently loaded: " +
-					strings.Join(loadedSkills, ", ") +
-					".\nSkill instructions are delivered out-of-band."
+			// R5: skill bodies are delivered out-of-band; here we only advertise
+			// which skills are loaded so the agent knows about them. A resumed
+			// process runs on its saved prompt, which already has the list.
+			loadedLine := "# Loaded Skills\nCurrently loaded: " + strings.Join(loadedSkills, ", ") + "."
+			if len(loadedSkills) > 0 && !strings.Contains(sysPrompt, loadedLine) {
+				sysPrompt += "\n\n" + loadedLine + "\nSkill instructions are delivered out-of-band."
 			}
 		}
 		proc.mu.Lock()
@@ -772,7 +781,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		// binding hint is read below.
 		k.observePrefix(proc, step, sysPrompt, skillList, proc.nativeToolDefs, promptResult.Messages)
 		req := llmRequest{
-			Intent:          proc.Intent,
+			Intent:          proc.intentFor(proc.driverType(), false),
 			SystemPrompt:    sysPrompt,
 			Model:           model,
 			ReasoningEffort: proc.ReasoningEffort,
@@ -1280,12 +1289,28 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "context_full", "input_tokens": inputTokens, "budget": budget}, nil, nil, time.Since(stepStart))
 			k.writeStepRecord(proc, step, promptResult, rawResponseStr, &resp,
 				"error", fmt.Sprintf("context_full: %d/%d input tokens", inputTokens, budget), "", "", "", "", 0, nil)
+			// The response has not entered the context, so after a successful
+			// compaction the same turn is simply asked again.
+			if !contextFullCompacted && !proc.CompactionDisabled && !proc.GetCompactLatched() && !proc.usesCLIDriver() {
+				contextFullCompacted = true
+				if k.compactForContextFull(proc, step, "context_full", false) {
+					continue
+				}
+				if proc.ctx.Err() != nil {
+					if !proc.IsSuspendRequested() {
+						k.finishProcess(proc, ExitStatus{Code: 1, Reason: "context cancelled"})
+					}
+					return
+				}
+			}
 			if err := k.selfSuspend(proc, "context_full", ExitContextFull); err != nil {
 				log.Printf("[kernel] pid=%d context_full suspend failed: %v, falling back to terminate", proc.PID, err)
 				k.finishProcess(proc, ExitStatus{Code: ExitContextFull, Reason: "context_full", Err: fmt.Errorf("context budget exceeded: %d/%d input tokens", inputTokens, budget)})
 			}
 			return
 		}
+
+		contextFullCompacted = false
 
 		// Cost accumulation + budget check (Story 30.7) — suspend instead of terminate
 		proc.mu.Lock()
@@ -1548,6 +1573,7 @@ func (k *KernelImpl) asyncWriteCheckpoint(proc *Process, step int, consecutiveTo
 	}
 
 	cpData := buildCheckpointData(proc, step, json.RawMessage(ctxSnap), consecutiveToolErrors)
+	cpSeq := proc.checkpointSeq.Add(1)
 
 	// Optimistic update: stamp the throttle fields in the main goroutine so
 	// the next ShouldCheckpoint call sees the new baseline immediately.
@@ -1568,7 +1594,7 @@ func (k *KernelImpl) asyncWriteCheckpoint(proc *Process, step int, consecutiveTo
 	// finish before TempDir cleanup. Safe to call Go here: this function runs inside the
 	// reasoning goroutine, which is itself tracked by proc.wg, so the counter is > 0.
 	proc.wg.Go(func() {
-		if err := writeCheckpoint(dir, cpData); err != nil {
+		if err := proc.storeCheckpoint(dir, cpData, cpSeq); err != nil {
 			select {
 			case errCh <- err:
 			default: // channel full, discard old error

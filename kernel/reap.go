@@ -293,12 +293,20 @@ func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
 // Wait; on cancellation the child is left in its current state for the
 // SuspendSubtree walker (or the reaper) to clean up.
 func (k *KernelImpl) WaitChildInReason(parent *Process, childPID types.PID) (ExitStatus, bool) {
-	start := time.Now()
-
 	child, ok := k.GetProcess(childPID)
 	if !ok {
 		return ExitStatus{}, false
 	}
+	_, exit, cancelled := k.waitChild(parent, child)
+	return exit, cancelled
+}
+
+// waitChild implements WaitChildInReason and also returns the instance that
+// finished: `rnix resume <child>` replaces a suspended child by a new instance
+// with the same UUID, and the wait moves over to it.
+func (k *KernelImpl) waitChild(parent, child *Process) (*Process, ExitStatus, bool) {
+	start := time.Now()
+	childPID := child.PID
 
 	k.emitEvent(child, "Wait", map[string]any{
 		"pid": childPID,
@@ -334,7 +342,7 @@ func (k *KernelImpl) WaitChildInReason(parent *Process, childPID types.PID) (Exi
 					"action": "completed",
 				}, exit, nil, time.Since(start))
 				k.reapProcess(child)
-				return exit, false
+				return child, exit, false
 			default:
 				// StateRunning(notifySuspendDone 写 Done 早于 suspendProcess
 				// transition Suspended 的过渡窗口)或 StateSuspended:丢弃
@@ -354,12 +362,27 @@ func (k *KernelImpl) WaitChildInReason(parent *Process, childPID types.PID) (Exi
 				continue
 			}
 
+		case <-child.TerminatedCh():
+			// Broadcast twin of Done, which has a single slot that another
+			// consumer (the IPC resume handler) may have emptied.
+			exit := child.ExitSnapshot()
+			k.emitEvent(child, "Wait", map[string]any{
+				"pid":    childPID,
+				"action": "completed",
+			}, exit, nil, time.Since(start))
+			k.reapProcess(child)
+			return child, exit, false
+
+		case <-child.ReplacedCh():
+			child = child.Replacement()
+			childPID = child.PID
+
 		case <-parentCtxDone:
 			k.emitEvent(child, "Wait", map[string]any{
 				"pid":    childPID,
 				"action": "parent_cancelled",
 			}, nil, nil, time.Since(start))
-			return ExitStatus{}, true
+			return child, ExitStatus{}, true
 
 		case <-ticker.C:
 			parent.TouchHeartbeat()
@@ -564,6 +587,9 @@ func (k *KernelImpl) Shutdown() {
 				proc.Exit = &ExitStatus{Code: ExitSuspended, Reason: "suspended: daemon_shutdown"}
 				proc.pausedAt = time.Now()
 				proc.mu.Unlock()
+				// Without this a restart loses the prompt and every step since
+				// the last periodic checkpoint.
+				k.persistSuspendState(proc, "shutdown")
 			}
 		}
 		return true

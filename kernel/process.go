@@ -261,6 +261,32 @@ type Process struct {
 	// Periodic checkpoint throttling (Story 42.2) — mu protected
 	lastCheckpointStep int       // last step at which checkpoint was written (0 = never)
 	lastCheckpointTime time.Time // last successful checkpoint dispatch timestamp
+	// Checkpoint files are written by an async goroutine and, on suspend,
+	// synchronously. The sequence numbers keep an older snapshot from replacing
+	// a newer one.
+	checkpointMu         sync.Mutex
+	checkpointSeq        atomic.Int64
+	checkpointWrittenSeq int64        // checkpointMu protected
+	lastRecordedStep     atomic.Int64 // highest step written to steps.jsonl by this instance
+
+	// suspendMu is held while a suspend persists its state, which happens after
+	// the state already reads Suspended.
+	suspendMu sync.Mutex
+
+	// pendingChild is set when the process was interrupted while waiting for a
+	// child; settlePendingChild consumes it on resume. mu protected.
+	pendingChild *vfs.PendingChild
+	pendingInput string // new user input held back until pendingChild is settled
+	// resumed marks an instance that continues earlier work; cliFollowUp holds
+	// the inputs given at resume time. Both only shape requests to CLI providers.
+	resumed     bool
+	cliFollowUp string
+
+	// A cold resume replaces this instance by a new one with the same UUID.
+	// Waiters follow replacedBy once replacedCh is closed.
+	replacedCh   chan struct{}
+	replacedBy   *Process
+	replacedOnce sync.Once
 
 	// Two-phase shutdown (Story 31.3)
 	GracePeriod     time.Duration // 0 = use DefaultGracePeriod; >0 = custom grace period for SIGTERM
@@ -389,6 +415,7 @@ func NewProcess(ppid types.PID, intent string, skills []string) *Process {
 		Skills:              skills,
 		PlanningEnabled:     true,
 		ProjectDocInjection: true,
+		replacedCh:          make(chan struct{}),
 		FeatureFlags:        FullFeatureFlags(),
 		Children:            []types.PID{},
 		FDTable:             make(map[types.FD]vfs.VFSFile),
@@ -709,6 +736,38 @@ func (p *Process) Terminate(exit ExitStatus) error {
 // Reap transitions the process from Zombie to Dead.
 func (p *Process) Reap() error {
 	return p.Transition(types.StateDead)
+}
+
+// ReplacedCh is closed when a resume replaced this instance by a new one.
+func (p *Process) ReplacedCh() <-chan struct{} {
+	return p.replacedCh
+}
+
+// Replacement returns the instance that took over this process, or nil.
+func (p *Process) Replacement() *Process {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.replacedBy
+}
+
+// replaceWith hands everyone waiting on p over to next.
+func (p *Process) replaceWith(next *Process) {
+	p.mu.Lock()
+	p.replacedBy = next
+	p.mu.Unlock()
+	if p.replacedCh != nil {
+		p.replacedOnce.Do(func() { close(p.replacedCh) })
+	}
+}
+
+// ExitSnapshot returns the recorded exit status (zero value if none).
+func (p *Process) ExitSnapshot() ExitStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Exit == nil {
+		return ExitStatus{}
+	}
+	return *p.Exit
 }
 
 // closeTerminated closes the terminated broadcast channel exactly once.

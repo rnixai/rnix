@@ -1188,6 +1188,15 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			// short processes (< 5 steps / < 30 s) that die before the first
 			// checkpoint are still recoverable from `rnix ps --resumable`.
 			k.persistInitialProcInfo(proc)
+			// The prompt cannot be rebuilt after a crash (agent instructions are
+			// not stored anywhere else), so save it before the first step.
+			// The capture above predates the scratch directory, whose path is part
+			// of the prompt; take it again now that the directory is known.
+			k.attachStepObservation(proc)
+			if proc.HasSections && proc.sections != nil {
+				proc.SetFinalSystemPrompt(proc.sections.Build())
+			}
+			writeProcessMetaBestEffort(k.ResolveStepBaseDir(proc), proc, "spawn")
 			k.reasonStep(proc, llmFD, opts)
 		})
 	}

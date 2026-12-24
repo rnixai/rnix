@@ -482,6 +482,37 @@ func (m *Manager) AppendToolResult(cid types.CtxID, toolCallID string, content s
 	return nil
 }
 
+// UnansweredToolCalls returns the tool calls of the last assistant turn that have
+// no tool result yet. Providers reject a history containing such calls.
+func (m *Manager) UnansweredToolCalls(cid types.CtxID) ([]ToolCall, error) {
+	ctx, err := m.getContext("UnansweredToolCalls", cid)
+	if err != nil {
+		return nil, err
+	}
+	ctx.mu.RLock()
+	defer ctx.mu.RUnlock()
+
+	answered := make(map[string]struct{})
+	for i := len(ctx.Messages) - 1; i >= 0; i-- {
+		msg := &ctx.Messages[i]
+		if msg.Role == RoleTool {
+			answered[msg.ToolCallID] = struct{}{}
+			continue
+		}
+		if msg.Role != RoleAssistant {
+			continue
+		}
+		var open []ToolCall
+		for _, tc := range msg.ToolCalls {
+			if _, ok := answered[tc.ID]; !ok {
+				open = append(open, tc)
+			}
+		}
+		return open, nil
+	}
+	return nil, nil
+}
+
 // AppendAssistantWithToolCalls appends an assistant message that includes
 // tool calls and (optionally) thinking-mode reasoning. Both reasoning forms
 // must be persisted alongside the assistant turn so subsequent requests can

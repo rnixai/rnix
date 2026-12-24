@@ -14,7 +14,7 @@ import (
 var resumeCmd = &cobra.Command{
 	Use:   "resume [--fork] <pid|uuid>",
 	Short: "Resume a suspended or exited agent process",
-	Long:  "Resume a process from checkpoint (suspended) or history (dead/zombie). Use --fork to create a new process with a new UUID that tracks its origin.",
+	Long:  "Continue a suspended or finished process from its saved state. Use --fork to create a new process with a new UUID that tracks its origin.",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runResume,
 }
@@ -28,7 +28,7 @@ func init() {
 	// Story 42.3 stub — flag exposed; dev-story wires it through to ResumeWithOptsV2
 	// once IPC handler propagates FromStep into ResumeOpts.
 	resumeCmd.Flags().IntVar(&resumeFromStep, "from-step", 0,
-		"Truncate history replay at this step before continuing (history path only; 0 = no truncation)")
+		"Continue from this step instead of the last one (use with --fork; 0 = last step)")
 	// apex 10-11 B-route continuation: carry the user's newest input into the
 	// resumed conversation as the next user turn.
 	resumeCmd.Flags().StringVar(&resumeNewInput, "new-input", "",
@@ -132,5 +132,8 @@ func runResume(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Fprintf(os.Stdout, "Process %s: PID %d (UUID %s), continuing from step %d\n",
 		modeLabel, resp.PID, resp.UUID, resp.ResumedFromStep)
+	if resp.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", resp.Warning)
+	}
 	return nil
 }

@@ -25,6 +25,9 @@ import (
 // SuspendReason=reason (consistent); transition failed → state unchanged +
 // SuspendReason untouched (no leak).
 func (k *KernelImpl) suspendProcess(proc *Process, reason string, exitCode int) error {
+	proc.suspendMu.Lock()
+	defer proc.suspendMu.Unlock()
+
 	// Extract FD references under lock, then close outside lock to prevent
 	// deadlock if test timeout panic triggers defer → GetState → proc.mu.
 	proc.mu.Lock()
@@ -82,6 +85,10 @@ func (k *KernelImpl) suspendProcess(proc *Process, reason string, exitCode int) 
 	proc.Exit = &exit
 	proc.mu.Unlock()
 
+	// Process-meta and checkpoint first: this also settles which tool calls stay
+	// open, which proc-info.json records.
+	k.persistSuspendState(proc, "suspend")
+
 	// Story 44.3 AC#2 — persist proc-info.json synchronously so the disk
 	// snapshot reflects state=suspended + suspend_reason before the next
 	// daemon restart. Best-effort: a write failure must NOT block the state
@@ -112,22 +119,22 @@ func (k *KernelImpl) suspendProcess(proc *Process, reason string, exitCode int) 
 		}
 	}
 
-	// Epic 44 follow-up — also persist process-meta.json on the suspend leg.
-	// Previously this file was written only by reapProcess, which never runs
-	// on the Suspended path. The omission left LoadSuspendedFromDisk +
-	// rehydrateRuntimeStateFromDisk without the system_prompt they need to
-	// revive the placeholder after a daemon restart — dashboard `r` would
-	// silently skip the placeholder ("process-meta.json missing"). Same
-	// best-effort contract as SaveProcInfo above: log on failure, do not
-	// block the state transition.
-	writeProcessMetaBestEffort(baseDir, proc, "suspend")
-
 	// Notify callbacks
 	if k.callbacks != nil {
 		k.callbacks.OnComplete(proc.PID, "", exit)
 	}
 
 	return nil
+}
+
+// waitSuspendSettled blocks until a suspend has finished writing its state and the
+// old reasoning goroutine is gone. A self-suspending process reads Suspended
+// before both; resuming it then would let the old goroutine finish off the
+// resumed process.
+func waitSuspendSettled(proc *Process) {
+	proc.suspendMu.Lock()
+	proc.suspendMu.Unlock() //nolint:staticcheck // empty section: wait for the holder
+	proc.wg.Wait()
 }
 
 // notifySuspendDone writes to proc.Done AFTER the calling goroutine has finished

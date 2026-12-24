@@ -91,9 +91,9 @@ var legitimateHeartbeatWriterFiles = []struct {
 		whyLegitimate: "Driver streaming bridge (kernel/observe.go:502) — driver 流式 chunk 到达时桥接到 TouchHeartbeat，证明 LLM 仍在产出 token",
 	},
 	{
-		relPath:       "resume.go",
+		relPath:       "resume_state.go",
 		expectedToken: "proc.LastHeartbeat = time.Now()",
-		whyLegitimate: "Resume path (kernel/resume.go) — Epic 42 resume 时给恢复的进程打新的 heartbeat seed",
+		whyLegitimate: "Resume path (kernel/resume_state.go restoreProcState) — Epic 42 resume 时给恢复的进程打新的 heartbeat seed",
 	},
 	{
 		relPath:       "subtree.go",

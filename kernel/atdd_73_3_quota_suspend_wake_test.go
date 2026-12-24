@@ -1033,8 +1033,6 @@ func TestATDD_73_3_AC5_HistoryPathNoQuotaBranch(t *testing.T) {
 	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	primary := quotaWithToolStepScript(resetAt)
 	k, baseDir := newQuotaCheckpointKernel(t, primary)
-	// Default checkpoint config (5 steps): step 1 does NOT checkpoint, so the
-	// suspended process has step records but no checkpoint.json.
 
 	opts := failureRawSpawnOpts(baseDir)
 	opts.AllowedDevices = []string{"/dev/echo"}
@@ -1048,8 +1046,9 @@ func TestATDD_73_3_AC5_HistoryPathNoQuotaBranch(t *testing.T) {
 		t.Fatalf("first exit = %+v, want the quota suspension", firstExit)
 	}
 	uuid := proc.UUID
-	if _, serr := os.Stat(filepath.Join(baseDir, "steps", uuid, "checkpoint.json")); serr == nil {
-		t.Fatal("checkpoint.json present — the history chain requires its absence")
+	// Every suspend writes a checkpoint; remove it to force the history chain.
+	if rerr := os.Remove(filepath.Join(baseDir, "steps", uuid, "checkpoint.json")); rerr != nil {
+		t.Fatalf("suspend left no checkpoint.json: %v", rerr)
 	}
 
 	res, err := k.ResumeWithOpts(uuid, ResumeOpts{})

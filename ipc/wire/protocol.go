@@ -102,6 +102,8 @@ type ResumeResponse struct {
 	PID             uint64 `json:"pid"`
 	UUID            string `json:"uuid"`
 	ResumedFromStep int    `json:"resumed_from_step"`
+	// Warning is set when the resume cannot continue the earlier session (CLI providers).
+	Warning string `json:"warning,omitempty"`
 }
 
 type StreamEvent struct {

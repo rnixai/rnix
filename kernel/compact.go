@@ -544,6 +544,11 @@ func (k *KernelImpl) autoCompactIfNeeded(proc *Process, step int) {
 	if proc.CompactionDisabled {
 		return
 	}
+	// CLI providers never receive the message history (and would get an empty
+	// compaction request), so there is nothing to compact.
+	if proc.usesCLIDriver() {
+		return
+	}
 	// Story 71.4 AC3 — qwen-style one-shot latch. An earlier automatic
 	// compaction failed, so stop retrying: every retry is a full-history request
 	// body and a timeout risk spent on a call that already proved it cannot

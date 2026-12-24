@@ -51,6 +51,51 @@ const (
 	UsageProvenanceAPIResponse = "api_response" // native usage from an API driver response
 )
 
+// LaunchConfig is the part of a process's spawn-time configuration that is not
+// covered by the other ProcInfo fields. It is persisted to proc-info.json so a
+// resumed process runs under the limits it was started with. Nil on snapshots
+// written before it existed.
+type LaunchConfig struct {
+	StepTimeoutMs       int64           `json:"step_timeout_ms"` // 0 = stall detection disabled
+	MaxTokens           int64           `json:"max_tokens,omitempty"`
+	MaxCost             float64         `json:"max_cost,omitempty"`
+	UsedCost            float64         `json:"used_cost,omitempty"`
+	FallbackModel       string          `json:"fallback_model,omitempty"`
+	FallbackProvider    string          `json:"fallback_provider,omitempty"`
+	LoopThreshold       int             `json:"loop_threshold,omitempty"`        // negative = track disabled
+	CoarseLoopThreshold int             `json:"coarse_loop_threshold,omitempty"` // negative = track disabled
+	CompactThreshold    float64         `json:"compact_threshold,omitempty"`
+	GracePeriodMs       int64           `json:"grace_period_ms,omitempty"`
+	AgentTemplate       string          `json:"agent_template,omitempty"`
+	Depth               int             `json:"depth,omitempty"`
+	PlanningDisabled    bool            `json:"planning_disabled,omitempty"`
+	ProjectDocDisabled  bool            `json:"project_doc_disabled,omitempty"`
+	Language            string          `json:"language,omitempty"`
+	DeferredSkills      []DeferredSkill `json:"deferred_skills,omitempty"`
+
+	// Execution state that only matters while the process is unfinished.
+	FailedChildren int           `json:"failed_children,omitempty"`
+	PendingChild   *PendingChild `json:"pending_child,omitempty"`
+	// CLIFollowUp carries inputs given at resume time to CLI providers, which
+	// receive the intent instead of the message history.
+	CLIFollowUp string `json:"cli_follow_up,omitempty"`
+}
+
+// DeferredSkill is the persisted form of a metadata-only skill entry.
+type DeferredSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	SearchHint  string `json:"search_hint,omitempty"`
+}
+
+// PendingChild identifies the child a process was waiting on when it was
+// suspended, and the tool call its result answers.
+type PendingChild struct {
+	ToolCallID string `json:"tool_call_id"`
+	ToolName   string `json:"tool_name"`
+	ChildUUID  string `json:"child_uuid"`
+}
+
 // ProcInfo is a snapshot of process information at a point in time.
 // Value type (not a reference to *Process) to avoid concurrency issues and cross-package dependencies.
 type ProcInfo struct {
@@ -177,6 +222,9 @@ type ProcInfo struct {
 	// implement it.
 	DriverMeta     map[string]string `json:"driver_meta,omitempty"`
 	FeatureProfile string            `json:"feature_profile,omitempty"`
+
+	// Launch holds spawn-time settings needed to resume the process faithfully.
+	Launch *LaunchConfig `json:"-"`
 
 	// UsageProvenance labels the fidelity source of TokensUsed (Story 66.6):
 	// one of UsageProvenanceAPIResponse / UsageProvenanceCLIStream /

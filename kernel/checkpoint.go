@@ -21,6 +21,10 @@ type CheckpointData struct {
 	Timestamp       time.Time           `json:"timestamp"`
 	ContextSnapshot json.RawMessage     `json:"context_snapshot"` // Context.Serialize() raw JSON
 	ProcState       CheckpointProcState `json:"proc_state"`
+	// CoversStep is set by checkpoints taken at suspend: the snapshot includes
+	// everything steps.jsonl recorded up to this step, even if that step was
+	// interrupted (so it can exceed LastStep by one).
+	CoversStep int `json:"covers_step,omitempty"`
 }
 
 // CheckpointProcState captures the mutable process state at checkpoint time.
