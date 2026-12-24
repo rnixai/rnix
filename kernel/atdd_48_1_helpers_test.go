@@ -163,6 +163,32 @@ func setupResumeKernelWithMockMCP(t *testing.T, transports map[string]*mockMCPTr
 	return k, baseDir, mgr
 }
 
+// holdLLM makes the resumed process wait in its first LLM call until release is
+// called. Without it the mock answers at once, the process completes, and its
+// mounts and FDs may be gone before the test looks at them.
+func holdLLM(t *testing.T, k *KernelImpl) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	reg := k.vfs.DeviceRegistry()
+	reg.Unregister("/dev/llm/claude")
+	if err := reg.Register("/dev/llm/claude", func(string, vfs.OpenFlag, string) (vfs.VFSFile, error) {
+		return &heldLLMFile{mockLLMFile: mockLLMFile{readData: makeLLMResponse("done", 10)}, gate: gate}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+type heldLLMFile struct {
+	mockLLMFile
+	gate chan struct{}
+}
+
+func (f *heldLLMFile) Read(n int) ([]byte, error) {
+	<-f.gate
+	return f.mockLLMFile.Read(n)
+}
+
 // ----- disk fixture: proc-info.json with mcp_mounts --------------------------
 
 // procMountFixture mirrors the on-disk JSON shape Story 48.1 Task 1.2

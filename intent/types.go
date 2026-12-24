@@ -1,8 +1,10 @@
 package intent
 
 import (
+	"maps"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/rnixai/rnix/internal/types"
@@ -84,6 +86,40 @@ type IntentTree struct {
 	Drifts       []DriftItem            `json:"drifts,omitempty" yaml:"drifts,omitempty"`
 	CreatedAt    time.Time              `json:"created_at" yaml:"created_at"`
 	CompletedAt  *time.Time             `json:"completed_at,omitempty" yaml:"completed_at,omitempty"`
+
+	// mu guards everything above once the tree is stored in a Manager. The
+	// reconciler, incremental updates and readers all use this one lock.
+	mu sync.Mutex
+}
+
+// Snapshot returns an independent copy that is safe to read while the tree is
+// still being executed or updated.
+func (t *IntentTree) Snapshot() *IntentTree {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cp := &IntentTree{
+		ID:           t.ID,
+		RootIntent:   t.RootIntent,
+		State:        t.State,
+		DesiredNodes: maps.Clone(t.DesiredNodes),
+		Drifts:       slices.Clone(t.Drifts),
+		CreatedAt:    t.CreatedAt,
+		CompletedAt:  t.CompletedAt,
+	}
+	if t.Nodes != nil {
+		cp.Nodes = make(map[string]*IntentNode, len(t.Nodes))
+	}
+	for id, node := range t.Nodes {
+		cp.Nodes[id] = node.clone()
+	}
+	return cp
+}
+
+func (n *IntentNode) clone() *IntentNode {
+	cp := *n
+	cp.DependsOn = slices.Clone(n.DependsOn)
+	cp.Children = slices.Clone(n.Children)
+	return &cp
 }
 
 // InitDesired sets the desired state for all nodes to IntentCompleted.

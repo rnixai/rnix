@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"log"
+	"os"
 	"time"
 
 	"github.com/rnixai/rnix/internal/types"
@@ -90,8 +91,8 @@ func (r *osReconciler) reconcileOnce(ctx context.Context) {
 	reaped := make(map[string]bool) // UUID → already reaped this round (F2 dedup)
 
 	for _, p := range procs {
-		if p.UUID == "" {
-			continue
+		if p.UUID == "" || p.OSPid == os.Getpid() {
+			continue // a daemon started from a tagged session carries the tag itself
 		}
 		if r.owned(p.UUID) {
 			continue // 有主豁免

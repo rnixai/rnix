@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
-	"github.com/spf13/cobra"
 	"github.com/rnixai/rnix/debug"
+	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/spf13/cobra"
 )
 
 var traceCmd = &cobra.Command{
@@ -21,7 +23,7 @@ orchestrations share a single trace across all agents in the DAG.
 Without arguments, lists all available traces.
 With a trace-id, shows the full span tree with timing and token usage.
 
-Trace data is read from local .rnix/traces/ directory (no daemon required).`,
+Trace data is read from the rnix data directory (no daemon required).`,
 	Example: `  rnix trace                                List all traces
   rnix trace abcdef1234567890               Show span tree for trace
   rnix trace abcdef1234567890 --json        JSON output
@@ -166,6 +168,14 @@ func runBlame(cmd *cobra.Command, args []string) error {
 }
 
 func findTraceBaseDir() string {
-	cwd, _ := os.Getwd()
-	return cwd + "/.rnix/traces"
+	return dataSubdir("traces")
+}
+
+// dataSubdir returns a directory below the one the daemon writes to.
+func dataSubdir(name string) string {
+	dataDir, err := config.DataDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: resolve data directory: %v\n", err)
+	}
+	return filepath.Join(dataDir, name)
 }

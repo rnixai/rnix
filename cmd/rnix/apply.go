@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -88,6 +89,12 @@ func runApply(cmd *cobra.Command, args []string) error {
 	var spawnProvider, spawnModel, spawnEffort string
 	var spawnUUID string
 
+	interrupter := newProcessInterrupter(ipc.SocketPath())
+	defer watchInterrupts(func() {
+		progress.KernelMessage("interrupted (SIGINT), stopping orchestrator...")
+		interrupter.Interrupt()
+	}, progress.Finish)()
+
 	pid, final, spawnErr := client.SpawnAndWatch(req, func(ev ipc.StreamEvent) {
 		switch ev.Type {
 		case ipc.StreamAskUser:
@@ -105,6 +112,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 		}
 		switch pp.Event {
 		case "spawn":
+			interrupter.Track(pp.PID)
 			spawnProvider = pp.Provider
 			spawnModel = pp.Model
 			spawnEffort = pp.ReasoningEffort
@@ -133,7 +141,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 		}
 	})
 
-	if spawnErr != nil {
+	if spawnErr != nil && !errors.Is(spawnErr, ipc.ErrStreamInterrupted) {
 		outputError(renderer, mode, "apply", spawnErr.Error(), "orchestrator agent failed to start", spawnHint(spawnErr.Error()))
 		exitCode = 1
 		return nil
@@ -142,7 +150,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 	elapsed := time.Since(start)
 
 	if final == nil {
-		final = tryReconnectAndPoll(progress, spawnUUID, projectDir, req.RnixEnv)
+		final = tryReconnectAndPoll(progress, interrupter, spawnUUID, projectDir, req.RnixEnv)
 	}
 
 	if final == nil {
@@ -172,8 +180,8 @@ func runApply(cmd *cobra.Command, args []string) error {
 // tryReconnectAndPoll attempts to reconnect to a restarted daemon and poll
 // the orchestrator process to completion. Returns nil if reconnection fails
 // or the process cannot be found.
-func tryReconnectAndPoll(progress *ui.ProgressReporter, uuid, projectDir, rnixEnv string) *ipc.ProgressPayload {
-	if uuid == "" {
+func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInterrupter, uuid, projectDir, rnixEnv string) *ipc.ProgressPayload {
+	if uuid == "" || interrupter.Interrupted() {
 		return nil
 	}
 
@@ -186,7 +194,7 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, uuid, projectDir, rnixEn
 
 	var newClient *ipc.Client
 	deadline := time.Now().Add(reconnectTimeout)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && !interrupter.Interrupted() {
 		c, cerr := ipc.EnsureDaemon()
 		if cerr == nil {
 			newClient = c
@@ -202,7 +210,7 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, uuid, projectDir, rnixEn
 	progress.KernelMessage("reconnected to daemon, polling process %s...", uuid[:min(12, len(uuid))])
 
 	// If the process is suspended from daemon_shutdown, resume it.
-	if detail, derr := newClient.GetProcDetail(0, uuid); derr == nil && detail.State == "suspended" {
+	if detail, derr := newClient.GetProcDetail(0, uuid); derr == nil && detail.State == "suspended" && !interrupter.Interrupted() {
 		progress.KernelMessage("resuming suspended orchestrator...")
 		if _, rerr := newClient.ResumeWithOptsV3(uuid, false, 0, projectDir, rnixEnv); rerr != nil {
 			progress.KernelMessage("resume failed: %v", rerr)
@@ -223,7 +231,19 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, uuid, projectDir, rnixEn
 			if p.UUID != uuid {
 				continue
 			}
+			interrupter.Track(p.PID) // it has a new PID in the new daemon
 			if p.State == types.StateDead || p.State == types.StateZombie {
+				if p.ExitCode == 0 && p.ExitReason == "interrupted" {
+					// The old daemon died before the process ended, so there is no
+					// exit code and no result.
+					return &ipc.ProgressPayload{
+						Event:      "complete",
+						PID:        p.PID,
+						ExitCode:   1,
+						ExitReason: fmt.Sprintf("interrupted when the daemon stopped; continue with 'rnix resume %s'", uuid),
+						TokensUsed: p.TokensUsed,
+					}
+				}
 				return &ipc.ProgressPayload{
 					Event:      "complete",
 					PID:        p.PID,

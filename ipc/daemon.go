@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,9 +29,17 @@ func daemonExe() string {
 	return os.Args[0]
 }
 
+// DaemonLockWait is how long a starting daemon waits for another one that is
+// starting up or shutting down. A client gives the daemon it started equally
+// long before reporting failure.
+const DaemonLockWait = 60 * time.Second
+
 // EnsureDaemon ensures a rnix daemon is running and returns a connected Client.
 // If the daemon is already running, connects to it. Otherwise, starts a new daemon
 // and waits for it to become ready.
+//
+// The socket file is left alone: a daemon that is merely slow to answer still
+// owns it. A new daemon removes a stale one after locking the data directory.
 func EnsureDaemon() (*Client, error) {
 	sockPath := SocketPath()
 
@@ -39,13 +48,12 @@ func EnsureDaemon() (*Client, error) {
 		return client, nil
 	}
 
-	cleanStaleSocket(sockPath)
-
-	if err := startDaemon(); err != nil {
+	exited, err := startDaemon()
+	if err != nil {
 		return nil, fmt.Errorf("ipc: start daemon: %w", err)
 	}
 
-	return waitForDaemon(sockPath)
+	return waitForStartedDaemon(sockPath, exited)
 }
 
 // tryConnect attempts to connect and ping the daemon.
@@ -72,12 +80,33 @@ func stderrLogPath() string {
 	return filepath.Join(filepath.Dir(SocketPath()), "daemon-stderr.log")
 }
 
-// startDaemon launches a new daemon process in the background.
-func startDaemon() error {
+// sessionEnv names the variables that tie a process to the rnix process it runs
+// under. A daemon belongs to none: with RNIX_PROC_UUID in its environment it
+// takes itself for an orphaned CLI process and kills itself.
+var sessionEnv = []string{"RNIX_PROC_UUID", "RNIX_PARENT_PID", "RNIX_SPAWN_DEPTH"}
+
+// ClearSessionEnv removes the session variables from this process, so that the
+// daemon's own children do not inherit them.
+func ClearSessionEnv() {
+	for _, name := range sessionEnv {
+		_ = os.Unsetenv(name)
+	}
+}
+
+func daemonEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(sessionEnv, name)
+	})
+}
+
+// startDaemon launches a new daemon process in the background. The returned
+// channel closes when that process exits.
+func startDaemon() (<-chan struct{}, error) {
 	sockPath := SocketPath()
 	sockDir := filepath.Dir(sockPath)
 	if err := os.MkdirAll(sockDir, 0700); err != nil {
-		return fmt.Errorf("create socket dir: %w", err)
+		return nil, fmt.Errorf("create socket dir: %w", err)
 	}
 
 	logPath := stderrLogPath()
@@ -91,27 +120,49 @@ func startDaemon() error {
 	cmd.Stdout = nil
 	cmd.Stderr = logFile
 	cmd.Stdin = nil
+	cmd.Env = daemonEnv()
 
 	if err := cmd.Start(); err != nil {
 		if logFile != nil {
 			logFile.Close()
 		}
-		return fmt.Errorf("exec daemon: %w", err)
+		return nil, fmt.Errorf("exec daemon: %w", err)
 	}
 
 	if logFile != nil {
 		logFile.Close()
 	}
 
-	writePIDFile(sockDir, cmd.Process.Pid)
-
-	return nil
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = cmd.Wait()
+	}()
+	return exited, nil
 }
 
-// waitForDaemon polls until the daemon is ready, up to daemonStartTimeout.
+// waitForDaemon polls until the daemon is ready, up to DaemonStartTimeout.
 func waitForDaemon(sockPath string) (*Client, error) {
-	deadline := time.Now().Add(DaemonStartTimeout)
-	for time.Now().Before(deadline) {
+	return waitForStartedDaemon(sockPath, nil)
+}
+
+// waitForStartedDaemon is waitForDaemon with more patience while the started
+// process is alive: it may be loading a long history or waiting for the previous
+// daemon to finish saving. A nil channel means no process to watch.
+func waitForStartedDaemon(sockPath string, exited <-chan struct{}) (*Client, error) {
+	start := time.Now()
+	alive := func() bool {
+		if exited == nil {
+			return false
+		}
+		select {
+		case <-exited:
+			return false
+		default:
+			return true
+		}
+	}
+	for time.Since(start) < DaemonStartTimeout || (alive() && time.Since(start) < DaemonLockWait) {
 		client, err := tryConnect(sockPath)
 		if err == nil {
 			return client, nil
@@ -121,9 +172,9 @@ func waitForDaemon(sockPath string) (*Client, error) {
 
 	detail := readDaemonStderr()
 	if detail != "" {
-		return nil, fmt.Errorf("ipc: daemon did not start within %s: %s", DaemonStartTimeout, detail)
+		return nil, fmt.Errorf("ipc: daemon did not start within %s: %s", time.Since(start).Round(time.Second), detail)
 	}
-	return nil, fmt.Errorf("ipc: daemon did not start within %s", DaemonStartTimeout)
+	return nil, fmt.Errorf("ipc: daemon did not start within %s", time.Since(start).Round(time.Second))
 }
 
 // readDaemonStderr reads the daemon stderr log for startup failure diagnostics.
@@ -144,6 +195,38 @@ func readDaemonStderr() string {
 func writePIDFile(dir string, pid int) {
 	pidPath := filepath.Join(dir, "rnix.pid")
 	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0600)
+}
+
+// PrepareSocket removes the socket file a dead daemon left behind and records
+// this process as the daemon. The caller must hold the data directory lock.
+func PrepareSocket(sockPath string) error {
+	if client, err := tryConnect(sockPath); err == nil {
+		client.Close()
+		return fmt.Errorf("another daemon is already serving %s", sockPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0700); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	cleanStaleSocket(sockPath)
+	writePIDFile(filepath.Dir(sockPath), os.Getpid())
+	return nil
+}
+
+// WaitForDaemonExit blocks until the daemon process has exited and reports
+// whether it did within timeout. A daemon that this process runs under is not
+// waited for, because it waits for its own processes before exiting.
+func WaitForDaemonExit(pid int, timeout time.Duration) bool {
+	if pid <= 0 || pid == os.Getpid() || isAncestor(pid) {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(daemonPollInterval)
+	}
+	return true
 }
 
 // WaitForDaemonReady polls until a daemon is reachable at the default socket

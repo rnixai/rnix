@@ -3,6 +3,7 @@ package ipc
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -531,9 +532,14 @@ func (c *Client) Wait(pid types.PID, timeoutMs int64) (*WaitResponse, error) {
 	return &result, nil
 }
 
+// ErrStreamInterrupted reports that the daemon went away while a process was
+// running. Its outcome is unknown, so it must not be counted as a success.
+var ErrStreamInterrupted = errors.New("connection to the daemon was lost before the process finished")
+
 // SpawnAndWatch spawns a process and streams events until completion.
 // The onEvent callback is called for each StreamEvent. Returns the final SpawnResponse PID
-// and the complete ProgressPayload (from the complete/error event).
+// and the complete ProgressPayload (from the complete/error event). If the stream
+// ends without one, it returns the PID with ErrStreamInterrupted.
 func (c *Client) SpawnAndWatch(req SpawnRequest, onEvent func(StreamEvent)) (types.PID, *ProgressPayload, error) {
 	if err := c.sendRequest(MethodSpawn, req); err != nil {
 		return 0, nil, err
@@ -575,8 +581,20 @@ func (c *Client) SpawnAndWatch(req SpawnRequest, onEvent func(StreamEvent)) (typ
 			if err := json.Unmarshal(ev.Payload, &pp); err == nil {
 				finalPayload = &pp
 			}
+			if ev.Type == StreamError && finalPayload != nil && finalPayload.ExitCode == 0 {
+				// The daemon reports its own failures as an ErrorPayload.
+				var ep ErrorPayload
+				_ = json.Unmarshal(ev.Payload, &ep)
+				finalPayload.ExitCode = 1
+				if finalPayload.ErrorMessage == "" {
+					finalPayload.ErrorMessage = ep.Message
+				}
+			}
 			break
 		}
+	}
+	if finalPayload == nil {
+		return sr.PID, nil, ErrStreamInterrupted
 	}
 
 	return sr.PID, finalPayload, nil

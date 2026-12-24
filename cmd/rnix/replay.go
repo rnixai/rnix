@@ -344,8 +344,7 @@ func printDiffResult(w interface{ Write([]byte) (int, error) }, d *debug.Context
 }
 
 func findRecordBaseDir() string {
-	cwd, _ := os.Getwd()
-	return cwd + "/.rnix/records"
+	return dataSubdir("records")
 }
 
 func printForkHelp(w interface{ Write([]byte) (int, error) }) {

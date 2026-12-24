@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
-	"time"
 
 	"github.com/rnixai/rnix/agents"
 	"github.com/rnixai/rnix/compose"
@@ -68,6 +65,7 @@ type ipcKernelSpawner struct {
 	results    *xsync.SyncMap[types.PID, string]
 	tokens     *xsync.SyncMap[types.PID, int]
 	spanIDs    *xsync.SyncMap[types.PID, types.SpanID]
+	interrupt  *processInterrupter
 }
 
 type waitResult struct {
@@ -83,6 +81,7 @@ func newIPCKernelSpawner(socketPath, projectDir string) *ipcKernelSpawner {
 		results:    xsync.NewSyncMap[types.PID, string](),
 		tokens:     xsync.NewSyncMap[types.PID, int](),
 		spanIDs:    xsync.NewSyncMap[types.PID, types.SpanID](),
+		interrupt:  newProcessInterrupter(socketPath),
 	}
 }
 
@@ -109,21 +108,39 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 		req.Agent = agent.Manifest.Name
 	}
 
+	type startResult struct {
+		pid types.PID
+		err error
+	}
+	startCh := make(chan startResult, 1)
 	waitCh := make(chan waitResult, 1)
-
-	pidCh := make(chan types.PID, 1)
-	errCh := make(chan error, 1)
 
 	go func() {
 		defer client.Close()
+		// Report the PID as soon as the process runs, not when it has ended:
+		// until then nobody could wait for it or stop it.
+		started := false
+		start := func(pid types.PID) {
+			if started {
+				return
+			}
+			started = true
+			s.waitChans.Store(pid, waitCh)
+			s.interrupt.Track(pid)
+			startCh <- startResult{pid: pid}
+		}
 		pid, final, spawnErr := client.SpawnAndWatch(req, func(ev ipc.StreamEvent) {
-			// Progress events could be forwarded to UI here
+			var pp ipc.ProgressPayload
+			if ev.Type == ipc.StreamProgress && json.Unmarshal(ev.Payload, &pp) == nil && pp.Event == "spawn" {
+				start(pp.PID)
+			}
 		})
-		if spawnErr != nil {
-			errCh <- spawnErr
+		if pid == 0 {
+			startCh <- startResult{err: spawnErr}
 			return
 		}
-		pidCh <- pid
+		start(pid)
+		s.interrupt.Done(pid)
 
 		status := compose.ComposeExitStatus{}
 		if final != nil {
@@ -142,16 +159,11 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 				s.spanIDs.Store(pid, types.SpanID(final.SpanID))
 			}
 		}
-		waitCh <- waitResult{status: status}
+		waitCh <- waitResult{status: status, err: spawnErr}
 	}()
 
-	select {
-	case pid := <-pidCh:
-		s.waitChans.Store(pid, waitCh)
-		return pid, nil
-	case err := <-errCh:
-		return 0, err
-	}
+	r := <-startCh
+	return r.pid, r.err
 }
 
 func (s *ipcKernelSpawner) Wait(pid types.PID) (compose.ComposeExitStatus, error) {
@@ -276,25 +288,14 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	go func() {
-		<-sigCh
+	defer watchInterrupts(func() {
 		if mode != ui.ModeJSON && mode != ui.ModeQuiet {
 			prefix := ui.KernelStyle.Render("[compose]")
 			fmt.Fprintf(renderer.Writer, "%s interrupted (SIGINT), cancelling...\n", prefix)
 		}
+		spawner.interrupt.Interrupt() // before cancel, which lets this command exit
 		cancel()
-
-		// Second SIGINT: force exit
-		select {
-		case <-sigCh:
-			forceExitFunc(130)
-		case <-time.After(5 * time.Second):
-		}
-	}()
+	}, nil)()
 
 	// 7. Output header
 	ui.RenderComposeHeader(renderer, spec.Intent)

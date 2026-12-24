@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 )
@@ -298,7 +299,6 @@ func RebuildIdx(jsonlPath string, procAlive bool) {
 	}
 
 	idxPath := IdxPathForJSONL(jsonlPath)
-	tmpPath := idxPath + ".tmp"
 
 	f, err := os.Open(jsonlPath)
 	if err != nil {
@@ -311,10 +311,11 @@ func RebuildIdx(jsonlPath string, procAlive bool) {
 		return
 	}
 
-	tmp, err := os.Create(tmpPath)
+	tmp, err := atomicfile.Create(idxPath, 0o644)
 	if err != nil {
 		return
 	}
+	tmpPath := tmp.Name()
 	defer func() {
 		tmp.Close()
 		os.Remove(tmpPath) // clean up on any failure path

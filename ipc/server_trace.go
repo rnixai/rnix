@@ -4,22 +4,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/rnixai/rnix/debug"
+	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
 )
 
 // --- Trace Handlers (Story 27.9) ---
 
 func (s *Server) traceBaseDir() (string, error) {
-	cwd, err := os.Getwd()
+	dataDir, err := config.DataDir()
 	if err != nil {
-		return "", fmt.Errorf("cannot determine working directory: %w", err)
+		return "", fmt.Errorf("resolve data directory: %w", err)
 	}
-	return filepath.Join(cwd, ".rnix", "traces"), nil
+	return filepath.Join(dataDir, "traces"), nil
 }
 
 func (s *Server) handleTraceList(conn net.Conn) {

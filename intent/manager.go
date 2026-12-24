@@ -59,7 +59,7 @@ func (m *Manager) Apply(ctx context.Context, req ApplyRequest) (*IntentTree, err
 	m.intents[id] = tree
 	m.mu.Unlock()
 
-	return tree, nil
+	return tree.Snapshot(), nil
 }
 
 // Confirm transitions an intent from await_confirm to executing.
@@ -71,6 +71,8 @@ func (m *Manager) Confirm(intentID IntentID) error {
 	if !ok {
 		return fmt.Errorf("intent %s: not found", intentID)
 	}
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 	if tree.State != IntentAwaitConfirm {
 		return fmt.Errorf("intent %s: cannot confirm in state %q", intentID, tree.State)
 	}
@@ -88,7 +90,9 @@ func (m *Manager) Execute(ctx context.Context, intentID IntentID, callbacks Reco
 		return fmt.Errorf("intent %s: not found", intentID)
 	}
 
+	tree.mu.Lock()
 	reconciler, err := NewReconciler(tree, m.spawner, m.reconcilerConfig, callbacks)
+	tree.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("intent %s: %w", intentID, err)
 	}
@@ -108,7 +112,7 @@ func (m *Manager) Execute(ctx context.Context, intentID IntentID, callbacks Reco
 	return execErr
 }
 
-// Status returns the IntentTree for the given ID, or error if not found.
+// Status returns a snapshot of the IntentTree for the given ID, or error if not found.
 func (m *Manager) Status(intentID IntentID) (*IntentTree, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -117,31 +121,31 @@ func (m *Manager) Status(intentID IntentID) (*IntentTree, error) {
 	if !ok {
 		return nil, fmt.Errorf("intent %s: not found", intentID)
 	}
-	return tree, nil
+	return tree.Snapshot(), nil
 }
 
-// ListActive returns all non-terminal IntentTrees.
+// ListActive returns snapshots of all non-terminal IntentTrees.
 func (m *Manager) ListActive() []*IntentTree {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	var active []*IntentTree
 	for _, tree := range m.intents {
-		if !tree.IsTerminal() {
-			active = append(active, tree)
+		if snap := tree.Snapshot(); !snap.IsTerminal() {
+			active = append(active, snap)
 		}
 	}
 	return active
 }
 
-// ListAll returns all IntentTrees (active and completed).
+// ListAll returns snapshots of all IntentTrees (active and completed).
 func (m *Manager) ListAll() []*IntentTree {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	all := make([]*IntentTree, 0, len(m.intents))
 	for _, tree := range m.intents {
-		all = append(all, tree)
+		all = append(all, tree.Snapshot())
 	}
 	return all
 }
@@ -150,17 +154,17 @@ func (m *Manager) ListAll() []*IntentTree {
 func (m *Manager) ApplyIncremental(ctx context.Context, intentID IntentID, newIntent, model, provider string) (*IntentTree, *MergeResult, error) {
 	m.mu.RLock()
 	tree, ok := m.intents[intentID]
-	reconciler := m.activeReconcilers[intentID]
 	m.mu.RUnlock()
 
 	if !ok {
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: not found", intentID)
 	}
-	if tree.IsTerminal() {
+	before := tree.Snapshot()
+	if before.IsTerminal() {
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: cannot update terminal intent", intentID)
 	}
 
-	newNodes, err := m.decomposer.DecomposeIncremental(ctx, tree, newIntent, model, provider)
+	newNodes, err := m.decomposer.DecomposeIncremental(ctx, before, newIntent, model, provider)
 	if err != nil {
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: %w", intentID, err)
 	}
@@ -173,17 +177,28 @@ func (m *Manager) ApplyIncremental(ctx context.Context, intentID IntentID, newIn
 		}
 	}
 
+	// Looked up only now: execution may have started or ended during the LLM call.
+	m.mu.RLock()
+	reconciler := m.activeReconcilers[intentID]
+	m.mu.RUnlock()
+
 	var mergeResult *MergeResult
 	if reconciler != nil {
 		mergeResult, err = reconciler.MergeAndInject(newNodes)
 	} else {
-		mergeResult, err = MergeIncremental(tree, newNodes)
+		tree.mu.Lock()
+		if tree.IsTerminal() {
+			err = fmt.Errorf("cannot update terminal intent")
+		} else {
+			mergeResult, err = MergeIncremental(tree, newNodes)
+		}
+		tree.mu.Unlock()
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: %w", intentID, err)
 	}
 
-	return tree, mergeResult, nil
+	return tree.Snapshot(), mergeResult, nil
 }
 
 // ApplyTree stores a pre-built IntentTree, skipping the decompose step.

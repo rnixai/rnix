@@ -95,11 +95,13 @@ func TestATDD_48_1_001_RehydrateRestoresMCPMount_Reap(t *testing.T) {
 		State: types.StateDead, Intent: "AC1 resume with MCP",
 	})
 
+	release := holdLLM(t, k)
 	result, err := k.ResumeWithOpts(uuid, ResumeOpts{Fork: false})
 	if err != nil {
 		t.Fatalf("Resume failed: %v", err)
 	}
 	t.Cleanup(func() { cleanupResumedProc(t, k, result.PID) })
+	t.Cleanup(release) // runs before the cleanup above
 
 	proc, ok := k.GetProcess(result.PID)
 	if !ok {
@@ -298,11 +300,13 @@ func TestATDD_48_1_003_PartialMountFailure_PreservesSuccessful(t *testing.T) {
 		State: types.StateDead, Intent: "AC3 partial failure",
 	})
 
+	release := holdLLM(t, k)
 	result, err := k.ResumeWithOpts(uuid, ResumeOpts{Fork: false})
 	if err != nil {
 		t.Fatalf("Resume aborted on partial failure (must continue): %v", err)
 	}
 	t.Cleanup(func() { cleanupResumedProc(t, k, result.PID) })
+	t.Cleanup(release) // runs before the cleanup above
 
 	proc, ok := k.GetProcess(result.PID)
 	if !ok {

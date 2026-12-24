@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 )
 
@@ -66,25 +67,15 @@ type CheckpointProcState struct {
 }
 
 // writeCheckpoint atomically writes a checkpoint file to dir/checkpoint.json.
-// It writes to a .tmp file first, then renames (atomic on Linux ext4/btrfs).
 func writeCheckpoint(dir string, data *CheckpointData) error {
 	jsonBytes, err := json.Marshal(data)
 	if err != nil {
 		return fmt.Errorf("checkpoint marshal: %w", err)
 	}
 
-	tmpPath := filepath.Join(dir, "checkpoint.json.tmp")
-	finalPath := filepath.Join(dir, "checkpoint.json")
-
-	if err := os.WriteFile(tmpPath, jsonBytes, 0o600); err != nil {
-		return fmt.Errorf("checkpoint write tmp: %w", err)
+	if err := atomicfile.WriteFile(filepath.Join(dir, "checkpoint.json"), jsonBytes, 0o600); err != nil {
+		return fmt.Errorf("checkpoint write: %w", err)
 	}
-
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("checkpoint rename: %w", err)
-	}
-
 	return nil
 }
 

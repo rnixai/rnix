@@ -11,4 +11,5 @@ Parameters:
 Notes:
 - Non-durable jobs automatically expire after 7 days
 - Maximum 50 active cron jobs allowed
-- Each trigger spawns a new agent process
+- Each trigger spawns a new agent process in the current project
+- Jobs run only while the rnix daemon is running; the daemon does not exit on idle while jobs are scheduled

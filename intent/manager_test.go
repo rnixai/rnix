@@ -150,6 +150,7 @@ func TestManager_ListActive_ExcludesTerminal(t *testing.T) {
 	tree1, _ := mgr.Apply(context.Background(), ApplyRequest{Intent: "will complete"})
 	mgr.Apply(context.Background(), ApplyRequest{Intent: "still active"})
 
+	tree1 = mgr.intents[tree1.ID] // Apply returns a snapshot
 	tree1.State = IntentCompleted
 	now := time.Now()
 	tree1.CompletedAt = &now
@@ -229,6 +230,7 @@ func TestManager_ApplyIncremental_TerminalState(t *testing.T) {
 
 	tree, _ := mgr.Apply(context.Background(), ApplyRequest{Intent: "done"})
 	// Force terminal state
+	tree = mgr.intents[tree.ID] // Apply returns a snapshot
 	tree.State = IntentCompleted
 	now := time.Now()
 	tree.CompletedAt = &now

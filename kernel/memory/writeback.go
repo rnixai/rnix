@@ -77,7 +77,8 @@ type WritebackWorker struct {
 	defaultProvider string
 	wg              sync.WaitGroup
 	startOnce       sync.Once
-	stopOnce        sync.Once
+	submitMu        sync.RWMutex // held for writing while ch is closed
+	stopped         bool         // guarded by submitMu
 	callerMu        sync.Mutex   // protects caller replacement (for testing)
 	recallIndex     *RecallIndex // optional, for incremental index updates (Story 35.4)
 	skillWriter     SkillWriter  // optional, for skill suggestions (Story 35.5)
@@ -132,9 +133,12 @@ func (w *WritebackWorker) Start() {
 // Stop closes the job channel and waits for the worker to drain remaining jobs.
 // If draining takes longer than writebackDrainTimeout, it returns anyway.
 func (w *WritebackWorker) Stop() {
-	w.stopOnce.Do(func() {
+	w.submitMu.Lock()
+	if !w.stopped {
+		w.stopped = true
 		close(w.ch)
-	})
+	}
+	w.submitMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		w.wg.Wait()
@@ -147,9 +151,16 @@ func (w *WritebackWorker) Stop() {
 	}
 }
 
-// Submit enqueues a writeback job. Non-blocking: if the channel is full,
-// the job is dropped with a log warning.
+// Submit enqueues a writeback job. Non-blocking: if the channel is full or the
+// worker has stopped, the job is dropped with a log warning. Processes keep
+// finishing while the daemon shuts down, so a late Submit is normal.
 func (w *WritebackWorker) Submit(job writebackJob) {
+	w.submitMu.RLock()
+	defer w.submitMu.RUnlock()
+	if w.stopped {
+		log.Printf("[writeback] shutting down, dropping job uuid=%s", job.UUID)
+		return
+	}
 	select {
 	case w.ch <- job:
 	default:

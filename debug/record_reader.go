@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,7 +45,7 @@ func NewRecordReader(recordDir string) (*RecordReader, error) {
 	defer eventsFile.Close()
 
 	var events []RecordEvent
-	scanner := bufio.NewScanner(eventsFile)
+	scanner := newLineScanner(eventsFile)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -78,6 +79,14 @@ func (r *RecordReader) Metadata() RecordMetadata {
 // EventCount returns the number of events in the recording.
 func (r *RecordReader) EventCount() int {
 	return len(r.events)
+}
+
+// newLineScanner reads JSON lines of up to 256 MiB. bufio's default limit of
+// 64 KiB is less than a single recorded LLM request.
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 256<<20)
+	return sc
 }
 
 // Event finds a single event by SeqNum.

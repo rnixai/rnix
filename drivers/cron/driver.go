@@ -8,13 +8,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
 
 // SpawnFunc is called when a cron job triggers. It spawns a new agent process.
 // Returns the PID of the spawned process.
-type SpawnFunc func(intent string, agentName string) (types.PID, error)
+type SpawnFunc func(job CronJob) (types.PID, error)
 
 // CronDriver manages scheduled recurring jobs.
 type CronDriver struct {
@@ -153,8 +154,17 @@ func FileFactory(d *CronDriver) vfs.VFSFileFactory {
 type CronFile struct {
 	driver     *CronDriver
 	devicePath string
+	projectDir string
 	buf        []byte
 	closed     bool
+}
+
+// SetProjectConfig implements vfs.ProjectConfigAware: jobs run in the project of
+// the process that created them.
+func (f *CronFile) SetProjectConfig(cfg any) {
+	if pc, ok := cfg.(*config.ProjectConfig); ok && pc != nil {
+		f.projectDir = pc.ProjectDir
+	}
 }
 
 func (f *CronFile) Write(_ context.Context, data []byte) error {
@@ -250,7 +260,7 @@ func (f *CronFile) opCreate(raw map[string]any) (*CronJob, error) {
 
 	nextRun := expr.NextAfter(time.Now())
 
-	job, err := f.driver.store.Add(schedule, prompt, agent, durable, nextRun)
+	job, err := f.driver.store.Add(schedule, prompt, agent, f.projectDir, durable, nextRun)
 	if err != nil {
 		return nil, &types.DriverError{Op: "CronCreate", Device: f.devicePath, Err: err, Code: types.ErrResourceExhausted}
 	}
@@ -270,54 +280,41 @@ func (f *CronFile) opDelete(raw map[string]any) (map[string]any, error) {
 		return nil, &types.DriverError{Op: "CronDelete", Device: f.devicePath, Err: fmt.Errorf("id is required"), Code: types.ErrInvalid}
 	}
 
-	f.driver.mu.Lock()
-	if timer, ok := f.driver.timers[id]; ok {
-		timer.Stop()
-		delete(f.driver.timers, id)
-	}
-	f.driver.mu.Unlock()
-
-	if !f.driver.store.Delete(id) {
+	if !f.driver.deleteJob(id) {
 		return nil, &types.DriverError{Op: "CronDelete", Device: f.devicePath, Err: fmt.Errorf("job %q not found", id), Code: types.ErrNotFound}
 	}
 
 	return map[string]any{"deleted": id}, nil
 }
 
-// scheduleJob sets up a timer for the next run of a cron job.
+// scheduleJob sets up a timer for the next run of a cron job. A nil job, or one
+// deleted in the meantime, is not scheduled.
 func (d *CronDriver) scheduleJob(job *CronJob) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.closed {
+	if d.closed || job == nil || d.store.Get(job.ID) == nil {
 		return
 	}
 
-	nextRun := job.NextRun
-	delay := time.Until(nextRun)
-	if delay < 0 {
-		// If next run is in the past, compute new next run
+	if time.Until(job.NextRun) < 0 {
+		// The run was missed (daemon not running): continue with the next one.
 		expr, err := ParseCron(job.Schedule)
 		if err != nil {
 			return
 		}
-		nextRun = expr.NextAfter(time.Now())
-		if nextRun.IsZero() {
-			log.Printf("[cron] job %s: no valid next run time, disabling", job.ID)
+		if job = d.store.SetNextRun(job.ID, expr.NextAfter(time.Now())); job == nil {
 			return
 		}
-		d.store.UpdateNextRun(job.ID, nextRun)
-		delay = time.Until(nextRun)
 	}
-	if nextRun.IsZero() {
-		log.Printf("[cron] job %s: next run is zero, disabling", job.ID)
+	if job.NextRun.IsZero() {
+		log.Printf("[cron] job %s: no valid next run time, disabling", job.ID)
 		return
 	}
 
-	timer := time.AfterFunc(delay, func() {
+	d.timers[job.ID] = time.AfterFunc(time.Until(job.NextRun), func() {
 		d.fireJob(job)
 	})
-	d.timers[job.ID] = timer
 }
 
 // fireJob executes a cron job and reschedules it.
@@ -329,9 +326,15 @@ func (d *CronDriver) fireJob(job *CronJob) {
 	default:
 	}
 
+	if job.expired(time.Now()) {
+		log.Printf("[cron] job %s expired, removing", job.ID)
+		d.deleteJob(job.ID)
+		return
+	}
+
 	// Spawn the agent process
 	if d.spawn != nil {
-		pid, err := d.spawn(job.Prompt, job.Agent)
+		pid, err := d.spawn(*job)
 		if err != nil {
 			log.Printf("[cron] job %s spawn failed (agent=%s): %v", job.ID, job.Agent, err)
 		} else {
@@ -345,13 +348,19 @@ func (d *CronDriver) fireJob(job *CronJob) {
 		log.Printf("[cron] job %s: invalid schedule on reschedule: %v", job.ID, err)
 		return
 	}
-	nextRun := expr.NextAfter(time.Now())
-	if nextRun.IsZero() {
-		log.Printf("[cron] job %s: no valid next run time after fire, disabling", job.ID)
-		return
-	}
-	d.store.UpdateNextRun(job.ID, nextRun)
-
-	// Reschedule
-	d.scheduleJob(job)
+	d.scheduleJob(d.store.RecordRun(job.ID, expr.NextAfter(time.Now())))
 }
+
+// deleteJob stops and removes a job. It reports false if there is no such job.
+func (d *CronDriver) deleteJob(id string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if timer, ok := d.timers[id]; ok {
+		timer.Stop()
+		delete(d.timers, id)
+	}
+	return d.store.Delete(id)
+}
+
+// HasJobs reports whether any job is waiting for its next run.
+func (d *CronDriver) HasJobs() bool { return d.store.Count() > 0 }

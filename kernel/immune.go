@@ -1571,7 +1571,12 @@ func (d *ImmuneDaemon) UpdateSimilarityMatrix(agents map[string][]string) {
 	}
 
 	d.mu.Lock()
-	coopHistory := d.coopHistory
+	// Copied under the lock: RecordCooperation writes these maps at any time, and
+	// a concurrent map read and write ends the whole daemon.
+	coopHistory := make(map[string]map[string]int, len(d.coopHistory))
+	for agent, peers := range d.coopHistory {
+		coopHistory[agent] = maps.Clone(peers)
+	}
 	if d.similarity == nil {
 		d.similarity = NewSimilarityMatrix()
 	}
@@ -1652,7 +1657,14 @@ func (d *ImmuneDaemon) GetTopology() *CollaborationTopology {
 	}
 
 	d.mu.RLock()
-	records := d.coopRecords
+	records := make(map[string]map[string]CoopRecord, len(d.coopRecords)) // copied for the same reason as in UpdateSimilarityMatrix
+	for a, peers := range d.coopRecords {
+		cp := make(map[string]CoopRecord, len(peers))
+		for b, rec := range peers {
+			cp[b] = *rec
+		}
+		records[a] = cp
+	}
 	repStore := d.repStore
 	d.mu.RUnlock()
 

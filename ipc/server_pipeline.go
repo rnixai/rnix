@@ -3,11 +3,14 @@ package ipc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
 	"net"
+	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/rnixai/rnix/agents"
 	"github.com/rnixai/rnix/internal/config"
@@ -93,6 +96,9 @@ func (s *Server) handleSpawnPipeline(conn net.Conn, rawPayload json.RawMessage) 
 		case <-ctx.Done():
 		}
 	}()
+	// Nobody receives the result once the client is gone, so stop the running
+	// stage and start no further ones.
+	defer watchDisconnect(conn, cancel)()
 
 	result, err := executor.Execute(ctx, pipeline)
 	if err != nil {
@@ -132,6 +138,24 @@ func (s *Server) handleSpawnPipeline(conn net.Conn, rawPayload json.RawMessage) 
 
 	payload, _ := json.Marshal(resp)
 	_ = enc.Encode(StreamEvent{Type: StreamComplete, Payload: payload})
+}
+
+// watchDisconnect calls onClose when the client closes conn. The client sends
+// nothing while its request runs, so a read only returns when the connection
+// ends. The returned function ends the watch and leaves conn usable.
+func watchDisconnect(conn net.Conn, onClose func()) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, err := conn.Read(make([]byte, 1)); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			onClose()
+		}
+	}()
+	return func() {
+		_ = conn.SetReadDeadline(time.Now())
+		<-done
+		_ = conn.SetReadDeadline(time.Time{})
+	}
 }
 
 // ipcKernelSpawner adapts the real kernel to the shell.KernelSpawner interface.

@@ -6,6 +6,9 @@ import (
 	"testing"
 )
 
+// builtBinDir holds the rnix binary built by the lifecycle tests, if any.
+var builtBinDir string
+
 // TestMain isolates the daemon socket for the entire cmd/rnix test binary.
 //
 // Pointing XDG_RUNTIME_DIR at an empty temp directory makes ipc.SocketPath()
@@ -27,6 +30,13 @@ import (
 // whatever live daemon happens to be on the dev box, which is exactly the
 // failure mode this TestMain exists to prevent.
 func TestMain(m *testing.M) {
+	// Commands under test auto-start a daemon by re-executing os.Args[0], which
+	// here is the test binary. Without this check it would run the whole suite
+	// again, whose tests start the next one, and so on.
+	if len(os.Args) > 1 && os.Args[1] == "daemon" {
+		fmt.Fprintln(os.Stderr, "testmain: the test binary is not a daemon")
+		os.Exit(1)
+	}
 	dir, err := os.MkdirTemp("", "rnix-test-nosock-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "testmain: MkdirTemp failed; aborting to avoid running against a live daemon:", err)
@@ -35,5 +45,8 @@ func TestMain(m *testing.M) {
 	os.Setenv("XDG_RUNTIME_DIR", dir)
 	code := m.Run()
 	os.RemoveAll(dir)
+	if builtBinDir != "" {
+		os.RemoveAll(builtBinDir)
+	}
 	os.Exit(code)
 }

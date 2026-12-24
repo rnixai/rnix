@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/jsonl"
 )
 
@@ -745,13 +746,8 @@ func (ri *RecallIndex) SaveIndex(path string) error {
 	// back to a cold scan — but that fallback costs a full rescan on the
 	// next startup. Rename leaves either the old or the new file, never a
 	// partial one.
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return fmt.Errorf("write temp index: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename index: %w", err)
+	if err := atomicfile.WriteFile(path, b, 0o644); err != nil {
+		return fmt.Errorf("write index: %w", err)
 	}
 	return nil
 }

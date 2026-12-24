@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/rnixai/rnix/internal/atomicfile"
 )
 
 // RegistryEntry maps a project data ID to its absolute filesystem path.
@@ -114,9 +116,5 @@ func (r *ProjectRegistry) persistLocked() error {
 		return err
 	}
 
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.path)
+	return atomicfile.WriteFile(r.path, data, 0o644)
 }

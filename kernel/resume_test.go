@@ -91,6 +91,8 @@ func TestResume_ValidCheckpoint_RestoresFields(t *testing.T) {
 	uuid := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	writeTestCheckpoint(t, baseDir, uuid, 42)
 
+	release := holdLLM(t, k)
+	t.Cleanup(release)
 	result, err := k.Resume(uuid)
 	if err != nil {
 		t.Fatalf("Resume failed: %v", err)
@@ -146,8 +148,9 @@ func TestResume_ValidCheckpoint_RestoresFields(t *testing.T) {
 		t.Errorf("proc.State = %s, want Running or Zombie (if already completed)", state)
 	}
 
-	// Clean up: kill the process
-	_ = k.Kill(proc.PID, types.SIGKILL)
+	// Let the process finish, so that it no longer writes to the temp dir.
+	release()
+	_, _ = k.Wait(proc.PID)
 }
 
 // --- 30.4-UNIT-002: Resume with non-existent checkpoint ---

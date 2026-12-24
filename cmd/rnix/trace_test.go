@@ -15,7 +15,8 @@ import (
 func setupTraceTestDir(t *testing.T, traces map[types.TraceID][]*debug.Span) string {
 	t.Helper()
 	dir := t.TempDir()
-	baseDir := dir + "/.rnix/traces"
+	t.Setenv("RNIX_DATA_DIR", dir) // where the daemon writes
+	baseDir := dir + "/traces"
 	writer := debug.NewSpanWriter(baseDir)
 	for _, spans := range traces {
 		for _, s := range spans {
@@ -42,6 +43,7 @@ func TestTraceCmd_Registered(t *testing.T) {
 
 func TestTraceCmd_NoArgs_EmptyDir(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("RNIX_DATA_DIR", dir)
 	origDir, _ := os.Getwd()
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("Chdir: %v", err)

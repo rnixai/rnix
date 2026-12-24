@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
@@ -594,13 +595,8 @@ func SaveProcInfo(baseDir string, info vfs.ProcInfo) error {
 	}
 
 	target := filepath.Join(dir, procInfoFilename)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("rename %s: %w", target, err)
+	if err := atomicfile.WriteFile(target, data, 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", target, err)
 	}
 	return nil
 }

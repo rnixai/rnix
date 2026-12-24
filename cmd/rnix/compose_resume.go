@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/rnixai/rnix/agents"
@@ -199,29 +197,16 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	go func() {
-		select {
-		case <-sigCh:
-			if mode != ui.ModeJSON && mode != ui.ModeQuiet {
-				prefix := ui.KernelStyle.Render("[compose-resume]")
-				fmt.Fprintf(renderer.Writer, "%s interrupted (SIGINT), cancelling...\n", prefix)
-			}
-			cancel()
-			// Second signal within 5s forces immediate exit.
-			select {
-			case <-sigCh:
-				forceExitFunc(130)
-			case <-time.After(5 * time.Second):
-			case <-ctx.Done():
-			}
-		case <-ctx.Done():
-			// Main flow returned normally — goroutine exits cleanly.
+	spawner := newIPCKernelSpawner(ipc.SocketPath(), projectDir)
+	spawner.interrupt.Track(resumeResp.PID)
+	defer watchInterrupts(func() {
+		if mode != ui.ModeJSON && mode != ui.ModeQuiet {
+			prefix := ui.KernelStyle.Render("[compose-resume]")
+			fmt.Fprintf(renderer.Writer, "%s interrupted (SIGINT), cancelling...\n", prefix)
 		}
-	}()
+		spawner.interrupt.Interrupt() // before cancel, which lets this command exit
+		cancel()
+	}, nil)()
 
 	// 10. Wait for resumed process to exit (poll daemon).
 	resumed, err := waitResumedExit(ctx, client, resumeResp.UUID, flagComposeResumeWaitTimeout, renderer, mode)
@@ -260,7 +245,6 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	}
 
 	// 12. Build engine and run ExecuteFromNode
-	socketPath := ipc.SocketPath()
 	cwd, cwdErr := os.Getwd()
 	if cwdErr != nil {
 		fmt.Fprintf(os.Stderr, "[compose-resume] warning: os.Getwd failed: %v (using empty path)\n", cwdErr)
@@ -269,7 +253,8 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	if projectErr != nil {
 		fmt.Fprintf(os.Stderr, "[compose-resume] warning: config.ProjectDir failed: %v (skill/agent search confined to global dir)\n", projectErr)
 	}
-	spawner := newIPCKernelSpawner(socketPath, projectDir)
+	spawner.projectDir = projectDir
+	spawner.interrupt.Done(resumeResp.PID)
 	globalDir, globalErr := config.GlobalDir()
 	if globalErr != nil {
 		fmt.Fprintf(os.Stderr, "[compose-resume] warning: config.GlobalDir failed: %v (skill/agent search will be incomplete)\n", globalErr)

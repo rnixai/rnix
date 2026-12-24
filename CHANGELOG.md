@@ -14,8 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resuming a process on a CLI provider (`claude-cli`, `codex-cli`, `cursor-cli`, `qwen-cli`) now prints a warning: the external session cannot be continued, so the task starts over. The input given with `--new-input` and the previous result are passed along, and these processes are no longer auto-compacted.
 - `rnix resume --fork --from-step N` works whether or not a checkpoint exists.
 - Providers with a third-party `base_url` no longer pick up the vendor SDKs' environment defaults (`OPENAI_*`, `ANTHROPIC_*`); only the key configured for that provider is sent.
+- Only one daemon can use a data directory at a time. A second one (for example started from an environment with a different `XDG_RUNTIME_DIR`) exits with an error naming the running daemon.
+- `rnix daemon stop` waits until the daemon has saved its state and exited.
+- The daemon stays up while processes are running or cron jobs are scheduled, instead of exiting when no client is connected.
+- Cron jobs run in the project they were created in, with its configuration and agents. Jobs created by earlier versions have no recorded project and keep using the global configuration.
+- Disconnecting from a pipeline (including Ctrl-C) stops it.
 
 ### Fixed
+
+- Stopping and immediately starting the daemon, or several commands starting it at once, no longer resumes a task twice or leaves two daemons running.
+- The daemon reliably exits on SIGTERM; previously the signal was sometimes ignored.
+- The daemon accepts requests only after all devices are registered, so tasks resumed at startup keep their full tool set.
+- Ctrl-C in `rnix -i`, pipelines, `compose up`, `compose resume` and `apply` stops the running agents and does not start the next stage; a second Ctrl-C exits immediately.
+- Losing the daemon in the middle of a run is reported as a failure by `rnix -i`, `compose`, `apply` and `agtest` instead of as success.
+- Crashes of the daemon caused by concurrent access to intent trees and immune-system data, and by memory writeback during shutdown.
+- Concurrent saves of process state no longer fail or overwrite each other's temporary files.
+- Cron: runs are counted once, a job deleted while it runs is not rescheduled, and expired jobs are removed.
+- `rnix trace`, `blame` and `replay` read the directory the daemon writes to, and handle very long lines.
+- A daemon started from inside an agent session no longer treats itself as an orphan of that session.
 
 - A streamed answer cut off mid-way (timeout, dropped connection, CLI exiting without a result) is now reported as an error instead of being accepted as the complete answer, for all HTTP and CLI drivers.
 - Compaction rejects a truncated, refused or empty summary and keeps the history, falling back to mechanical reclamation; it also asks for more output room so long summaries fit.

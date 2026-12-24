@@ -79,6 +79,7 @@ type Server struct {
 	mu          sync.Mutex
 	idleTimer   *time.Timer
 	idleStopped bool
+	keepAlive   func() bool // set via SetKeepAliveFunc
 
 	// gdb session management: per-PID detach signals
 	gdbMu       sync.Mutex
@@ -171,9 +172,19 @@ func (s *Server) idleTimeoutDuration() time.Duration {
 	return DefaultIdleTimeout
 }
 
-// ListenAndServe starts listening on the given socket path and serving requests.
-// Blocks until Shutdown is called or an error occurs.
+// ListenAndServe starts listening on the given socket path and serving requests
+// in the background.
 func (s *Server) ListenAndServe(socketPath string) error {
+	if err := s.Listen(socketPath); err != nil {
+		return err
+	}
+	s.Serve()
+	return nil
+}
+
+// Listen binds the socket. Clients can connect from now on, but are only
+// answered once Serve is called.
+func (s *Server) Listen(socketPath string) error {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
 		return fmt.Errorf("ipc: create socket dir: %w", err)
 	}
@@ -183,7 +194,11 @@ func (s *Server) ListenAndServe(socketPath string) error {
 		return fmt.Errorf("ipc: listen %s: %w", socketPath, err)
 	}
 	s.listener = ln
+	return nil
+}
 
+// Serve starts answering requests on the socket bound by Listen.
+func (s *Server) Serve() {
 	s.mu.Lock()
 	s.idleTimer = time.AfterFunc(s.idleTimeoutDuration(), func() {
 		s.tryAutoShutdown()
@@ -195,8 +210,6 @@ func (s *Server) ListenAndServe(socketPath string) error {
 
 	s.wg.Add(1)
 	go s.idleWatcher()
-
-	return nil
 }
 
 func (s *Server) acceptLoop() {
@@ -233,22 +246,30 @@ func (s *Server) idleWatcher() {
 	}
 }
 
-func (s *Server) checkIdle() {
-	procs := s.kern.ListProcs()
-	activeProcs := 0
-	for _, p := range procs {
+// busy reports whether the daemon must stay up: someone is connected, a process
+// is unfinished, or scheduled work is waiting for its time.
+func (s *Server) busy() bool {
+	if s.activeConns.Load() > 0 || (s.keepAlive != nil && s.keepAlive()) {
+		return true
+	}
+	for _, p := range s.kern.ListProcs() {
 		if p.State == types.StateRunning || p.State == types.StateCreated || p.State == types.StateSuspended {
-			activeProcs++
+			return true
 		}
 	}
-	if activeProcs > 0 || s.activeConns.Load() > 0 {
-		s.mu.Lock()
-		if !s.idleStopped {
-			s.idleTimer.Stop()
-		}
-		s.mu.Unlock()
+	return false
+}
+
+// SetKeepAliveFunc registers a check for pending work the server cannot see, such
+// as cron jobs. Must be called before Serve.
+func (s *Server) SetKeepAliveFunc(fn func() bool) {
+	s.keepAlive = fn
+}
+
+func (s *Server) checkIdle() {
+	if s.busy() {
+		s.resetIdle() // the idle period starts when the last work ends
 	}
-	// When idle: let the timer count down naturally from the last resetIdle call.
 }
 
 func (s *Server) resetIdle() {
@@ -260,17 +281,10 @@ func (s *Server) resetIdle() {
 }
 
 func (s *Server) tryAutoShutdown() {
-	procs := s.kern.ListProcs()
-	activeProcs := 0
-	for _, p := range procs {
-		if p.State == types.StateRunning || p.State == types.StateCreated || p.State == types.StateSuspended {
-			activeProcs++
-		}
-	}
-	if activeProcs == 0 && s.activeConns.Load() == 0 {
-		s.Shutdown()
-	} else {
+	if s.busy() {
 		s.resetIdle()
+	} else {
+		s.Shutdown()
 	}
 }
 
@@ -279,7 +293,9 @@ func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.idleStopped = true
-		s.idleTimer.Stop()
+		if s.idleTimer != nil {
+			s.idleTimer.Stop()
+		}
 		s.mu.Unlock()
 
 		// Close callbackMux done channel to unblock pending OnAskUser calls
@@ -488,8 +504,10 @@ func (s *Server) SetFeatureProfile(profile string, flags map[string]bool) {
 }
 
 func (s *Server) handleShutdown(conn net.Conn) {
+	// Stop listening first: once the client has its answer, nobody may mistake
+	// this daemon for a usable one.
+	s.Shutdown()
 	writeResponse(conn, Response{OK: true})
-	go s.Shutdown()
 }
 
 // --- Setter methods ---

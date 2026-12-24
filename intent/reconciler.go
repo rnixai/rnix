@@ -65,7 +65,7 @@ type Reconciler struct {
 	tree      *IntentTree
 	spawner   KernelSpawner
 	config    ReconcilerConfig
-	mu        sync.Mutex
+	mu        *sync.Mutex // the tree's lock
 	callbacks ReconcilerCallbacks
 	eventCh   chan reconcileEvent
 	active    int             // in-flight goroutines (protected by mu)
@@ -83,6 +83,7 @@ func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerCon
 		tree:      tree,
 		spawner:   spawner,
 		config:    config,
+		mu:        &tree.mu,
 		callbacks: callbacks,
 		eventCh:   make(chan reconcileEvent, len(tree.Nodes)*3),
 	}, nil
@@ -230,7 +231,8 @@ func (r *Reconciler) spawnRunnable(ctx context.Context) int {
 	}
 	count := len(runnable)
 	for _, node := range runnable {
-		go r.executeNodeWithTimeout(ctx, node)
+		// A copy: an incremental update may rewrite the node while it runs.
+		go r.executeNodeWithTimeout(ctx, node.clone())
 	}
 	return count
 }
@@ -283,7 +285,9 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNod
 	}
 
 	r.mu.Lock()
-	node.PID = pid
+	if live, ok := r.tree.Nodes[node.ID]; ok {
+		live.PID = pid
+	}
 	r.mu.Unlock()
 
 	if r.callbacks.OnNodeStart != nil {

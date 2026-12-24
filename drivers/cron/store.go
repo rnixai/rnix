@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/xsync"
 )
@@ -20,6 +21,7 @@ type CronJob struct {
 	Prompt     string    `json:"prompt"`
 	Agent      string    `json:"agent"`
 	Durable    bool      `json:"durable"`
+	ProjectDir string    `json:"project_dir,omitempty"` // project of the creating process; empty = none
 	CreatorPID types.PID `json:"creator_pid"`
 	CreatedAt  time.Time `json:"created_at"`
 	NextRun    time.Time `json:"next_run"`
@@ -31,7 +33,7 @@ type CronJob struct {
 type JobStore struct {
 	jobs    *xsync.SyncMap[string, *CronJob]
 	counter atomic.Int64
-	mu      sync.Mutex // protects Add (TOCTOU) and UpdateNextRun (field races)
+	mu      sync.Mutex // serializes every change, so none is lost or undone
 	dataDir string
 }
 
@@ -61,7 +63,7 @@ func (s *JobStore) Count() int {
 }
 
 // Add creates a new cron job and persists if durable.
-func (s *JobStore) Add(schedule, prompt, agent string, durable bool, nextRun time.Time) (*CronJob, error) {
+func (s *JobStore) Add(schedule, prompt, agent, projectDir string, durable bool, nextRun time.Time) (*CronJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -71,13 +73,14 @@ func (s *JobStore) Add(schedule, prompt, agent string, durable bool, nextRun tim
 
 	id := fmt.Sprintf("cron-%d", s.counter.Add(1))
 	job := &CronJob{
-		ID:        id,
-		Schedule:  schedule,
-		Prompt:    prompt,
-		Agent:     agent,
-		Durable:   durable,
-		CreatedAt: time.Now(),
-		NextRun:   nextRun,
+		ID:         id,
+		Schedule:   schedule,
+		Prompt:     prompt,
+		Agent:      agent,
+		Durable:    durable,
+		ProjectDir: projectDir,
+		CreatedAt:  time.Now(),
+		NextRun:    nextRun,
 	}
 
 	s.jobs.Store(id, job)
@@ -102,6 +105,8 @@ func (s *JobStore) Get(id string) *CronJob {
 
 // Delete removes a job by ID.
 func (s *JobStore) Delete(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, ok := s.jobs.Load(id)
 	if !ok {
 		return false
@@ -122,24 +127,42 @@ func (s *JobStore) List() []*CronJob {
 	return result
 }
 
-// UpdateNextRun updates the next run time and increments run count.
-func (s *JobStore) UpdateNextRun(id string, nextRun time.Time) {
+// RecordRun counts one run of the job and sets its next run time. It returns the
+// updated job, or nil if the job was deleted in the meantime.
+func (s *JobStore) RecordRun(id string, nextRun time.Time) *CronJob {
+	return s.update(id, func(job *CronJob) {
+		job.LastRun = time.Now()
+		job.NextRun = nextRun
+		job.RunCount++
+	})
+}
+
+// SetNextRun moves the next run time without counting a run.
+func (s *JobStore) SetNextRun(id string, nextRun time.Time) *CronJob {
+	return s.update(id, func(job *CronJob) { job.NextRun = nextRun })
+}
+
+func (s *JobStore) update(id string, change func(*CronJob)) *CronJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	job, ok := s.jobs.Load(id)
 	if !ok {
-		return
+		return nil
 	}
 	// Clone the job to avoid races with concurrent List/Marshal
 	updated := *job
-	updated.LastRun = time.Now()
-	updated.NextRun = nextRun
-	updated.RunCount++
+	change(&updated)
 	s.jobs.Store(id, &updated)
 	if updated.Durable {
 		_ = s.persist()
 	}
+	return &updated
+}
+
+// expired reports whether a non-durable job has outlived NonDurableExpiry.
+func (j *CronJob) expired(now time.Time) bool {
+	return !j.Durable && now.Sub(j.CreatedAt) > NonDurableExpiry
 }
 
 // PruneExpired removes non-durable jobs older than NonDurableExpiry.
@@ -147,7 +170,7 @@ func (s *JobStore) PruneExpired() int {
 	now := time.Now()
 	var expired []string
 	s.jobs.Range(func(id string, job *CronJob) bool {
-		if !job.Durable && now.Sub(job.CreatedAt) > NonDurableExpiry {
+		if job.expired(now) {
 			expired = append(expired, id)
 		}
 		return true
@@ -212,9 +235,5 @@ func (s *JobStore) persist() error {
 	}
 
 	path := filepath.Join(s.dataDir, "jobs.json")
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return atomicfile.WriteFile(path, data, 0o644)
 }

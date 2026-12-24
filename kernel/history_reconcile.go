@@ -46,8 +46,9 @@ const exitReasonInterrupted = "interrupted"
 //     两种判定之一，选此种).
 //
 // Known limitation (Story 64.1 review D1, 裁决归 Epic 64 R4): liveness is
-// judged only against THIS daemon's procTable. If two daemons coexist (the
-// EnsureDaemon socket-takeover pathology), daemon B's startup will rewrite
+// judged only against THIS daemon's procTable. The daemon holds an exclusive
+// lock on its data directory (ipc.LockDataDir), so two daemons coexist only on
+// filesystems without lock support; there daemon B's startup will rewrite
 // daemon A's genuinely-running snapshots to dead/interrupted; A's next
 // checkpoint write restores them, so the damage is transient view skew, not
 // data loss. Cross-daemon liveness probing (pid check / snapshot freshness

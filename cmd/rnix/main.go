@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -593,38 +592,15 @@ func runRoot(cmd *cobra.Command, args []string) error {
 		return syscall.Exec(exe, []string{"rnix", "dashboard", fmt.Sprintf("--pid=%d", pid)}, os.Environ())
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	var spawnedPID atomic.Uint64
-	var spawnProvider, spawnModel, spawnEffort string
-	cancelClient, _ := ipc.Dial(ipc.SocketPath())
-	if cancelClient != nil {
-		defer cancelClient.Close()
-	}
-
-	go func() {
-		<-sigCh
+	interrupter := newProcessInterrupter(ipc.SocketPath())
+	// 强退绕过所有常规输出路径,先闭合动效行,否则 shell 提示符会画在
+	// 「thinking..」后面。首次 SIGINT 无需处理——KernelMessage 已经过 emitLine 清行。
+	defer watchInterrupts(func() {
 		progress.KernelMessage("interrupted (SIGINT)")
-		if pid := types.PID(spawnedPID.Load()); pid > 0 && cancelClient != nil {
-			_ = cancelClient.Kill(pid, types.SIGTERM, types.KillOriginOSSignal)
-		}
-		select {
-		case <-sigCh:
-			// 强退绕过所有常规输出路径,先闭合动效行,否则 shell 提示符会画在
-			// 「thinking..」后面。首次 SIGINT 无需处理——上面的 KernelMessage
-			// 已经过 emitLine 清行。
-			progress.Finish()
-			forceExitFunc(130)
-		case <-time.After(2 * time.Second):
-		}
-		// Keep draining signals after timeout so subsequent Ctrl+C still force-exits
-		<-sigCh
-		progress.Finish()
-		forceExitFunc(130)
-	}()
+		interrupter.Interrupt()
+	}, progress.Finish)()
 
+	var spawnProvider, spawnModel, spawnEffort, spawnUUID string
 	pid, final, spawnErr := client.SpawnAndWatch(req, func(ev ipc.StreamEvent) {
 		switch ev.Type {
 		case ipc.StreamAskUser:
@@ -645,6 +621,8 @@ func runRoot(cmd *cobra.Command, args []string) error {
 		}
 		switch pp.Event {
 		case "spawn":
+			interrupter.Track(pp.PID)
+			spawnUUID = pp.UUID
 			spawnProvider = pp.Provider
 			spawnModel = pp.Model
 			spawnEffort = pp.ReasoningEffort
@@ -697,13 +675,18 @@ func runRoot(cmd *cobra.Command, args []string) error {
 			// handled in final
 		}
 	})
-	spawnedPID.Store(uint64(pid))
 
 	// 闭合可能仍未终止的 thinking 动效行。其后的 outputError / outputSuccess /
 	// RenderSummary 都绕过 ProgressReporter 直写 stdout,不显式收尾会让结果框与
 	// 动效帧粘在同一物理行。此处是所有终态分支的共同汇聚点,故单点收尾即可。
 	progress.Finish()
 
+	if errors.Is(spawnErr, ipc.ErrStreamInterrupted) {
+		outputError(renderer, mode, "/dev/llm", spawnErr.Error(), "the result of the agent is unknown",
+			fmt.Sprintf("check 'rnix ps -a', continue it with 'rnix resume %s'", spawnUUID))
+		exitCode = 1
+		return nil
+	}
 	if spawnErr != nil {
 		outputError(renderer, mode, "/dev/llm", spawnErr.Error(), "agent failed to start", spawnHint(spawnErr.Error()))
 		exitCode = 1
@@ -763,24 +746,10 @@ func runPipeline(renderer *ui.Renderer, mode ui.OutputMode, progress *ui.Progres
 		}
 	}
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	pipelineDone := make(chan struct{})
-	go func() {
-		select {
-		case <-sigCh:
-			progress.KernelMessage("pipeline interrupted (SIGINT)")
-			client.Close()
-			select {
-			case <-sigCh:
-				forceExitFunc(130)
-			case <-time.After(2 * time.Second):
-			}
-		case <-pipelineDone:
-		}
-	}()
+	defer watchInterrupts(func() {
+		progress.KernelMessage("pipeline interrupted (SIGINT)")
+		client.Close() // the daemon stops the pipeline when the connection closes
+	}, nil)()
 
 	pipeResp, pipeErr := client.SpawnPipelineAndWatch(req, func(ev ipc.StreamEvent) {
 		if ev.Type != ipc.StreamProgress {
@@ -794,7 +763,6 @@ func runPipeline(renderer *ui.Renderer, mode ui.OutputMode, progress *ui.Progres
 			progress.KernelMessage("pipeline stage %d/%d...", pp.Step, pp.Total)
 		}
 	})
-	close(pipelineDone)
 
 	if pipeErr != nil {
 		outputError(renderer, mode, "shell/pipe", pipeErr.Error(), "pipeline execution failed", "check pipeline commands or retry")
@@ -1496,6 +1464,9 @@ func wireToSyscallEvent(sew ipc.SyscallEventWire) types.SyscallEvent {
 	return e
 }
 
+// daemonStopTimeout bounds how long `rnix daemon stop` waits for the process to exit.
+const daemonStopTimeout = 60 * time.Second
+
 func runDaemonStop(cmd *cobra.Command, args []string) error {
 	sockPath := ipc.SocketPath()
 	client, err := ipc.Dial(sockPath)
@@ -1505,8 +1476,17 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 	}
 	defer client.Close()
 
+	pid := 0
+	if ds, dsErr := client.DaemonStatus(); dsErr == nil {
+		pid = ds.DaemonPID
+	}
 	if err := client.Shutdown(); err != nil {
 		return fmt.Errorf("failed to stop daemon: %w", err)
+	}
+	// The daemon still has running tasks to save. Returning before it is gone
+	// would let the next command read half-saved state.
+	if !ipc.WaitForDaemonExit(pid, daemonStopTimeout) {
+		return fmt.Errorf("daemon (pid %d) is still saving running tasks after %s; a new daemon will wait for it to finish", pid, daemonStopTimeout)
 	}
 	fmt.Fprintln(cmd.OutOrStdout(), "daemon stopped")
 	return nil
@@ -1585,6 +1565,29 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 func runDaemon(cmd *cobra.Command, args []string) error {
 	if !flagDaemonInternal {
 		return cmd.Help()
+	}
+	ipc.ClearSessionEnv()
+
+	// Own the data directory before touching anything in it: loading history and
+	// resuming tasks both rewrite it, and a second daemon would run every resumed
+	// task again.
+	dataDir, err := config.DataDir()
+	if err != nil {
+		return fmt.Errorf("resolve data dir: %w", err)
+	}
+	socketPath := ipc.SocketPath()
+	dataLock, err := ipc.LockDataDir(dataDir, socketPath, ipc.DaemonLockWait)
+	if err != nil {
+		var running *ipc.DaemonRunningError
+		if errors.As(err, &running) && running.Socket == socketPath {
+			fmt.Fprintf(os.Stderr, "[daemon] already running (pid %d)\n", running.PID)
+			return nil
+		}
+		return fmt.Errorf("daemon: %w", err)
+	}
+	defer dataLock.Release()
+	if err := ipc.PrepareSocket(socketPath); err != nil {
+		return fmt.Errorf("daemon: %w", err)
 	}
 
 	// Resolve global config directory
@@ -1757,13 +1760,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 
 	// Resolve global data directory (session persistence).
 	// Priority: RNIX_DATA_DIR env > config.yaml data_dir > XDG_DATA_HOME/rnix > ~/.local/share/rnix
-	dataDir, dataDirErr := config.DataDir()
-	if dataDirErr != nil {
-		return fmt.Errorf("resolve data dir: %w", dataDirErr)
-	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return fmt.Errorf("create data dir %s: %w", dataDir, err)
-	}
 
 	// /dev/memory/commit (Story 35.2) — persistent memory read/write.
 	// Project memory resolves per-process under {dataDir}/projects/<id>/memory
@@ -2046,40 +2042,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		_ = devReg.RegisterWithDriver("/dev/memory/recall", driversmemory.RecallFileFactory(recallDriver), recallDriver)
 	}
 
-	// Story 44.3 — reload Suspended placeholders from disk so daemon restart
-	// preserves the user's pause state without auto-resuming. Failure here is
-	// non-fatal: dashboard / top will simply not show the placeholders.
-	if loaded, lerr := k.LoadSuspendedFromDisk(); lerr != nil {
-		fmt.Fprintf(os.Stderr, "[kernel] warn: load suspended placeholders: %v\n", lerr)
-	} else if loaded > 0 {
-		fmt.Fprintf(os.Stderr, "[kernel] reloaded %d suspended placeholder(s) — use 'rnix resume <uuid>' to wake\n", loaded)
-	}
-
-	// Auto-resume processes that were suspended by daemon shutdown (not user-initiated).
-	if autoResumed := k.AutoResumeDaemonShutdown(); autoResumed > 0 {
-		fmt.Fprintf(os.Stderr, "[kernel] auto-resumed %d process(es) suspended by daemon shutdown\n", autoResumed)
-	}
-	if resumable, rerr := k.ListResumable(); rerr != nil {
-		fmt.Fprintf(os.Stderr, "[kernel] warn: list resumable: %v\n", rerr)
-	} else if n := len(resumable); n > 0 {
-		fmt.Fprintf(os.Stderr, "[kernel] Found %d resumable process(es), run 'rnix ps -a'\n", n)
-	}
-
-	// Story 42.5 — disk gc background loop. Lives for the daemon lifetime;
-	// cancelled when gcDaemonCancel fires below at shutdown. Disabled config
-	// (both retention dials 0) makes StartGcDaemon return immediately.
-	gcDaemonCtx, gcDaemonCancel := context.WithCancel(context.Background())
-	defer gcDaemonCancel()
-	go k.StartGcDaemon(gcDaemonCtx)
-
-	// Story 66.5 — OS process-group reconcile loop. Periodically reaps CLI-agent
-	// subprocesses (self-tagged with RNIX_PROC_UUID) that outlived their rnix
-	// owner (daemon crash / cross-restart residue). Linux-only; no-op elsewhere.
-	// Lives for the daemon lifetime; cancelled at shutdown.
-	reconcileCtx, reconcileCancel := context.WithCancel(context.Background())
-	defer reconcileCancel()
-	go k.StartOSReconcileDaemon(reconcileCtx)
-
 	// Skill dynamic management (Story 35.5)
 	if memoryCfg.Skills.DynamicManage {
 		projectSkillDir := filepath.Join(cwd, ".rnix", "skills")
@@ -2326,29 +2288,91 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 
 	// /dev/cron (Story 33-2) — scheduled recurring jobs
 	cronDataDir := filepath.Join(dataDir, "cron")
-	cronDriver := cron.NewDriver(cronDataDir, func(intent, agent string) (types.PID, error) {
-		agentInfo, err := agentLoader.Load(agent)
-		if err != nil {
-			return 0, fmt.Errorf("cron: load agent %q: %w", agent, err)
+	cronDriver := cron.NewDriver(cronDataDir, func(job cron.CronJob) (types.PID, error) {
+		var opts kernel.SpawnOpts
+		if job.ProjectDir != "" {
+			pc, err := srv.LoadProjectConfig(job.ProjectDir)
+			if err != nil {
+				return 0, fmt.Errorf("cron: load project %s: %w", job.ProjectDir, err)
+			}
+			opts.ProjectConfig = pc
 		}
-		return k.Spawn(intent, agentInfo, kernel.SpawnOpts{})
+		agentInfo, err := loadCronAgent(job.Agent, opts.ProjectConfig, agentLoader.Load)
+		if err != nil {
+			return 0, fmt.Errorf("cron: load agent %q: %w", job.Agent, err)
+		}
+		pid, err := k.Spawn(job.Prompt, agentInfo, opts)
+		if err == nil {
+			go func() { _, _ = k.Wait(pid) }() // nobody else collects the result
+		}
+		return pid, err
 	})
-	if err := cronDriver.LoadAndStart(); err != nil {
-		fmt.Fprintf(os.Stderr, "[kernel] warn: cron load failed: %v\n", err)
-	}
 	_ = devReg.RegisterWithDriver("/dev/cron", cron.FileFactory(cronDriver), cronDriver)
 	defer cronDriver.Close()
+	srv.SetKeepAliveFunc(cronDriver.HasJobs)
 
 	procFS := vfs.NewProcFS(k, ctxMgr)
 	_ = devReg.Register("/proc", procFS.FileFactory())
 
-	socketPath := ipc.SocketPath()
-	if err := srv.ListenAndServe(socketPath); err != nil {
+	// Everything a process can use is registered now. From here on processes may
+	// run, so nothing below may register devices or change kernel wiring.
+	if err := srv.Listen(socketPath); err != nil {
 		return fmt.Errorf("daemon: listen failed: %w", err)
 	}
 
-	// Story 45.1 AC#4 — daemon startup banner. Output AFTER ListenAndServe
-	// succeeds (so the banner is a deterministic signal "daemon is ready to
+	// Resumed tasks need a graceful stop, so handle signals before resuming.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	stopRequested := watchDaemonSignals(sigCh, func() {
+		fmt.Fprintln(os.Stderr, "\n[daemon] forced exit")
+		os.Exit(1)
+	})
+
+	// Story 44.3 — reload Suspended placeholders from disk so daemon restart
+	// preserves the user's pause state without auto-resuming. Failure here is
+	// non-fatal: dashboard / top will simply not show the placeholders.
+	if loaded, lerr := k.LoadSuspendedFromDisk(); lerr != nil {
+		fmt.Fprintf(os.Stderr, "[kernel] warn: load suspended placeholders: %v\n", lerr)
+	} else if loaded > 0 {
+		fmt.Fprintf(os.Stderr, "[kernel] reloaded %d suspended placeholder(s) — use 'rnix resume <uuid>' to wake\n", loaded)
+	}
+
+	// Auto-resume processes that were suspended by daemon shutdown (not user-initiated).
+	if autoResumed := k.AutoResumeDaemonShutdown(); autoResumed > 0 {
+		fmt.Fprintf(os.Stderr, "[kernel] auto-resumed %d process(es) suspended by daemon shutdown\n", autoResumed)
+	}
+	if resumable, rerr := k.ListResumable(); rerr != nil {
+		fmt.Fprintf(os.Stderr, "[kernel] warn: list resumable: %v\n", rerr)
+	} else if n := len(resumable); n > 0 {
+		fmt.Fprintf(os.Stderr, "[kernel] Found %d resumable process(es), run 'rnix ps -a'\n", n)
+	}
+
+	// Story 42.5 — disk gc background loop. Lives for the daemon lifetime;
+	// cancelled when gcDaemonCancel fires below at shutdown. Disabled config
+	// (both retention dials 0) makes StartGcDaemon return immediately.
+	gcDaemonCtx, gcDaemonCancel := context.WithCancel(context.Background())
+	defer gcDaemonCancel()
+	go k.StartGcDaemon(gcDaemonCtx)
+
+	// Story 66.5 — OS process-group reconcile loop. Periodically reaps CLI-agent
+	// subprocesses (self-tagged with RNIX_PROC_UUID) that outlived their rnix
+	// owner (daemon crash / cross-restart residue). Linux-only; no-op elsewhere.
+	// Lives for the daemon lifetime; cancelled at shutdown.
+	reconcileCtx, reconcileCancel := context.WithCancel(context.Background())
+	defer reconcileCancel()
+	go k.StartOSReconcileDaemon(reconcileCtx)
+
+	if err := cronDriver.LoadAndStart(); err != nil {
+		fmt.Fprintf(os.Stderr, "[kernel] warn: cron load failed: %v\n", err)
+	}
+
+	// Clients that connected since Listen are waiting in the backlog; they first
+	// see the daemon with its tasks already resumed.
+	srv.Serve()
+
+	// Story 45.1 AC#4 — daemon startup banner. Output AFTER Serve
+	// starts (so the banner is a deterministic signal "daemon is ready to
 	// accept IPC") and BEFORE Bootstrap (so downstream tail -F can grep
 	// commit= without waiting for every init service to come online). The
 	// banner is a single stderr line; existing [init] ✓ output is preserved.
@@ -2359,19 +2383,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		defaultIfEmpty(bd, "unknown"),
 		os.Getpid(),
 		socketPath)
-
-	// Register signal handler early so Ctrl+C works during bootstrap and cleanup.
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	// Force exit on second signal (covers both bootstrap phase and cleanup phase).
-	go func() {
-		<-sigCh // first signal — handled by main select below
-		<-sigCh // second signal — force exit
-		fmt.Fprintln(os.Stderr, "\n[daemon] forced exit")
-		os.Exit(1)
-	}()
 
 	// Init bootstrap sequence (Story 10.5)
 	// Daemon bootstrap is global-only: read <globalDir>/init.yaml, never a
@@ -2400,7 +2411,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	select {
-	case <-sigCh:
+	case <-stopRequested:
 		fmt.Fprintln(os.Stderr, "[daemon] shutting down...")
 		srv.Shutdown()
 	case <-srv.Done():
@@ -2426,8 +2437,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, "[recall] warn: save index: %v\n", err)
 		}
 	}
-	// Only remove the socket if we still own it (PID file matches our PID).
-	// A new daemon may have started during our shutdown window.
+	// Only remove the socket if we still own it (PID file matches our PID): a
+	// daemon with another data directory may have taken it over.
 	pidPath := filepath.Join(filepath.Dir(socketPath), "rnix.pid")
 	if data, err := os.ReadFile(pidPath); err == nil {
 		if pidStr := strings.TrimSpace(string(data)); pidStr == strconv.Itoa(os.Getpid()) {
@@ -2439,6 +2450,36 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// loadCronAgent prefers the agent definition of the project the job belongs to.
+func loadCronAgent(name string, pc *config.ProjectConfig, global func(string) (*agents.AgentInfo, error)) (*agents.AgentInfo, error) {
+	if pc == nil || pc.AgentLoader == nil {
+		return global(name)
+	}
+	loaded, err := pc.AgentLoader(name)
+	if err != nil {
+		return nil, err
+	}
+	info, ok := loaded.(*agents.AgentInfo)
+	if !ok {
+		return nil, fmt.Errorf("unexpected agent type %T", loaded)
+	}
+	return info, nil
+}
+
+// watchDaemonSignals is the only receiver of sigCh. The returned channel closes on
+// the first signal, whenever the daemon gets around to looking; the second calls
+// force.
+func watchDaemonSignals(sigCh <-chan os.Signal, force func()) <-chan struct{} {
+	stop := make(chan struct{})
+	go func() {
+		<-sigCh
+		close(stop)
+		<-sigCh
+		force()
+	}()
+	return stop
 }
 
 // resolveDataDir returns the data directory path with backward compatibility.

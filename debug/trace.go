@@ -1,7 +1,6 @@
 package debug
 
 import (
-	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -216,7 +215,7 @@ func (r *SpanReader) ReadSpans(traceID types.TraceID) ([]*Span, error) {
 	}
 	defer f.Close()
 	var spans []*Span
-	sc := bufio.NewScanner(f)
+	sc := newLineScanner(f)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -279,7 +278,7 @@ func (r *SpanReader) readTraceSummary(traceID types.TraceID) (TraceSummary, erro
 		latest    time.Time
 	)
 
-	sc := bufio.NewScanner(f)
+	sc := newLineScanner(f)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
