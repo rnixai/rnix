@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rnixai/rnix/internal/types"
@@ -161,6 +162,10 @@ type MCPMount struct {
 	// lock (go vet copylocks). nil mu (e.g. a bare MCPMount{Path:...} built by a
 	// test mock for ListMounts) is never locked by the manager.
 	mu *sync.Mutex
+
+	// connecting is true while Mount holds mu across the slow Connect, letting
+	// ListMounts report the entry without waiting for it. nil reads as false.
+	connecting *atomic.Bool
 }
 
 // Transport exposes the mount's transport for read-only observability

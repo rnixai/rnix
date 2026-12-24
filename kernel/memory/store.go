@@ -65,7 +65,7 @@ func (s *MemoryStore) Load() error {
 // branch). If dataDir is unset (degenerate/test), it falls back to the global
 // provider so writes never target an empty/relative path. Providers are cached
 // by resolved baseDir so concurrent processes for the same project share one
-// instance (its own mutex + flock serialize writes).
+// instance (its own mutex serializes writes).
 func (s *MemoryStore) providerForProject(projectDir string) *FileMemoryProvider {
 	var baseRoot string
 	if projectDir == "" {
@@ -96,6 +96,16 @@ func (s *MemoryStore) providerForProject(projectDir string) *FileMemoryProvider 
 	return p
 }
 
+// CheckTarget rejects targets other than "memory", "user" and "global_memory".
+// An unknown one has no file of its own and used to overwrite MEMORY.md.
+func CheckTarget(target string) error {
+	switch target {
+	case "memory", "user", "global_memory":
+		return nil
+	}
+	return fmt.Errorf("unknown memory target %q (valid: memory, user, global_memory)", target)
+}
+
 // resolveProvider returns the provider and concrete file target for a logical
 // target. "global_memory" maps to the global provider's "memory" file;
 // everything else ("memory", "user", ...) is project-scoped and resolved by
@@ -110,6 +120,9 @@ func (s *MemoryStore) resolveProvider(target, projectDir string) (*FileMemoryPro
 
 // Add appends content after security scanning and capacity check.
 func (s *MemoryStore) Add(target, content, projectDir string) error {
+	if err := CheckTarget(target); err != nil {
+		return err
+	}
 	if result := ScanContent(content); result.Rejected {
 		return fmt.Errorf("%s", result.Reason)
 	}
@@ -125,6 +138,9 @@ func (s *MemoryStore) Add(target, content, projectDir string) error {
 
 // Replace swaps an existing entry after scanning the new content.
 func (s *MemoryStore) Replace(target, old, new, projectDir string) error {
+	if err := CheckTarget(target); err != nil {
+		return err
+	}
 	if result := ScanContent(new); result.Rejected {
 		return fmt.Errorf("%s", result.Reason)
 	}
@@ -140,6 +156,9 @@ func (s *MemoryStore) Replace(target, old, new, projectDir string) error {
 
 // Remove deletes an existing entry (no scan needed for deletion).
 func (s *MemoryStore) Remove(target, old, projectDir string) error {
+	if err := CheckTarget(target); err != nil {
+		return err
+	}
 	provider, provTarget := s.resolveProvider(target, projectDir)
 	if err := provider.Remove(provTarget, old); err != nil {
 		return err

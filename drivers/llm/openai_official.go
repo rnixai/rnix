@@ -15,6 +15,7 @@ import (
 
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 )
 
@@ -35,6 +36,7 @@ type OpenAIDriver struct {
 	defaultMaxTokens int
 	reasoningEffort  string
 	maxTokensField   string
+	missingKey       missingKeyEnv
 }
 
 // OpenAIOption configures an OpenAIDriver.
@@ -50,6 +52,8 @@ type openaiDriverConfig struct {
 	maxTokensField  string
 	// reasoningSummary is used by the Responses driver only (Story 79.5a).
 	reasoningSummary string
+	baseURL          string
+	missingKey       missingKeyEnv
 }
 
 func WithOpenAIModel(model string) OpenAIOption {
@@ -64,7 +68,14 @@ func WithOpenAITimeout(timeout time.Duration) OpenAIOption {
 func WithOpenAIBaseURL(baseURL string) OpenAIOption {
 	return func(c *openaiDriverConfig) {
 		c.sdkOpts = append(c.sdkOpts, option.WithBaseURL(baseURL))
+		c.baseURL = baseURL
 	}
+}
+
+// WithOpenAIMissingKeyEnv marks the driver as configured with an api_key_env
+// that is not set: requests fail with ErrAuth instead of being sent.
+func WithOpenAIMissingKeyEnv(env string) OpenAIOption {
+	return func(c *openaiDriverConfig) { c.missingKey = missingKeyEnv(env) }
 }
 
 // WithOpenAIKey sets the API key for the OpenAI client.
@@ -124,7 +135,7 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	client := newOpenAISDKClient(cfg.sdkOpts)
+	client := newOpenAISDKClient(cfg.sdkOpts, cfg.baseURL)
 	return &OpenAIDriver{
 		client:           client,
 		name:             name,
@@ -134,13 +145,15 @@ func NewOpenAIDriver(name string, opts ...OpenAIOption) *OpenAIDriver {
 		defaultMaxTokens: cfg.maxTokens,
 		reasoningEffort:  cfg.reasoningEffort,
 		maxTokensField:   cfg.maxTokensField,
+		missingKey:       cfg.missingKey,
 	}
 }
 
 // newOpenAISDKClient builds the openai-go client shared by the Chat
 // Completions driver and the Responses driver (Story 79.5a), with the
-// middleware stack in its contractual order.
-func newOpenAISDKClient(userOpts []option.RequestOption) openai.Client {
+// middleware stack in its contractual order. With a third-party baseURL the
+// SDK's environment defaults are left out (see thirdPartyBaseURL).
+func newOpenAISDKClient(userOpts []option.RequestOption, baseURL string) openai.Client {
 	sdkOpts := append([]option.RequestOption(nil), userOpts...)
 	// 56.2 raw capture: 把捕获 middleware 追加到 sdkOpts。option.Middleware
 	// 是 type alias 到同款 func 签名（drivers/llm/raw_capture.go 共享函数），
@@ -157,6 +170,16 @@ func newOpenAISDKClient(userOpts []option.RequestOption) openai.Client {
 		option.WithMiddleware(noSDKRetryOnRateLimit),
 		option.WithMiddleware(openaiErrorBodyShim),
 	}, sdkOpts...)
+	if thirdPartyBaseURL(baseURL, "api.openai.com") {
+		// openai-go has no public switch for its environment defaults; only
+		// NewClient reads them, so build the services the drivers use directly.
+		return openai.Client{
+			Options:   sdkOpts,
+			Chat:      openai.NewChatService(sdkOpts...),
+			Models:    openai.NewModelService(sdkOpts...),
+			Responses: responses.NewResponseService(sdkOpts...),
+		}
+	}
 	return openai.NewClient(sdkOpts...)
 }
 
@@ -172,6 +195,9 @@ func (d *OpenAIDriver) Info() DriverInfo {
 
 // HealthCheck performs a lightweight GET /models check.
 func (d *OpenAIDriver) HealthCheck(ctx context.Context) error {
+	if err := d.missingKey.err(d.name); err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
 	_, err := d.client.Models.List(ctx)
 	if err != nil {
 		return fmt.Errorf("health check: %w", err)
@@ -358,6 +384,9 @@ func reasoningRequestOptions(reasoningByIdx map[int]string) []option.RequestOpti
 // --- Call / CallWithTools ---
 
 func (d *OpenAIDriver) callInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
@@ -455,12 +484,16 @@ func convertSDKToolCalls(sdkCalls []openai.ChatCompletionMessageToolCallUnion) [
 // --- Stream / StreamWithTools ---
 
 func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
 	// Timeout applies as an idle timeout on the SSE stream (see streamtimeout.go).
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	params, reasoningByIdx := d.buildParams(req, tools)
 	if d.streamUsage {
@@ -527,11 +560,11 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 		}
 
 		if err := stream.Err(); err != nil {
-			llmErr := d.classifyError(err)
-			select {
-			case ch <- StreamEvent{Type: "error", Err: llmErr}:
-			case <-ctx.Done():
-			}
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: streamEndError(ctx, d.name, err, d.classifyError)})
+			return
+		}
+		if len(acc.Choices) == 0 || acc.Choices[0].FinishReason == "" {
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: errNoStopReason(d.name)})
 			return
 		}
 
@@ -547,10 +580,7 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			evt.ToolCalls = convertSDKToolCalls(acc.Choices[0].Message.ToolCalls)
 			evt.StopReason = acc.Choices[0].FinishReason // Story 79.2, verbatim
 		}
-		select {
-		case ch <- evt:
-		case <-ctx.Done():
-		}
+		sendFinal(parent, ch, evt)
 	}()
 
 	return ch, nil

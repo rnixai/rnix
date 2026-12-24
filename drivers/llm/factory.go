@@ -183,6 +183,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 				opts = append(opts, WithOpenAIKey(key))
 			} else {
 				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				opts = append(opts, WithOpenAIMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
 		if cfg.TimeoutSec > 0 {
@@ -209,6 +210,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 				opts = append(opts, WithOpenAIKey(key))
 			} else {
 				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				opts = append(opts, WithOpenAIMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
 		if cfg.TimeoutSec > 0 {
@@ -238,6 +240,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 				opts = append(opts, WithGeminiAPIKey(key))
 			} else {
 				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				opts = append(opts, WithGeminiMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
 		if cfg.TimeoutSec > 0 {
@@ -290,6 +293,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 				opts = append(opts, WithAnthropicKey(key))
 			} else {
 				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				opts = append(opts, WithAnthropicMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
 		if cfg.TimeoutSec > 0 {

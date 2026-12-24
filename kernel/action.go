@@ -35,6 +35,9 @@ type llmRequest struct {
 	// tag MUST match drivers/llm.LLMRequest (thinking_binding).
 	ThinkingBinding string            `json:"thinking_binding,omitempty"`
 	MaxTurns        int               `json:"max_turns,omitempty"`
+	// MinOutputTokens mirrors drivers/llm.LLMRequest; the JSON tag MUST match
+	// (min_output_tokens) or it is dropped across the VFS boundary.
+	MinOutputTokens int               `json:"min_output_tokens,omitempty"`
 	TimeoutMs       int64             `json:"timeout_ms,omitempty"`
 	Messages        []rnixctx.Message `json:"messages,omitempty"`
 	Tools           []vfs.ToolDef     `json:"tools,omitempty"`

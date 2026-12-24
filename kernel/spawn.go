@@ -341,6 +341,19 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		// below). Legacy device-path declarations still pass through unchanged.
 		agentAllowed := agent.AllowedTools()
 		agentTools, agentDevices := k.normalizeDeclaredAllowedTools(agentAllowed)
+		if len(agentAllowed) > 0 && len(agentTools) == 0 && len(agentDevices) == 0 {
+			// Something was declared but nothing resolved. Empty whitelists mean
+			// "unrestricted", so continuing would grant every tool.
+			if len(agent.Manifest.Tools) > 0 || len(proc.StemSelected) == 0 {
+				return 0, fmt.Errorf("spawn: agent %q declares allowed tools %v but none is a known tool name (use names such as Read, Bash; patterns like Bash(git:*) are not supported)",
+					agent.Manifest.Name, agentAllowed)
+			}
+			// The only declarations come from skills the kernel picked itself for
+			// an agent that declares no tools: that agent is unrestricted with or
+			// without them, so a foreign skill's syntax must not fail the spawn.
+			log.Printf("[kernel] pid=%d auto-selected skills %v declare no known tool in %v; not restricting tools",
+				proc.PID, proc.StemSelected, agentAllowed)
+		}
 		if len(opts.AllowedDevices) > 0 && len(agentDevices) > 0 {
 			inter := intersectDevices(opts.AllowedDevices, agentDevices)
 			if len(inter) == 0 {
@@ -532,11 +545,17 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			// names (no device backing) are absent from deviceTools and only get
 			// narrowed when the process carries a device whitelist — the
 			// device-constrained case AC2 covers.
-			proc.AllowedTools = intersectDevices(deviceTools, proc.AllowedTools)
+			declared := proc.AllowedTools
+			if proc.AllowedTools = narrowTools(k.deviceRegistry(), deviceTools, declared); len(proc.AllowedTools) == 0 {
+				return 0, fmt.Errorf("spawn: declared tools %v have no overlap with the tools of allowed devices %v", declared, proc.AllowedDevices)
+			}
 		}
 		if len(opts.AllowedTools) > 0 {
 			if len(proc.AllowedTools) > 0 {
-				proc.AllowedTools = intersectDevices(opts.AllowedTools, proc.AllowedTools)
+				declared := proc.AllowedTools
+				if proc.AllowedTools = narrowTools(k.deviceRegistry(), opts.AllowedTools, declared); len(proc.AllowedTools) == 0 {
+					return 0, fmt.Errorf("spawn: tools %v have no overlap with parent constraint %v", declared, opts.AllowedTools)
+				}
 			} else {
 				proc.AllowedTools = append([]string(nil), opts.AllowedTools...)
 			}
@@ -1162,6 +1181,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		// Launch reasoning goroutine
 		// Note: CtxFree deferred to Wait/Reap (Story 4.1) per resource release order
 		proc.wg.Go(func() {
+			defer k.recoverProcessPanic(proc)
 			defer func() { _ = k.vfs.CloseAll(proc.PID) }()
 			_ = proc.Start() // Created → Running
 			// Epic 42 fix: persist proc-info.json once on Running transition so

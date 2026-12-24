@@ -36,12 +36,25 @@ func (s *SyncMap[K, V]) Delete(key K) {
 }
 
 // Range calls fn sequentially for each key-value pair. If fn returns false, iteration stops.
+//
+// It iterates over a snapshot taken under the lock and calls fn with the lock
+// released, so fn may block, take other locks, or call back into the map.
+// Entries stored or deleted after the snapshot are not reflected.
 func (s *SyncMap[K, V]) Range(fn func(K, V) bool) {
+	type entry struct {
+		k K
+		v V
+	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	entries := make([]entry, 0, len(s.m))
 	for k, v := range s.m {
-		if !fn(k, v) {
-			break
+		entries = append(entries, entry{k, v})
+	}
+	s.mu.RUnlock()
+
+	for _, e := range entries {
+		if !fn(e.k, e.v) {
+			return
 		}
 	}
 }

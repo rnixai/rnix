@@ -235,7 +235,15 @@ func (m *Manager) Compact(cid types.CtxID, opts CompactOpts) (*CompactResult, er
 	}
 
 	// Strip <analysis> section, keep only <summary> content
-	summary = stripAnalysis(summary)
+	summary, err = extractSummary(summary)
+	if err != nil {
+		return nil, &ContextError{
+			Op:   "Compact",
+			CID:  cid,
+			Err:  fmt.Errorf("compact LLM response rejected: %w", err),
+			Code: types.ErrInternal,
+		}
+	}
 
 	// Build replacement messages
 	var newMessages []Message
@@ -393,32 +401,30 @@ func flattenGroups(groups [][]Message) []Message {
 	return result
 }
 
-// stripAnalysis extracts content between <summary> tags, discarding <analysis>.
-// If no <summary> tag is found, returns the full text (best-effort).
-func stripAnalysis(raw string) string {
-	// Find <summary> and </summary>
-	before, afterSummaryStart, hasSummary := strings.Cut(raw, "<summary>")
-	if !hasSummary {
-		// No <summary> tag — strip <analysis> block if present and return the rest
-		beforeAnalysis, afterAnalysisStart, hasAnalysis := strings.Cut(raw, "<analysis>")
-		if hasAnalysis {
-			_, afterAnalysisEnd, hasEnd := strings.Cut(afterAnalysisStart, "</analysis>")
-			if hasEnd {
-				return strings.TrimSpace(beforeAnalysis + afterAnalysisEnd)
-			}
+// extractSummary returns the content between <summary> tags, or the whole text
+// minus any <analysis> block when the model used no <summary> tag. An unclosed
+// tag or an empty result is an error: the summary replaces the entire history,
+// so a cut-off one must never be accepted.
+func extractSummary(raw string) (string, error) {
+	summary := raw
+	if _, rest, ok := strings.Cut(raw, "<summary>"); ok {
+		content, _, closed := strings.Cut(rest, "</summary>")
+		if !closed {
+			return "", fmt.Errorf("summary is cut off: missing </summary>")
 		}
-		_ = beforeAnalysis
-		return strings.TrimSpace(raw)
+		summary = content
+	} else if before, rest, ok := strings.Cut(raw, "<analysis>"); ok {
+		_, after, closed := strings.Cut(rest, "</analysis>")
+		if !closed {
+			return "", fmt.Errorf("summary is cut off: missing </analysis>")
+		}
+		summary = before + after
 	}
-
-	_ = before
-	summaryContent, _, hasEnd := strings.Cut(afterSummaryStart, "</summary>")
-	if !hasEnd {
-		// Opening <summary> but no closing tag — take everything after <summary>
-		return strings.TrimSpace(afterSummaryStart)
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return "", fmt.Errorf("summary is empty")
 	}
-
-	return strings.TrimSpace(summaryContent)
+	return summary, nil
 }
 
 // restoreFiles builds restore messages from ReadFileState, sorted by timestamp descending.

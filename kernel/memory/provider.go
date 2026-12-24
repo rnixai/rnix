@@ -186,23 +186,21 @@ func (p *FileMemoryProvider) findEntry(target string, content string) int {
 	return -1
 }
 
-// persistLocked writes the current entries to disk with flock. Must hold mu.
+// persistLocked replaces the target's file with the current entries. It writes a
+// temporary file and renames it, so a crash or full disk leaves the old content
+// intact. Must hold mu.
 func (p *FileMemoryProvider) persistLocked(target string) error {
 	path := p.targetFile(target)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved // keep a symlinked memory file a symlink
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("mkdir for %s: %w", target, err)
 	}
-
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", target, err)
+	mode := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
 	}
-	defer f.Close()
-
-	if err := flockExclusive(f.Fd()); err != nil {
-		return fmt.Errorf("flock %s: %w", target, err)
-	}
-	defer flockUnlock(f.Fd()) //nolint:errcheck
 
 	var sb strings.Builder
 	for _, e := range p.entries[target] {
@@ -210,25 +208,52 @@ func (p *FileMemoryProvider) persistLocked(target string) error {
 		sb.WriteString(e)
 		sb.WriteByte('\n')
 	}
+
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp file for %s: %w", target, err)
+	}
+	defer os.Remove(f.Name()) // no-op once renamed
 	_, err = f.WriteString(sb.String())
-	return err
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("write %s: %w", target, err)
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("replace %s: %w", target, err)
+	}
+	return nil
 }
 
-// parseEntries splits a §-delimited file into entries.
+// parseEntries splits a §-delimited file into entries. A line without § belongs
+// to the entry above it; text before the first § (hand-written files) becomes an
+// entry of its own, so rewriting the file never drops anything.
 func parseEntries(data string) []string {
-	if data == "" {
-		return nil
-	}
 	var entries []string
-	for line := range strings.SplitSeq(data, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+	var current []string
+	flush := func() {
+		if entry := strings.TrimSpace(strings.Join(current, "\n")); entry != "" {
+			entries = append(entries, entry)
 		}
-		if content, ok := strings.CutPrefix(line, entrySeparator); ok {
-			entries = append(entries, content)
-		}
+		current = nil
 	}
+	for line := range strings.SplitSeq(data, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if content, ok := strings.CutPrefix(strings.TrimSpace(line), entrySeparator); ok {
+			flush()
+			line = content
+		}
+		current = append(current, line)
+	}
+	flush()
 	return entries
 }
 

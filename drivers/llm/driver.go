@@ -183,6 +183,10 @@ type LLMRequest struct {
 	Messages        []Message `json:"messages,omitempty"`
 	Temperature     *float64  `json:"temperature,omitempty"`
 	MaxTokens       int       `json:"max_tokens,omitempty"`
+	// MinOutputTokens asks a driver whose built-in max_tokens default is small
+	// (anthropic) to allow at least this much output. Never overrides MaxTokens
+	// or an operator-configured limit; drivers that send no cap ignore it.
+	MinOutputTokens int       `json:"min_output_tokens,omitempty"`
 	Tools           []ToolDef `json:"tools,omitempty"`
 	Skills          []Skill   `json:"skills,omitempty"`      // R5: carried to bundle-capable drivers
 	ProjectDir      string    `json:"project_dir,omitempty"` // R5: project root for bundle placement

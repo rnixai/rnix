@@ -438,6 +438,7 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	}
 	spawnOpts := SpawnOpts{Model: proc.Model, StartStep: startStep}
 	proc.wg.Go(func() {
+		defer k.recoverProcessPanic(proc)
 		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
 		k.reasonStep(proc, llmFD, spawnOpts)
 	})

@@ -23,6 +23,7 @@ type OpenAIResponsesDriver struct {
 	defaultMaxTokens int
 	reasoningEffort  string
 	reasoningSummary string
+	missingKey       missingKeyEnv
 }
 
 // WithOpenAIReasoningSummary sets reasoning.summary for the Responses driver.
@@ -41,13 +42,14 @@ func NewOpenAIResponsesDriver(name string, opts ...OpenAIOption) *OpenAIResponse
 		o(&cfg)
 	}
 	return &OpenAIResponsesDriver{
-		client:           newOpenAISDKClient(cfg.sdkOpts),
+		client:           newOpenAISDKClient(cfg.sdkOpts, cfg.baseURL),
 		name:             name,
 		defaultModel:     cfg.model,
 		defaultTimeout:   cfg.timeout,
 		defaultMaxTokens: cfg.maxTokens,
 		reasoningEffort:  cfg.reasoningEffort,
 		reasoningSummary: cfg.reasoningSummary,
+		missingKey:       cfg.missingKey,
 	}
 }
 
@@ -64,6 +66,9 @@ func (d *OpenAIResponsesDriver) Info() DriverInfo {
 // HealthCheck performs the same lightweight GET /models check as the openai
 // driver (same Platform endpoint and key).
 func (d *OpenAIResponsesDriver) HealthCheck(ctx context.Context) error {
+	if err := d.missingKey.err(d.name); err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
 	if _, err := d.client.Models.List(ctx); err != nil {
 		return fmt.Errorf("health check: %w", err)
 	}
@@ -115,6 +120,9 @@ func (d *OpenAIResponsesDriver) StreamWithTools(ctx context.Context, req LLMRequ
 }
 
 func (d *OpenAIResponsesDriver) callInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, d.timeout(req))
 	defer cancel()
 
@@ -134,8 +142,12 @@ func (d *OpenAIResponsesDriver) callInternal(ctx context.Context, req LLMRequest
 }
 
 func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	// Timeout applies as an idle timeout on the SSE stream (see streamtimeout.go).
-	ctx, idle, cancel := NewIdleTimer(ctx, d.timeout(req))
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, d.timeout(req))
 	o := d.options(req)
 	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, o, tools))
 
@@ -158,13 +170,11 @@ func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMReque
 				}
 			}
 		}
-		final := st.finish(stream.Err(), func(err error) error {
-			return classifyOpenAISDKError(d.name, err)
-		})
-		select {
-		case ch <- final:
-		case <-ctx.Done():
-		}
+		sendFinal(parent, ch, st.finish(stream.Err(), func(err error) error {
+			return streamEndError(ctx, d.name, err, func(err error) error {
+				return classifyOpenAISDKError(d.name, err)
+			})
+		}))
 	}()
 	return ch, nil
 }

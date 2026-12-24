@@ -16,13 +16,16 @@ import (
 
 // dashboardKey 是键位主入口。守卫顺序：
 //
-//	inspector / replay → modal guards → 3 层 Dispatcher
+//	inspector / replay → 搜索输入 → modal guards → 3 层 Dispatcher
 func (m dashboardModel) dashboardKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.viewMode == viewStepInspector {
 		return m.inspectorKey(msg)
 	}
 	if m.replayMode {
 		return m.handleReplayKey(msg.String())
+	}
+	if mm, handled := m.handleSearchInput(msg.String()); handled {
+		return mm, nil
 	}
 	if mm, cmd, handled := m.applyModalGuards(msg); handled {
 		return mm, cmd
@@ -37,4 +40,29 @@ func (m dashboardModel) dashboardKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// timelineSearchInput 报告 Timeline 搜索框是否正在接收输入。
+func (m dashboardModel) timelineSearchInput() bool {
+	return m.search.Mode && m.activePane == paneTimeline
+}
+
+// handleSearchInput 在搜索输入态下接管全部按键（Ctrl+C 除外）。必须先于
+// Dispatcher 执行：否则查询串里的 q 会退出、K 会弹出 kill 确认、数字会切换面板。
+func (m dashboardModel) handleSearchInput(key string) (dashboardModel, bool) {
+	if key == "ctrl+c" || m.confirmKill || m.helpOverlay {
+		return m, false
+	}
+	if m.timelineSearchInput() {
+		if key == "esc" {
+			m.search.ExitSearchMode()
+			return m, true
+		}
+		return m.handleTimelineSearchKey(key), true
+	}
+	if m.tree.SearchMode && m.viewMode == viewExpanded && m.expandedPane == paneTree {
+		mm, _, handled := m.handleExpandedTreeKey(key)
+		return mm, handled
+	}
+	return m, false
 }

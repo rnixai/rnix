@@ -204,7 +204,8 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	args := d.buildArgs(req, "stream-json")
 	cmd := d.cmdBuilder(ctx, d.cliCommand, args...)
@@ -373,10 +374,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					se.Err = NewLLMError("cursor", 0, fmt.Errorf("response truncated: no result%s",
 						cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))
 				}
-				select {
-				case ch <- se:
-				case <-ctx.Done():
-				}
+				sendFinal(parent, ch, se)
 				_ = cmd.Wait()
 				if sink != nil && rawCap != nil {
 					fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))
@@ -386,18 +384,19 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			// 56.7 (G6): Wait first — scanner loop has ended (stdout drained /
-			// errored), so Wait is safe and finalizes stderrBuf + exit code
-			// for the diagnostic suffix.
-			_ = cmd.Wait()
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("cursor", 0, fmt.Errorf("stream read error: %w%s",
-				err, cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))}:
-			case <-ctx.Done():
-			}
-		}
+		// No result event: always an error, because text streamed so far is not
+		// a finished answer. 56.7 (G6): Wait first — the scanner loop has ended,
+		// so Wait is safe and finalizes stderrBuf + exit code for the suffix.
+		scanErr := scanner.Err()
 		_ = cmd.Wait()
+		cause := fmt.Errorf("stream ended without a result event: %w", ErrStreamIncomplete)
+		if IsStreamTimeout(ctx) {
+			cause = ErrTimeout
+		} else if scanErr != nil {
+			cause = fmt.Errorf("stream read error: %w", scanErr)
+		}
+		sendFinal(parent, ch, StreamEvent{Type: "error", Err: NewLLMError("cursor", 0, fmt.Errorf("%w%s",
+			cause, cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))})
 		if sink != nil && rawCap != nil {
 			fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))
 			sink.set(rawCap)

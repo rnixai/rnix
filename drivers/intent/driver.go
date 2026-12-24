@@ -198,6 +198,23 @@ func (f *IntentFile) Write(ctx context.Context, data []byte) error {
 	return nil
 }
 
+// withCallerContext attaches the calling process's LLM opener, project config
+// and identity to ctx. Every operation that spawns sub-tasks needs all three:
+// without the project config they run in the daemon's startup directory, with no
+// project providers, agents or .env.
+func (f *IntentFile) withCallerContext(ctx context.Context) context.Context {
+	if f.llmOpener != nil {
+		ctx = WithLLMOpener(ctx, f.llmOpener)
+	}
+	if f.projectConfig != nil {
+		ctx = WithProjectConfig(ctx, f.projectConfig)
+	}
+	if f.callerPID > 0 {
+		ctx = WithCallerProcessInfo(ctx, CallerProcessInfo{PID: f.callerPID, Depth: f.callerDepth})
+	}
+	return ctx
+}
+
 func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.IntentTree, error) {
 	var req struct {
 		Intent    string `json:"intent"`
@@ -216,15 +233,7 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 	if provider == "" {
 		provider = f.callerProvider
 	}
-	if f.llmOpener != nil {
-		ctx = WithLLMOpener(ctx, f.llmOpener)
-	}
-	if f.projectConfig != nil {
-		ctx = WithProjectConfig(ctx, f.projectConfig)
-	}
-	if f.callerPID > 0 {
-		ctx = WithCallerProcessInfo(ctx, CallerProcessInfo{PID: f.callerPID, Depth: f.callerDepth})
-	}
+	ctx = f.withCallerContext(ctx)
 	tree, err := f.driver.manager.Apply(ctx, intent.ApplyRequest{
 		Intent:   req.Intent,
 		Model:    req.Model,
@@ -350,6 +359,7 @@ func (f *IntentFile) handleExecute(ctx context.Context, data []byte) (any, error
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent_id is required"), Code: types.ErrInvalid}
 	}
 
+	ctx = f.withCallerContext(ctx)
 	if err := f.driver.manager.Execute(ctx, intent.IntentID(req.IntentID), intent.ReconcilerCallbacks{}); err != nil {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
 	}

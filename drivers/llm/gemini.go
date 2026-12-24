@@ -29,6 +29,7 @@ type GeminiDriver struct {
 	thinkingLevel  string
 	httpClient     *http.Client
 	baseURL        string
+	missingKey     missingKeyEnv
 }
 
 // GeminiOption configures a GeminiDriver.
@@ -42,6 +43,7 @@ type geminiDriverConfig struct {
 	thinkingLevel  string
 	httpClient     *http.Client
 	baseURL        string
+	missingKey     missingKeyEnv
 }
 
 func WithGeminiModel(model string) GeminiOption {
@@ -54,6 +56,12 @@ func WithGeminiTimeout(d time.Duration) GeminiOption {
 
 func WithGeminiAPIKey(key string) GeminiOption {
 	return func(c *geminiDriverConfig) { c.apiKey = key }
+}
+
+// WithGeminiMissingKeyEnv marks the driver as configured with an api_key_env
+// that is not set: requests fail with ErrAuth instead of being sent.
+func WithGeminiMissingKeyEnv(env string) GeminiOption {
+	return func(c *geminiDriverConfig) { c.missingKey = missingKeyEnv(env) }
 }
 
 func WithGeminiThinkingBudget(budget int) GeminiOption {
@@ -101,6 +109,7 @@ func NewGeminiDriver(name string, opts ...GeminiOption) *GeminiDriver {
 		thinkingLevel:  cfg.thinkingLevel,
 		httpClient:     cfg.httpClient,
 		baseURL:        cfg.baseURL,
+		missingKey:     cfg.missingKey,
 	}
 }
 
@@ -133,6 +142,9 @@ func (d *GeminiDriver) Info() DriverInfo {
 
 // HealthCheck performs a lightweight model lookup.
 func (d *GeminiDriver) HealthCheck(ctx context.Context) error {
+	if err := d.missingKey.err(d.name); err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
 	client, err := d.newClient(ctx)
 	if err != nil {
 		return fmt.Errorf("health check: create client: %w", err)
@@ -382,6 +394,9 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 // --- Call / CallWithTools ---
 
 func (d *GeminiDriver) callInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
@@ -420,12 +435,16 @@ func (d *GeminiDriver) CallWithTools(ctx context.Context, req LLMRequest, tools 
 // --- Stream / StreamWithTools ---
 
 func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
 	// Timeout applies as an idle timeout on the stream iterator (see streamtimeout.go).
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	client, err := d.newClient(ctx)
 	if err != nil {
@@ -458,16 +477,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 		) {
 			idle.Reset()
 			if err != nil {
-				var llmErr error
-				if IsStreamTimeout(ctx) {
-					llmErr = NewLLMError(d.name, 0, ErrTimeout)
-				} else {
-					llmErr = d.classifyError(err)
-				}
-				select {
-				case ch <- StreamEvent{Type: "error", Err: llmErr}:
-				case <-ctx.Done():
-				}
+				sendFinal(parent, ch, StreamEvent{Type: "error", Err: streamEndError(ctx, d.name, err, d.classifyError)})
 				return
 			}
 
@@ -483,6 +493,10 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			// Content == nil guard (content-less safety refusals).
 			if len(resp.Candidates) > 0 && resp.Candidates[0].FinishReason != "" {
 				stopReason = string(resp.Candidates[0].FinishReason)
+			}
+			// A blocked prompt gets no candidates, only this reason.
+			if stopReason == "" && resp.PromptFeedback != nil {
+				stopReason = string(resp.PromptFeedback.BlockReason)
 			}
 			if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
 				continue
@@ -529,6 +543,15 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			}
 		}
 
+		if IsStreamTimeout(ctx) {
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: NewLLMError(d.name, 0, ErrTimeout)})
+			return
+		}
+		if stopReason == "" {
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: errNoStopReason(d.name)})
+			return
+		}
+
 		evt := StreamEvent{
 			Type:              "done",
 			TokensUsed:        totalTokens,
@@ -540,10 +563,7 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			ReasoningBlocks:   reasoningBlocks,
 			StopReason:        stopReason,
 		}
-		select {
-		case ch <- evt:
-		case <-ctx.Done():
-		}
+		sendFinal(parent, ch, evt)
 	}()
 
 	return ch, nil

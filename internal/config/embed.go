@@ -132,8 +132,11 @@ func ExtractEmbeddedSmart(fsys fs.FS, srcRoot, targetDir string) {
 				hashes[relPath] = embeddedHash
 				updated = true
 			} else {
+				// Record what we shipped, not what is on disk: recording the
+				// user's own hash would make the next sync read the file as
+				// unmodified and overwrite it.
 				log.Printf("builtin-sync: skipping %s (user-modified, no prior hash)", relPath)
-				hashes[relPath] = targetHash
+				hashes[relPath] = embeddedHash
 				updated = true
 			}
 			return nil

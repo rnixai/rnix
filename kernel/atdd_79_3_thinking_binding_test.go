@@ -49,7 +49,7 @@ func (f *bindingLLMFile) Write(_ gocontext.Context, data []byte) error {
 func (f *bindingLLMFile) Read(int) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	resp := llmResponse{TokensUsed: 10, ThinkingDropped: f.dropped, ToolCalls: []llmToolCall{{
+	resp := llmResponse{Content: "summary", TokensUsed: 10, ThinkingDropped: f.dropped, ToolCalls: []llmToolCall{{
 		ID: "call_complete", Name: "Complete", Input: map[string]any{"result": "done"},
 	}}}
 	b, _ := json.Marshal(resp)

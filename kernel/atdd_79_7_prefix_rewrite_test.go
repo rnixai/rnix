@@ -134,7 +134,8 @@ func (v *bindingVerifier) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	sig := prefixSig(req.System, req.Tools, req.Messages)
 	v.served++
-	useTool := v.served <= v.toolRounds
+	// Like the real API: no tool call unless the request offers tools (compact does not).
+	useTool := v.served <= v.toolRounds && len(req.Tools) > 0
 	callID := fmt.Sprintf("toolu_%d", v.served)
 	if !req.Stream {
 		w.Header().Set("Content-Type", "application/json")

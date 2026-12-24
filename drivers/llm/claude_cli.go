@@ -499,7 +499,8 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	args, sysPromptFile, err := d.buildArgs(req, "stream-json")
 	if err != nil {
@@ -750,10 +751,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					se.Type = "error"
 					se.Err = NewLLMError("claude", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
 				}
-				select {
-				case ch <- se:
-				case <-ctx.Done():
-				}
+				sendFinal(parent, ch, se)
 				_ = cmd.Wait()
 				// 56.3 raw capture：result 事件路径，scanner 已读完 stream-json，
 				// rawStdoutBuf 已累积原样字节；cmd.Wait 拿到 exit code → 填 Response。
@@ -765,31 +763,28 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("claude", 0, fmt.Errorf("stream read error: %w", err))}:
-			case <-ctx.Done():
-			}
-		}
+		scanErr := scanner.Err()
 
 		// No result event received — check exit code and stderr for error details
+		// Always an error: text streamed so far is not a finished answer.
 		waitErr := cmd.Wait()
-		if waitErr != nil {
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			if errMsg == "" {
-				errMsg = fmt.Sprintf("claude cli exited with error: %v", waitErr)
-			}
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("claude", 0, fmt.Errorf("%s", errMsg))}:
-			case <-ctx.Done():
-			}
-		} else if stderrBuf.Len() > 0 {
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("claude", 0, fmt.Errorf("claude cli stderr: %s", errMsg))}:
-			case <-ctx.Done():
-			}
+		stderrText := strings.TrimSpace(stderrBuf.String())
+		var endErr error
+		switch {
+		case IsStreamTimeout(ctx):
+			endErr = fmt.Errorf("%w%s", ErrTimeout, cliFailureDetail(stderrText, processExitCode(cmd)))
+		case scanErr != nil:
+			endErr = fmt.Errorf("stream read error: %w", scanErr)
+		case waitErr != nil && stderrText != "":
+			endErr = errors.New(stderrText)
+		case waitErr != nil:
+			endErr = fmt.Errorf("claude cli exited with error: %v", waitErr)
+		case stderrText != "":
+			endErr = fmt.Errorf("claude cli stderr: %s", stderrText)
+		default:
+			endErr = fmt.Errorf("stream ended without a result event: %w", ErrStreamIncomplete)
 		}
+		sendFinal(parent, ch, StreamEvent{Type: "error", Err: NewLLMError("claude", 0, endErr)})
 		// 56.3 raw capture：no-result 路径同样填 Response（即便 stream 提前断流，
 		// 已累积部分字节也归档；exit code 经 cmd.Wait 已可用）。
 		if sink != nil && rawCap != nil {

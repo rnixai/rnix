@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -257,7 +258,8 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	args := d.buildArgs(req, "stream-json")
 	cmd := d.cmdBuilder(ctx, d.cliCommand, args...)
@@ -417,10 +419,7 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 					se.Type = "error"
 					se.Err = NewLLMError("qwen", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
 				}
-				select {
-				case ch <- se:
-				case <-ctx.Done():
-				}
+				sendFinal(parent, ch, se)
 				_ = cmd.Wait()
 				if sink != nil && rawCap != nil {
 					fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))
@@ -430,31 +429,28 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 			}
 		}
 
-		if err := scanner.Err(); err != nil {
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("qwen", 0, fmt.Errorf("stream read error: %w", err))}:
-			case <-ctx.Done():
-			}
-		}
+		scanErr := scanner.Err()
 
 		// No result event received — check exit code and stderr.
+		// Always an error: text streamed so far is not a finished answer.
 		waitErr := cmd.Wait()
-		if waitErr != nil {
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			if errMsg == "" {
-				errMsg = fmt.Sprintf("qwen cli exited with error: %v", waitErr)
-			}
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("qwen", 0, fmt.Errorf("%s", errMsg))}:
-			case <-ctx.Done():
-			}
-		} else if stderrBuf.Len() > 0 {
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			select {
-			case ch <- StreamEvent{Type: "error", Err: NewLLMError("qwen", 0, fmt.Errorf("qwen cli stderr: %s", errMsg))}:
-			case <-ctx.Done():
-			}
+		stderrText := strings.TrimSpace(stderrBuf.String())
+		var endErr error
+		switch {
+		case IsStreamTimeout(ctx):
+			endErr = fmt.Errorf("%w%s", ErrTimeout, cliFailureDetail(stderrText, processExitCode(cmd)))
+		case scanErr != nil:
+			endErr = fmt.Errorf("stream read error: %w", scanErr)
+		case waitErr != nil && stderrText != "":
+			endErr = errors.New(stderrText)
+		case waitErr != nil:
+			endErr = fmt.Errorf("qwen cli exited with error: %v", waitErr)
+		case stderrText != "":
+			endErr = fmt.Errorf("qwen cli stderr: %s", stderrText)
+		default:
+			endErr = fmt.Errorf("stream ended without a result event: %w", ErrStreamIncomplete)
 		}
+		sendFinal(parent, ch, StreamEvent{Type: "error", Err: NewLLMError("qwen", 0, endErr)})
 		// 56.3 raw capture：no-result 路径同样填 Response。
 		if sink != nil && rawCap != nil {
 			fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))

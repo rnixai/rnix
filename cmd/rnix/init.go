@@ -190,6 +190,10 @@ func initGlobal(globalDir string) error {
 	if err := config.ExtractEmbedded(rnix.EmbeddedSkills, "lib/skills", skillsDir); err != nil {
 		return fmt.Errorf("extract skills: %w", err)
 	}
+	// Record the shipped hashes now, so files edited between init and the first
+	// daemon start are recognised as user-modified.
+	config.ExtractEmbeddedSmart(rnix.EmbeddedAgents, "lib/agents", agentsDir)
+	config.ExtractEmbeddedSmart(rnix.EmbeddedSkills, "lib/skills", skillsDir)
 
 	// Generate default providers.yaml
 	if err := writeDefaultProviders(globalDir); err != nil {

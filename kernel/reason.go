@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	debugstack "runtime/debug"
 	"strings"
 	"time"
 	"unicode"
@@ -504,10 +505,8 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 		k.captureRawLLMCall(proc, fbFD, step, gateErr)
 		return nil, fmt.Errorf("primary %s: %v; fallback %s: %w", primaryDevice, primaryErr, proc.FallbackDevice, gateErr)
 	}
-	writeErr := k.vfs.Write(proc.ctx, proc.PID, fbFD, reqJSON)
-	// The slot is held exactly for the Write's lifetime; release on every
-	// path (success and failure — the request is over either way).
-	k.gate().release(fbProvider)
+	// The slot is held exactly for the Write's lifetime.
+	writeErr := k.gatedWrite(proc.ctx, proc.PID, fbFD, reqJSON, fbProvider)
 	if writeErr != nil {
 		k.emitEvent(proc, "ReasonStep", map[string]any{
 			"step":            step,
@@ -561,6 +560,22 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	return respData, nil
 }
 
+// recoverProcessPanic turns a panic on a process's own goroutine (a driver or
+// tool bug) into that process's failure instead of a daemon crash. Must be
+// deferred directly. It does not cover goroutines the drivers start themselves.
+func (k *KernelImpl) recoverProcessPanic(proc *Process) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	log.Printf("[kernel] pid=%d uuid=%s panic: %v\n%s", proc.PID, proc.UUID, r, debugstack.Stack())
+	if proc.IsSuspendRequested() || proc.GetState() != types.StateRunning {
+		return
+	}
+	err := fmt.Errorf("internal panic: %v", r)
+	k.finishProcess(proc, ExitStatus{Code: 1, Reason: err.Error(), Err: err})
+}
+
 // reasonStep executes the reasoning loop for a process.
 func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 	maxSteps := proc.MaxSteps
@@ -583,6 +598,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			k.finishProcess(proc, ExitStatus{Code: 1, Reason: "unexpected exit"})
 		}
 	}()
+	defer k.recoverProcessPanic(proc) // runs before the cleanup above
 
 	var lastResultSummary string
 	var consecutiveToolErrors errFingerprintCounter
@@ -791,8 +807,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		writeStart := time.Now()
 		var respData []byte
 		if gateErr := k.acquireProviderGate(stepCtx, proc, proc.Provider); gateErr == nil {
-			err = k.vfs.Write(stepCtx, proc.PID, llmFD, reqJSON)
-			k.gate().release(proc.Provider)
+			err = k.gatedWrite(stepCtx, proc.PID, llmFD, reqJSON, proc.Provider)
 		} else {
 			// Story 73.5 / D5: a gate error is kernel-local — the write never
 			// reached the driver, so it must NOT enter the transient / LLM

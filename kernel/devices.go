@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"log"
 	"slices"
 	"strings"
 
@@ -125,6 +126,25 @@ func expandDevicesToTools(reg *vfs.DeviceRegistry, devices []string) []string {
 	return tools
 }
 
+// narrowTools intersects declared tool names with an allowed set. When nothing is
+// left it falls back to the declared kernel meta tools (Complete, Agent, …),
+// which no device backs and no parent constraint lists. An empty result means
+// there is genuinely no overlap; callers must reject it, because an empty
+// whitelist reads as "unrestricted".
+func narrowTools(reg *vfs.DeviceRegistry, allowed, declared []string) []string {
+	if out := intersectDevices(allowed, declared); len(out) > 0 {
+		return out
+	}
+	roots := toolDeviceRoots(reg)
+	var meta []string
+	for _, t := range declared {
+		if skills.IsKnownToolName(t) && roots[t] == "" {
+			meta = append(meta, t)
+		}
+	}
+	return meta
+}
+
 // restoreAllowedTools restores a process's tool-name whitelist from a persisted
 // snapshot (Story 54.1, NFR87 — zero-break migration). When the snapshot carries
 // an explicit AllowedTools it is used verbatim. Legacy snapshots predate the
@@ -159,7 +179,9 @@ func (k *KernelImpl) restoreAllowedTools(proc *Process, persisted []string) {
 //   - value is a known tool name with a resolvable device root →
 //     tools += value;    devices += deviceRoot(value)
 //   - value is a known meta tool with no device (Complete / Agent …) → tools += value
-//   - unknown value → skipped (lenient, mirrors loader tolerance)
+//   - unknown value → skipped with a log line (lenient, mirrors loader tolerance).
+//     When EVERY declared value is unknown both results are empty, which downstream
+//     reads as "unrestricted" — callers must check for that (see Spawn).
 //
 // tools and devices are each de-duplicated.
 //
@@ -211,6 +233,7 @@ func (k *KernelImpl) normalizeDeclaredAllowedTools(declared []string) (tools, de
 			addTool(v)
 		default:
 			// Unknown value: skip (lenient, mirrors the loader's tolerance).
+			log.Printf("[kernel] allowed-tools: ignoring unknown value %q", v)
 		}
 	}
 	// Deterministic order: AllowedTools / AllowedDevices are whitelist sets

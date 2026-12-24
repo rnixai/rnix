@@ -466,7 +466,7 @@ rnix skill list
 - **值用 PascalCase 语义工具名**（`Read` / `Bash` / `IntentDecompose` …），**禁止设备路径**（与 `allowed-tools` 同规则，Decision 45 继承）。
 - **缺省 / 显式 `tools: []` 均 fail-closed 不追加**：无字段或空数组 = 纯 `Σ skill.allowed-tools`，**绝不**因缺省而授予全部工具（与 cc-src「缺省=全部工具」故意分歧，防安全回归）；也**不**清空 skill 工具。
 - **`tools: ["*"]` 等通配不支持**：`*` 非已知工具名，按 fail-closed 静默丢弃，绝不回退为全集。
-- **非法 / 未知工具名静默丢弃**（与 skill 工具走同一归一化规则）。
+- **非法 / 未知工具名会被忽略并记日志**（与 skill 工具走同一归一化规则）。如果声明的名字**全部**无法识别，spawn 会报错拒绝启动，而不是退化成「不限制」。例外：agent 自身没有声明 `tools`，无法识别的名字只来自内核自动匹配的 skill 时，只记日志、不拒绝。注意 `Bash(git:*)` 这类带参数的写法目前不支持，按未知名字处理。
 - **父约束只能交集收窄**：父进程的 `opts.AllowedTools` / `opts.AllowedDevices` 无法让进程工具集超出 `agent.tools ∪ Σ skill.allowed-tools` 基线（只减不增）。
 
 > cc-src 对照：cc-src 的 agent frontmatter 自带 `tools` 字段，agent 与 skill 是两条独立工具声明层；rnix 对齐的是**能力**（agent 可独立声明工具）+ 字段名 `tools`，但**缺省值故意分歧**（rnix 取 fail-closed「缺省=不追加」，cc-src 取「缺省=全部」）。

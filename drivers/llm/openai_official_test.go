@@ -874,7 +874,7 @@ func TestOpenAIDriver_Stream_ReasoningOpenRouterSpelling(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		writeOAISSE(w, `{"id":"c","object":"chat.completion.chunk","choices":[{"delta":{"reasoning":"先列方程组，"},"index":0}]}`)
 		writeOAISSE(w, `{"id":"c","object":"chat.completion.chunk","choices":[{"delta":{"reasoning":"再消元求解。"},"index":0}]}`)
-		writeOAISSE(w, `{"id":"c","object":"chat.completion.chunk","choices":[{"delta":{"content":"鸡 23 只。"},"index":0}]}`)
+		writeOAISSE(w, `{"id":"c","object":"chat.completion.chunk","choices":[{"delta":{"content":"鸡 23 只。"},"index":0,"finish_reason":"stop"}]}`)
 		writeOAISSE(w, "[DONE]")
 	})
 	defer cleanup()

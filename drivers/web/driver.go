@@ -648,21 +648,46 @@ func (c *simpleHTMLConverter) Convert(htmlContent string) (string, error) {
 	return strings.TrimSpace(strings.Join(cleaned, "\n")), nil
 }
 
-// removeTagBlock removes everything between <tag...> and </tag>.
+// removeTagBlock removes everything between <tag...> and </tag>, matching the
+// tag name case-insensitively. An opening tag with no closing tag is left as is.
+//
+// The search runs on an ASCII-lowered copy, never strings.ToLower: Unicode case
+// mapping can change a character's byte length (and expands invalid UTF-8 such
+// as GBK pages), so its offsets are not valid in s. One forward pass, linear in
+// len(s).
 func removeTagBlock(s, tag string) string {
-	lower := strings.ToLower(s)
+	lower := asciiLower(s)
+	openTag, closeTag := "<"+tag, "</"+tag+">"
+	var sb strings.Builder
+	pos := 0
 	for {
-		start := strings.Index(lower, "<"+tag)
+		start := strings.Index(lower[pos:], openTag)
 		if start == -1 {
 			break
 		}
-		end := strings.Index(lower[start:], "</"+tag+">")
+		start += pos
+		end := strings.Index(lower[start:], closeTag)
 		if end == -1 {
 			break
 		}
-		endAbs := start + end + len("</"+tag+">")
-		s = s[:start] + s[endAbs:]
-		lower = strings.ToLower(s)
+		sb.WriteString(s[pos:start])
+		pos = start + end + len(closeTag)
 	}
-	return s
+	if pos == 0 {
+		return s
+	}
+	sb.WriteString(s[pos:])
+	return sb.String()
+}
+
+// asciiLower lowercases A-Z only, byte for byte, so offsets into the result are
+// valid offsets into s.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

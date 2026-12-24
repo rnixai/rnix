@@ -58,6 +58,10 @@ func (m dashboardModel) renderDashboardStatus() string {
 
 	modeLabel := m.renderModeLabel()
 
+	if m.timelineSearchInput() {
+		return "  " + rec + modeLabel + "/" + m.search.Query + "_    " + hintGroup(hint("Enter", "search"), hint("Esc", "cancel"))
+	}
+
 	if m.statusMsg != "" {
 		// AC#2: statusMsg context still gets the mode label so the user knows
 		// which mode they're in while the flash message is showing.

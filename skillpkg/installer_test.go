@@ -1,6 +1,9 @@
 package skillpkg
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -135,19 +138,101 @@ checksum: "sha256:00000000000000000000000000000000000000000000000000000000000000
 	}
 }
 
+// brokenRegistry serves a checksummed package whose SKILL.md cannot be loaded.
+func brokenRegistry(t *testing.T, name string) *RegistryClient {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	body := []byte("no frontmatter here")
+	if err := tw.WriteHeader(&tar.Header{Name: "SKILL.md", Mode: 0o644, Size: int64(len(body))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	data := buf.Bytes()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/packages/"+name+"/latest.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, "version: \"2.0.0\"\nchecksum: %q\n", checksumOf(data))
+	})
+	mux.HandleFunc("/packages/"+name+"/2.0.0.tar.gz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return NewRegistryClient(srv.URL, srv.Client())
+}
+
+func dirNames(t *testing.T, dir string) (names []string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
 func TestInstaller_Install_SkillLoaderValidation(t *testing.T) {
+	dir := t.TempDir()
+	installer := newSingleScopeInstaller(brokenRegistry(t, "test-skill"), skills.NewSkillLoader([]string{dir}), dir)
+	if _, err := installer.Install("test-skill", InstallOpts{}); err == nil {
+		t.Fatal("expected validation error")
+	}
+	if got := dirNames(t, dir); len(got) != 0 {
+		t.Errorf("failed install left %v behind", got)
+	}
+}
+
+// A failed upgrade must leave the installed version and the user's files alone;
+// a successful one replaces shipped files and keeps the user's.
+func TestInstaller_UpgradeNeverLosesFiles(t *testing.T) {
 	srv, _, _ := setupMockRegistry(t, "test-skill")
 	dir := t.TempDir()
-
-	client := NewRegistryClient(srv.URL, srv.Client())
-	// Use a different base path for skill loader that won't have our files
-	badLoader := skills.NewSkillLoader([]string{t.TempDir()})
-	installer := newSingleScopeInstaller(client, badLoader, dir)
-
-	_, err := installer.Install("test-skill", InstallOpts{})
-	if err == nil {
-		t.Fatal("expected validation error from SkillLoader")
+	loader := skills.NewSkillLoader([]string{dir})
+	good := newSingleScopeInstaller(NewRegistryClient(srv.URL, srv.Client()), loader, dir)
+	if _, err := good.Install("test-skill", InstallOpts{}); err != nil {
+		t.Fatal(err)
 	}
+	notes := filepath.Join(dir, "test-skill", "local", "notes.md")
+	skillMD := filepath.Join(dir, "test-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(notes), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notes, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(skillMD)
+
+	bad := newSingleScopeInstaller(brokenRegistry(t, "test-skill"), loader, dir)
+	if _, err := bad.Install("test-skill", InstallOpts{Force: true}); err == nil {
+		t.Fatal("expected validation error")
+	}
+	check := func(when string) {
+		t.Helper()
+		if after, _ := os.ReadFile(skillMD); !bytes.Equal(after, before) {
+			t.Errorf("%s: SKILL.md = %q", when, after)
+		}
+		if got, _ := os.ReadFile(notes); string(got) != "mine" {
+			t.Errorf("%s: user file = %q", when, got)
+		}
+		if got := dirNames(t, dir); len(got) != 1 {
+			t.Errorf("%s: directories = %v", when, got)
+		}
+	}
+	check("after failed upgrade")
+	if err := os.WriteFile(skillMD, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := good.Install("test-skill", InstallOpts{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	check("after successful upgrade")
 }
 
 func TestInstaller_Install_NotFoundInRegistry(t *testing.T) {

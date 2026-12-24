@@ -313,7 +313,12 @@ func emitTrustPrecheck(scopes []config.ScopePath, mode ui.OutputMode) []skillpkg
 // resolveSkillScopesAndPaths runs ResolveSkillScopes(cwd) and converts the
 // ScopePath slice into a plain []string for passing to NewSkillLoader. The
 // loader expects path strings; the installer keeps full ScopePath metadata.
+// Inside a project the project root is used, matching resolveWriteScope and
+// spawn, so commands run from a subdirectory see the project's skills.
 func resolveSkillScopesAndPaths(cwd string) ([]config.ScopePath, []string) {
+	if proj, err := config.ProjectDir(cwd); err == nil && proj != "" {
+		cwd = proj
+	}
 	scopes := config.ResolveSkillScopes(cwd)
 	paths := make([]string, len(scopes))
 	for i, sp := range scopes {
@@ -353,6 +358,7 @@ func runSkillInstall(cmd *cobra.Command, args []string) error {
 	scopes, paths := resolveSkillScopesAndPaths(cwd)
 	if writeScope.Path != "" && !slices.Contains(paths, writeScope.Path) {
 		paths = append(paths, writeScope.Path)
+		scopes = append(scopes, writeScope)
 	}
 
 	client := skillpkg.NewRegistryClient(skillRegistryURL, nil)

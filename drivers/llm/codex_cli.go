@@ -243,7 +243,8 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	args := d.buildArgs(req, true)
 	cmd := d.cmdBuilder(ctx, d.cliCommand, args...)
@@ -574,14 +575,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			se.Err = NewLLMError("codex", 0, fmt.Errorf("response truncated: stream ended before turn.completed%s",
 				cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))
 		}
-		select {
-		case ch <- se:
-		default:
-			select {
-			case ch <- se:
-			case <-ctx.Done():
-			}
-		}
+		sendFinal(parent, ch, se)
 
 		_ = cmd.Wait()
 

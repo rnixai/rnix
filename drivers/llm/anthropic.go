@@ -45,6 +45,8 @@ type AnthropicDriver struct {
 	// (Story 79.7 D4) — the official API, or an operator who opted into
 	// strict mode. Gates the proactive prefix_rewritten → drop_block path.
 	bindingControls bool
+	officialAPI     bool
+	missingKey      missingKeyEnv
 }
 
 // Story 79.1 AC5: default max_tokens when a request carries thinking and no
@@ -58,6 +60,8 @@ const (
 	anthropicThinkingMaxTokensStream = 32000
 	anthropicThinkingMaxTokensCall   = 16000
 	anthropicBaseMaxTokens           = 4096
+	// anthropicCompatMaxOutput bounds a raised default on non-Anthropic hosts.
+	anthropicCompatMaxOutput = 8192
 	// anthropicDefaultThinkingDisplay (Story 79.1 D2): some models default
 	// display to "omitted" (signature only, empty text), which hides reasoning
 	// from the dashboard. Billing is identical either way.
@@ -88,6 +92,7 @@ type anthropicDriverConfig struct {
 	thinkingDisplay   string
 	thinkingBinding   string
 	baseURL           string
+	missingKey        missingKeyEnv
 }
 
 func WithAnthropicModel(model string) AnthropicOption {
@@ -111,6 +116,12 @@ func WithAnthropicBaseURL(baseURL string) AnthropicOption {
 		c.sdkOpts = append(c.sdkOpts, option.WithBaseURL(baseURL))
 		c.baseURL = baseURL
 	}
+}
+
+// WithAnthropicMissingKeyEnv marks the driver as configured with an api_key_env
+// that is not set: requests fail with ErrAuth instead of being sent.
+func WithAnthropicMissingKeyEnv(env string) AnthropicOption {
+	return func(c *anthropicDriverConfig) { c.missingKey = missingKeyEnv(env) }
 }
 
 // anthropicOfficialEndpoint reports whether baseURL (or, when empty, the
@@ -215,6 +226,9 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 	// Story 79.4 D1: rate-limit responses bypass SDK retry (kernel Epic 73
 	// owns them); prepended = outside raw capture. See noSDKRetryOnRateLimit.
 	cfg.sdkOpts = append([]option.RequestOption{option.WithMiddleware(noSDKRetryOnRateLimit)}, cfg.sdkOpts...)
+	if thirdPartyBaseURL(cfg.baseURL, "api.anthropic.com") {
+		cfg.sdkOpts = append(cfg.sdkOpts, option.WithoutEnvironmentDefaults())
+	}
 	client := anthropic.NewClient(cfg.sdkOpts...)
 	return &AnthropicDriver{
 		client:            client,
@@ -229,6 +243,8 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 		thinkingDisplay:   cfg.thinkingDisplay,
 		thinkingBinding:   cfg.thinkingBinding,
 		bindingControls:   cfg.thinkingBinding != "" || anthropicOfficialEndpoint(cfg.baseURL),
+		officialAPI:       anthropicOfficialEndpoint(cfg.baseURL),
+		missingKey:        cfg.missingKey,
 	}
 }
 
@@ -244,6 +260,9 @@ func (d *AnthropicDriver) Info() DriverInfo {
 
 // HealthCheck performs a lightweight GET /models check.
 func (d *AnthropicDriver) HealthCheck(ctx context.Context) error {
+	if err := d.missingKey.err(d.name); err != nil {
+		return fmt.Errorf("health check: %w", err)
+	}
 	_, err := d.client.Models.List(ctx, anthropic.ModelListParams{})
 	if err != nil {
 		return fmt.Errorf("health check: %w", err)
@@ -498,7 +517,7 @@ func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, stream
 				maxTokens = int64(limit)
 			}
 		default:
-			maxTokens = int64(d.defaultMaxTokens)
+			maxTokens = max(int64(d.defaultMaxTokens), int64(d.minOutputTokens(req)))
 		}
 	}
 
@@ -566,6 +585,22 @@ func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, stream
 	return params, reqOpts
 }
 
+// minOutputTokens resolves LLMRequest.MinOutputTokens against what the endpoint
+// is known to accept: compatible endpoints may cap output lower than Claude.
+func (d *AnthropicDriver) minOutputTokens(req LLMRequest) int {
+	n := req.MinOutputTokens
+	if strings.Contains(string(d.resolveModel(req)), "claude-3") {
+		return 0 // these models cap output at 4096–8192 themselves
+	}
+	if !d.officialAPI {
+		n = min(n, anthropicCompatMaxOutput)
+	}
+	if limit, ok := constant.ModelNonStreamingTokens[string(d.resolveModel(req))]; ok {
+		n = min(n, limit)
+	}
+	return n
+}
+
 // --- Cache control helpers ---
 
 func applyCacheControlToLastTool(tools []anthropic.ToolUnionParam) {
@@ -595,6 +630,9 @@ func applyCacheControlToMessageHistory(msgs []anthropic.MessageParam) {
 // --- Call / CallWithTools ---
 
 func (d *AnthropicDriver) callInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (*LLMResponse, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
@@ -682,12 +720,16 @@ func (d *AnthropicDriver) convertMessage(msg *anthropic.Message) *LLMResponse {
 // --- Stream / StreamWithTools ---
 
 func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
+	if err := d.missingKey.err(d.name); err != nil {
+		return nil, err
+	}
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	if timeout <= 0 {
 		timeout = d.defaultTimeout
 	}
 	// Timeout applies as an idle timeout on the SSE event stream (see streamtimeout.go).
-	ctx, idle, cancel := NewIdleTimer(ctx, timeout)
+	parent := ctx
+	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	params, reqOpts := d.buildParamsFor(req, tools, true)
 	stream := d.client.Messages.NewStreaming(ctx, params, reqOpts...)
@@ -738,11 +780,11 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 		}
 
 		if err := stream.Err(); err != nil {
-			llmErr := d.classifyError(err)
-			select {
-			case ch <- StreamEvent{Type: "error", Err: llmErr}:
-			case <-ctx.Done():
-			}
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: streamEndError(ctx, d.name, err, d.classifyError)})
+			return
+		}
+		if acc.StopReason == "" {
+			sendFinal(parent, ch, StreamEvent{Type: "error", Err: errNoStopReason(d.name)})
 			return
 		}
 
@@ -767,10 +809,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 		// the cleaned version when evt.Content != "").
 		populateDoneEventFromAcc(&acc, &evt)
 
-		select {
-		case ch <- evt:
-		case <-ctx.Done():
-		}
+		sendFinal(parent, ch, evt)
 	}()
 
 	return ch, nil

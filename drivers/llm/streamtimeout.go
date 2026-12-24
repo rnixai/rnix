@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -93,6 +94,40 @@ func (t *IdleTimer) Reset() {
 		return
 	}
 	t.timer.Reset(t.idleAfter)
+}
+
+// sendFinal delivers a stream's last event ("done" or "error"). parent must be
+// the caller's context, NOT the idle-timer context: after an idle timeout the
+// latter is already cancelled, and selecting on it drops the error about half
+// the time — the consumer then sees partial text with no failure attached.
+func sendFinal(parent context.Context, ch chan<- StreamEvent, ev StreamEvent) {
+	select {
+	case ch <- ev:
+		return
+	default:
+	}
+	select {
+	case ch <- ev:
+	case <-parent.Done():
+	}
+}
+
+// streamEndError maps the error that ended a stream: an idle timeout surfaces
+// as ErrTimeout (the SDKs report it as a bare "context canceled"), anything
+// else goes through the driver's own classification.
+func streamEndError(ctx context.Context, provider string, err error, classify func(error) error) error {
+	if IsStreamTimeout(ctx) {
+		return NewLLMError(provider, 0, ErrTimeout)
+	}
+	return classify(err)
+}
+
+// errNoStopReason is the failure for a stream that closed cleanly without the
+// provider's stop/finish reason: the text received so far is only a prefix of
+// the answer. The check deliberately ignores OpenAI's trailing [DONE] marker,
+// which some compatible endpoints omit.
+func errNoStopReason(provider string) error {
+	return NewLLMError(provider, 0, fmt.Errorf("stream ended without a stop reason: %w", ErrStreamIncomplete))
 }
 
 // IsStreamTimeout reports whether ctx.Err() reflects either a wall-clock

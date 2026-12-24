@@ -67,41 +67,79 @@ func TestCompact_Basic(t *testing.T) {
 
 func TestStripAnalysis_WithBothTags(t *testing.T) {
 	raw := "<analysis>thinking about stuff</analysis><summary>The actual summary</summary>"
-	got := stripAnalysis(raw)
+	got, err := extractSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "The actual summary" {
-		t.Errorf("stripAnalysis = %q, want %q", got, "The actual summary")
+		t.Errorf("extractSummary = %q, want %q", got, "The actual summary")
 	}
 }
 
 func TestStripAnalysis_SummaryOnly(t *testing.T) {
 	raw := "<summary>Just the summary</summary>"
-	got := stripAnalysis(raw)
+	got, err := extractSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "Just the summary" {
-		t.Errorf("stripAnalysis = %q, want %q", got, "Just the summary")
+		t.Errorf("extractSummary = %q, want %q", got, "Just the summary")
 	}
 }
 
 func TestStripAnalysis_NoTags(t *testing.T) {
 	raw := "Plain text without any tags"
-	got := stripAnalysis(raw)
+	got, err := extractSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != raw {
-		t.Errorf("stripAnalysis = %q, want %q", got, raw)
+		t.Errorf("extractSummary = %q, want %q", got, raw)
 	}
 }
 
 func TestStripAnalysis_AnalysisWithoutSummary(t *testing.T) {
 	raw := "before <analysis>draft</analysis> after"
-	got := stripAnalysis(raw)
+	got, err := extractSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "before  after" {
-		t.Errorf("stripAnalysis = %q, want %q", got, "before  after")
+		t.Errorf("extractSummary = %q, want %q", got, "before  after")
 	}
 }
 
-func TestStripAnalysis_SummaryNoClosingTag(t *testing.T) {
-	raw := "<analysis>draft</analysis><summary>open ended summary"
-	got := stripAnalysis(raw)
-	if got != "open ended summary" {
-		t.Errorf("stripAnalysis = %q, want %q", got, "open ended summary")
+func TestExtractSummary_RejectsUnusable(t *testing.T) {
+	for _, raw := range []string{
+		"<analysis>draft</analysis><summary>open ended summary",
+		"<analysis>cut off while still drafting",
+		"<summary>  </summary>",
+		"",
+	} {
+		if got, err := extractSummary(raw); err == nil {
+			t.Errorf("extractSummary(%q) = %q, want error", raw, got)
+		}
+	}
+}
+
+// A rejected summary must leave the history exactly as it was.
+func TestCompact_CutOffSummaryKeepsHistory(t *testing.T) {
+	m := NewManager()
+	cid, _ := m.CtxAlloc(0)
+	for _, c := range []string{"one", "two", "three"} {
+		if err := m.AppendMessage(cid, RoleUser, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := m.Compact(cid, CompactOpts{LLMCall: func(string, []Message) (string, error) {
+		return "<summary>1. The user wants", nil
+	}})
+	if err == nil {
+		t.Fatal("want error for a cut-off summary")
+	}
+	p, _ := m.BuildPrompt(cid)
+	if len(p.Messages) != 3 || p.Messages[2].Content != "three" {
+		t.Errorf("history changed: %+v", p.Messages)
 	}
 }
 

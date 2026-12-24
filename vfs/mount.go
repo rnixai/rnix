@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rnixai/rnix/internal/types"
@@ -64,7 +65,10 @@ func (m *MountManager) Mount(path string, config MCPConfig) error {
 		Config: config,
 		Status: MCPStatusConnecting,
 		mu:     &sync.Mutex{},
+
+		connecting: &atomic.Bool{},
 	}
+	placeholder.connecting.Store(true)
 	// Hold the per-entry lock from before the entry is visible until finalize, so
 	// a racing Acquire blocks until the mount is Connected (or gone).
 	placeholder.mu.Lock()
@@ -122,6 +126,7 @@ func (m *MountManager) Mount(path string, config MCPConfig) error {
 		return fmt.Errorf("device register failed for %s: %w", path, err)
 	}
 
+	placeholder.connecting.Store(false)
 	placeholder.mu.Unlock()
 	return nil
 }
@@ -247,9 +252,17 @@ func (m *MountManager) GetStatus(path string) (MCPStatus, error) {
 // value copy reads Status / refCount / transport, all of which Mount finalize
 // writes while holding mount.mu — copying without the lock races those writes
 // (the placeholder is published by LoadOrStore before its fields are filled in).
+//
+// An entry still in Connect is the exception: Mount holds its lock for the whole
+// Connect, so waiting would stall every MCP call on one slow server. It is
+// reported from its immutable fields as Connecting, with no transport.
 func (m *MountManager) ListMounts() []MCPMount {
 	result := make([]MCPMount, 0)
 	m.mounts.Range(func(_ string, mount *MCPMount) bool {
+		if mount.connecting != nil && mount.connecting.Load() {
+			result = append(result, MCPMount{Path: mount.Path, Config: mount.Config, Status: MCPStatusConnecting})
+			return true
+		}
 		mount.lock()
 		result = append(result, *mount)
 		mount.unlock()

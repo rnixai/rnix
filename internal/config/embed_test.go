@@ -373,3 +373,19 @@ func TestExtractEmbeddedForce_CreatesNewFiles(t *testing.T) {
 		t.Errorf("coder/agent.yaml = %q, want %q", content, "name: coder\n")
 	}
 }
+
+// A file edited before any hash was recorded must survive every later sync,
+// not just the first one.
+func TestExtractEmbeddedSmart_UserFileWithoutRecordSurvivesRepeatedSyncs(t *testing.T) {
+	target := t.TempDir()
+	path := filepath.Join(target, "a.md")
+	if err := os.WriteFile(path, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, shipped := range []string{"v1", "v1", "v2", "v2"} {
+		ExtractEmbeddedSmart(fstest.MapFS{"lib/a.md": {Data: []byte(shipped)}}, "lib", target)
+		if data, _ := os.ReadFile(path); string(data) != "mine" {
+			t.Fatalf("after syncing %s the user's file became %q", shipped, data)
+		}
+	}
+}

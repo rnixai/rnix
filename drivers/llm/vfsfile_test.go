@@ -395,8 +395,7 @@ func TestWriteStream_EmptyDoneEvent(t *testing.T) {
 }
 
 func TestWriteStream_ContentWithoutDone(t *testing.T) {
-	// Stream sends content events but no done — should NOT error
-	// because accumulated content is usable
+	// Content without a done event is an unfinished prefix, never a success.
 	driver := &streamMockDriver{
 		events: []StreamEvent{
 			{Type: "content", Content: "partial result"},
@@ -405,16 +404,8 @@ func TestWriteStream_ContentWithoutDone(t *testing.T) {
 	f := &LLMFile{driver: driver, devicePath: "/dev/llm/test"}
 
 	reqJSON, _ := json.Marshal(LLMRequest{Intent: "test"})
-	err := f.Write(context.Background(), reqJSON)
-	if err != nil {
-		t.Fatalf("expected nil error when content exists without done, got: %v", err)
-	}
-
-	data, _ := f.Read(0)
-	var resp LLMResponse
-	_ = json.Unmarshal(data, &resp)
-	if resp.Content != "partial result" {
-		t.Errorf("expected content 'partial result', got %q", resp.Content)
+	if err := f.Write(context.Background(), reqJSON); !errors.Is(err, ErrStreamIncomplete) {
+		t.Fatalf("err = %v, want ErrStreamIncomplete", err)
 	}
 }
 

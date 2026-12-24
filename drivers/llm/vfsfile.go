@@ -379,10 +379,11 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		finalContent = reasoning.String()
 	}
 
-	// Guard: stream closed without a "done" event and no usable content.
+	// Guard: stream closed without a "done" event. Whatever text arrived is an
+	// unfinished prefix, never the answer — every driver sends "done" on success.
 	// 56.7 (G7): append stderr tail + exit code from the collected capture
 	// (when present) so a silent CLI break is no longer undiagnosable.
-	if !receivedDone && finalContent == "" && len(toolCalls) == 0 {
+	if !receivedDone {
 		return fmt.Errorf("stream closed without result event%s: %w", streamIncompleteDiag(collected), ErrStreamIncomplete)
 	}
 

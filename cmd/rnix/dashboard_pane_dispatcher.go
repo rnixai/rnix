@@ -483,6 +483,9 @@ func (m dashboardModel) handleExpandedTreeKey(key string) (dashboardModel, tea.C
 			}
 			return m, nil, true
 		default:
+			if key == "space" {
+				key = " "
+			}
 			if len([]rune(key)) == 1 {
 				m.tree.SearchQuery += key
 				m.tree.SearchCursor = 0

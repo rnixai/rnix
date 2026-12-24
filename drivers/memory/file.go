@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	kernelmemory "github.com/rnixai/rnix/kernel/memory"
 	"github.com/rnixai/rnix/vfs"
 )
 
@@ -46,6 +47,11 @@ func (f *MemoryCommitFile) Write(_ context.Context, data []byte) error {
 
 	if req.Target == "" {
 		req.Target = "memory"
+	}
+
+	if err := kernelmemory.CheckTarget(req.Target); err != nil {
+		f.response = marshalResponse(memoryResponse{OK: false, Error: err.Error()})
+		return nil
 	}
 
 	store := f.driver.store

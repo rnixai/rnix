@@ -6,6 +6,8 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	"github.com/rnixai/rnix/internal/types"
 )
 
 // Story 73.5 — per-provider LLM concurrency gate (FR7 / epic 73 收尾).
@@ -155,6 +157,14 @@ func (k *KernelImpl) gate() *providerGate {
 		k.providerGate = newProviderGate()
 	})
 	return k.providerGate
+}
+
+// gatedWrite performs one LLM write under an already acquired provider slot and
+// releases the slot on every path, including a driver panic (which the process
+// goroutine recovers from — a slot leaked there would starve the provider).
+func (k *KernelImpl) gatedWrite(ctx gocontext.Context, pid types.PID, fd types.FD, data []byte, provider string) error {
+	defer k.gate().release(provider)
+	return k.vfs.Write(ctx, pid, fd, data)
 }
 
 // acquireProviderGate waits for a per-provider slot before an LLM write

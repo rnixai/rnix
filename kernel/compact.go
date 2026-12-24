@@ -963,6 +963,25 @@ func (k *KernelImpl) preCompactForToolCalls(proc *Process, toolCallCount int, st
 	return nil
 }
 
+// compactMinOutputTokens is the output room a compaction asks for. Drivers with
+// a small built-in default (anthropic: 4096) would otherwise cut long summaries.
+const compactMinOutputTokens = 16000
+
+// checkCompactResponse rejects a response that is not a complete summary. The
+// caller replaces the whole history with it, so a truncated, refused or empty
+// one must fail instead — callers then fall back to mechanical reclamation.
+// Unrecognised stop reasons are let through, like everywhere else.
+func checkCompactResponse(resp llmResponse) error {
+	switch class := classifyStopReason(resp.StopReason); class {
+	case "truncated", "refusal", "incomplete":
+		return fmt.Errorf("compact: summary unusable: response %s (stop reason %q)", class, resp.StopReason)
+	}
+	if strings.TrimSpace(resp.Content) == "" {
+		return fmt.Errorf("compact: summary unusable: empty response")
+	}
+	return nil
+}
+
 // BuildCompactLLMCall creates the LLMCall callback for compact operations.
 // Exported for use by IPC server's handleCompact.
 func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.Message) (string, error) {
@@ -1004,6 +1023,8 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			// Claude 5.x every thinking block in messages fails the prefix
 			// check. Carry the process latch (and set it below on a mismatch).
 			ThinkingBinding: compactThinkingBinding(proc, messages), // Story 79.7 D6
+			// A cut-off summary is rejected below, so ask for enough room.
+			MinOutputTokens: compactMinOutputTokens,
 			// No Tools — compact prompt explicitly prohibits tool use
 		}
 		reqJSON, err := json.Marshal(req)
@@ -1030,10 +1051,9 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			// no disguise) and the mechanical fallback still runs.
 			return "", fmt.Errorf("compact: provider gate: %w", gateErr)
 		}
-		writeErr := k.vfs.Write(compactCtx, proc.PID, fd, reqJSON)
 		// The slot is held exactly for the Write's lifetime (the driver's
-		// Write covers the whole compact request); release on every path.
-		k.gate().release(proc.Provider)
+		// Write covers the whole compact request).
+		writeErr := k.gatedWrite(compactCtx, proc.PID, fd, reqJSON, proc.Provider)
 		// Story 79.3: a prefix-check mismatch latches the process to
 		// drop_block and resends ONCE (same gate discipline). Without this a
 		// Fable 5.2 process with thinking in its history fails every compact
@@ -1047,8 +1067,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			if gateErr := k.acquireProviderGate(compactCtx, proc, proc.Provider); gateErr != nil {
 				return "", fmt.Errorf("compact: provider gate: %w", gateErr)
 			}
-			writeErr = k.vfs.Write(compactCtx, proc.PID, fd, reqJSON)
-			k.gate().release(proc.Provider)
+			writeErr = k.gatedWrite(compactCtx, proc.PID, fd, reqJSON, proc.Provider)
 		}
 		if writeErr != nil {
 			if compactCtx.Err() != nil {
@@ -1076,6 +1095,9 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		var resp llmResponse
 		if err := json.Unmarshal(respData, &resp); err != nil {
 			return "", fmt.Errorf("compact: unmarshal response failed: %w", err)
+		}
+		if err := checkCompactResponse(resp); err != nil {
+			return "", err
 		}
 
 		return resp.Content, nil

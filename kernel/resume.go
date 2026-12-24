@@ -754,6 +754,7 @@ func (k *KernelImpl) resumeFromCheckpoint(uuid string, opts ResumeOpts, start ti
 	}, proc.PID, nil, time.Since(start))
 
 	proc.wg.Go(func() {
+		defer k.recoverProcessPanic(proc) // covers the pre-loop compact too
 		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
 		// apex 10-11 started-semantics: when the caller supplied a LaunchReady
 		// gate (resume_watch IPC handler), hold the reasoning round until the
@@ -1152,6 +1153,7 @@ func (k *KernelImpl) resumeFromHistory(uuid string, opts ResumeOpts, start time.
 	k.reattachMCPMounts(proc, resumeInfo)
 
 	proc.wg.Go(func() {
+		defer k.recoverProcessPanic(proc) // covers the pre-loop compact too
 		defer func() { _ = k.vfs.CloseAll(proc.PID) }()
 		// apex 10-11 started-semantics: when the caller supplied a LaunchReady
 		// gate (resume_watch IPC handler), hold the reasoning round until the

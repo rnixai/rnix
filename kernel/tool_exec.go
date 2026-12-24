@@ -924,6 +924,14 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		if childProvider == "" {
 			childProvider = proc.Provider
 		}
+		childDevices := stripOrchestrationDevices(proc.AllowedDevices)
+		childTools := intersectDevices(proc.AllowedTools, expandDevicesToTools(k.deviceRegistry(), childDevices))
+		if len(childTools) == 0 && len(childDevices) == len(proc.AllowedDevices) {
+			// Nothing orchestration-only was stripped, so an empty intersection
+			// means the parent holds only kernel meta tools. Empty would read as
+			// "unrestricted" in the child — inherit the parent's list instead.
+			childTools = slices.Clone(proc.AllowedTools)
+		}
 		childOpts := SpawnOpts{
 			Model:          modelStr,
 			Provider:       childProvider,
@@ -931,7 +939,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			Depth:          proc.Depth + 1,
 			TraceID:        proc.TraceID,
 			ProjectConfig:  proc.ProjectConfig,
-			AllowedDevices: stripOrchestrationDevices(proc.AllowedDevices),
+			AllowedDevices: childDevices,
 			DeniedDevices:  unionDevices(proc.DeniedDevices, orchestrationOnlyDevices),
 			// Story 54.1 (review patch A): derive the child's tool whitelist from the
 			// PARENT's authoritative proc.AllowedTools — intersected with the
@@ -941,7 +949,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			// ≡ device expansion (54.5 subset skills would break that). The intersect
 			// still drops orchestration-only tools (intent_*) via the stripped set.
 			// k.deviceRegistry() is nil-safe (SkipReasonLoop script-runner nil VFS).
-			AllowedTools: intersectDevices(proc.AllowedTools, expandDevicesToTools(k.deviceRegistry(), stripOrchestrationDevices(proc.AllowedDevices))),
+			AllowedTools: childTools,
 		}
 		if proc.TraceID != "" {
 			childOpts.ParentSpanID = proc.SpanID

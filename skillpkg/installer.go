@@ -157,19 +157,34 @@ func (inst *Installer) Install(name string, opts InstallOpts) (*InstallResult, e
 		return nil, fmt.Errorf("verify package: %w", err)
 	}
 
-	// Extract to writeScope directory
+	// Extract and validate in a staging directory; an installed copy is only
+	// touched once the new one is known to be good.
 	targetDir := filepath.Join(inst.writeScope.Path, name)
-	if err := inst.extract(pkg, targetDir); err != nil {
-		// Rollback: remove partially extracted files
-		os.RemoveAll(targetDir)
+	realDir := targetDir
+	if resolved, err := filepath.EvalSymlinks(targetDir); err == nil {
+		realDir = resolved // write through a symlinked skill, don't replace the link
+	}
+	if err := os.MkdirAll(filepath.Dir(realDir), 0o755); err != nil {
+		return nil, fmt.Errorf("create skills directory: %w", err)
+	}
+	stageRoot, err := os.MkdirTemp(filepath.Dir(realDir), ".rnix-install-")
+	if err != nil {
+		return nil, fmt.Errorf("create staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageRoot)
+	stageDir := filepath.Join(stageRoot, name)
+	if err := inst.extract(pkg, stageDir); err != nil {
 		return nil, fmt.Errorf("extract package: %w", err)
 	}
-
-	// Validate SKILL.md using existing SkillLoader
-	if _, err := inst.skillLoader.LoadMetadata(name); err != nil {
-		// Rollback: remove extracted files
-		os.RemoveAll(targetDir)
+	if _, err := skills.NewSkillLoader([]string{stageRoot}).LoadMetadata(name); err != nil {
 		return nil, fmt.Errorf("validate installed skill: %w", err)
+	}
+	if err := copyMissing(realDir, stageDir); err != nil {
+		return nil, fmt.Errorf("keep local files: %w", err)
+	}
+	restore, err := swapDir(stageDir, realDir, filepath.Join(stageRoot, ".previous"))
+	if err != nil {
+		return nil, fmt.Errorf("replace skill directory: %w", err)
 	}
 
 	// Update writeScope registry
@@ -181,6 +196,9 @@ func (inst *Installer) Install(name string, opts InstallOpts) (*InstallResult, e
 		Checksum:    ver.Checksum,
 	}
 	if err := writeReg.Add(entry); err != nil {
+		if restoreErr := restore(); restoreErr != nil {
+			return nil, fmt.Errorf("update registry: %w (restoring the previous version also failed: %v)", err, restoreErr)
+		}
 		return nil, fmt.Errorf("update registry: %w", err)
 	}
 
@@ -192,6 +210,79 @@ func (inst *Installer) Install(name string, opts InstallOpts) (*InstallResult, e
 		Namespace: inst.writeScope.Namespace.String(),
 		Path:      targetDir,
 	}, nil
+}
+
+// copyMissing copies files that exist under src but not under dst — files the
+// user added next to an installed skill. A missing src is not an error.
+func copyMissing(src, dst string) error {
+	if _, err := os.Stat(src); os.IsNotExist(err) {
+		return nil
+	}
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if existing, err := os.Lstat(target); err == nil {
+			if d.IsDir() && !existing.IsDir() {
+				return filepath.SkipDir // the new version ships a file here
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			return os.MkdirAll(target, 0o755)
+		case d.Type()&os.ModeSymlink != 0:
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		case d.Type().IsRegular():
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(target, data, info.Mode().Perm())
+		}
+		return nil
+	})
+}
+
+// swapDir moves newDir into place at target, parking an existing target at
+// backup. The returned func undoes the swap.
+func swapDir(newDir, target, backup string) (restore func() error, err error) {
+	hadOld := true
+	if err := os.Rename(target, backup); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		hadOld = false
+	}
+	restore = func() error {
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+		if !hadOld {
+			return nil
+		}
+		return os.Rename(backup, target)
+	}
+	if err := os.Rename(newDir, target); err != nil {
+		if restoreErr := restore(); restoreErr != nil {
+			return nil, fmt.Errorf("%w (restoring the previous version also failed: %v)", err, restoreErr)
+		}
+		return nil, err
+	}
+	return restore, nil
 }
 
 // extract unpacks a .tar.gz skill package into the target directory.

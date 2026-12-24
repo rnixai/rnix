@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- An agent or skill whose declared tools are **all** unrecognised now fails to start with an explicit error; unknown names are logged. Previously they were dropped silently. (Skills that rnix auto-selects for an agent with no tool list of its own only log a warning.)
+- A provider whose `api_key_env` is configured but unset now fails with an authentication error naming the variable, without sending a request. Remove `api_key_env` for endpoints that need no key.
+- Providers with a third-party `base_url` no longer pick up the vendor SDKs' environment defaults (`OPENAI_*`, `ANTHROPIC_*`); only the key configured for that provider is sent.
+
+### Fixed
+
+- A streamed answer cut off mid-way (timeout, dropped connection, CLI exiting without a result) is now reported as an error instead of being accepted as the complete answer, for all HTTP and CLI drivers.
+- Compaction rejects a truncated, refused or empty summary and keeps the history, falling back to mechanical reclamation; it also asks for more output room so long summaries fit.
+- Fetching a page that is not UTF-8 no longer crashes the daemon, and a panic inside one process now fails that process only.
+- A slow or hanging MCP server no longer blocks listing, mounting or using other MCP servers.
+- Sub-tasks started through `IntentExecute` run in the caller's project with its configuration.
+- Built-in agents and skills edited by the user are no longer overwritten by a later daemon start.
+- `rnix skill install --force` / `update` stage and validate the new version first: a failed upgrade leaves the installed skill untouched, and files you added to it are kept.
+- `rnix skill` commands run from a project subdirectory now use the project's skills.
+- Persistent memory: unknown targets are rejected, multi-line and hand-written entries survive rewrites, and files are replaced atomically.
+- Dashboard: typing in the Timeline or Agent Tree search box no longer triggers global shortcuts, and the Timeline query is shown while typing.
+
 ## [0.15.0] - 2026-12-16
 
 Theme: **Protocol Modernization for Anthropic, OpenAI & DeepSeek (Epic 79)** — the HTTP drivers were audited against the current official API documentation and brought up to date: reasoning effort now actually controls thinking on current Claude models, a new driver speaks the OpenAI Responses API with tools and reasoning carried across turns, Claude's thinking-block prefix binding is handled both proactively and on error, and stop reasons and reasoning token counts are recorded for every step. Anthropic and DeepSeek were verified end to end against the live APIs.
