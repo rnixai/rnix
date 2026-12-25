@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+Theme: **Keys, Files & Records** — API keys stay with the endpoints you configured, agents cannot rewrite the configuration that controls them, and crashes, full disks or compaction no longer lose files, history or messages.
+
+### Before You Upgrade
+
+- **MCP servers that use one of rnix's API keys** need it in `mcp.yaml`: `env: { OPENAI_API_KEY: "${OPENAI_API_KEY}" }`. They no longer inherit it, and neither do commands that agents run with Bash.
+- **Projects that send a globally configured key to a different `base_url`** need the key in the project's `.env`, or a provider with that address in the global `providers.yaml`.
+- **Agents can no longer create or change files in `.rnix/` with Write or Edit**, except compose files.
+- Coming from 0.15.0 or earlier, read the 0.16.0 notes first: old `raw.jsonl` files are deleted when the new daemon starts, unless you turn that off.
+- Restart the daemon after upgrading (`rnix daemon stop`).
+
 ### Changed
 
 - **Write refuses to replace a file that changed since the agent last read it.** The agent has to read it again first. Before, the other change was overwritten and only a warning given. Edit still only warns.
