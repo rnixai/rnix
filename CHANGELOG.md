@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-24
+
+Theme: **Reliability & Safety** — a full review of the code base followed by nine batches of fixes: processes resume with the same prompt, conversation and limits; interrupted answers and lost connections are no longer reported as success; only one daemon runs per data directory; tool restrictions reach sub-tasks and scheduled jobs; and the Dashboard shows complete, current data. Provider behaviour was tested against local servers, not the live APIs.
+
+### Before You Upgrade
+
+- **Old `raw.jsonl` files are deleted when the new daemon starts, and cannot be recovered**: those not written to for 30 days, and the oldest beyond 10 GB in total. They hold raw request captures and are not needed to resume a process. To keep them, add this to `~/.config/rnix/config.yaml` first:
+
+  ```yaml
+  gc:
+    raw_retention_days: 0
+    raw_max_total_mb: 0
+  ```
+
+- **`rnix serve` requires an API key.** Clients send the key printed at startup, or the one set in `RNIX_SERVE_TOKEN`.
+- **Providers whose `api_key_env` names an unset variable fail** instead of sending a request without a key. Remove the setting for endpoints that need none.
+- **Agents that declare only unknown tool names no longer start.** Patterns such as `Bash(git:*)` are not supported.
+- Restart the daemon after upgrading (`rnix daemon stop`).
+
 ### Changed
 
 - **raw.jsonl files are deleted automatically**: those not written to for 30 days, and the oldest beyond 10 GB in total. To keep them, set `gc.raw_retention_days` and `gc.raw_max_total_mb` to 0 before starting the new daemon. Other process data is still kept, and `rnix gc --dry-run` says so.
@@ -93,7 +112,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Codex: a session that recovers from a dropped connection is no longer reported as failed and run again; failure messages are kept.
 - Claude and Codex subscription limits are recognised and suspend the process; for Claude it resumes when the limit resets.
 - Claude CLI: installing or repairing the CLI takes effect without restarting the daemon, and a hanging capability check no longer blocks a start.
-
 - A streamed answer cut off mid-way (timeout, dropped connection, CLI exiting without a result) is now reported as an error instead of being accepted as the complete answer, for all HTTP and CLI drivers.
 - Compaction rejects a truncated, refused or empty summary and keeps the history, falling back to mechanical reclamation; it also asks for more output room so long summaries fit.
 - Fetching a page that is not UTF-8 no longer crashes the daemon, and a panic inside one process now fails that process only.
