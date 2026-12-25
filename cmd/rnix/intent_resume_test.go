@@ -85,6 +85,8 @@ func startIntent(t *testing.T, autoStart, failB bool) *intentRun {
 			return isSubtask(r, "Current task: task-second") && len(r.toolResults()) == 1
 		})
 	})
+	// The process works as soon as it is spawned; the intent records it after that.
+	eventually(t, 10*time.Second, "the process of b to be recorded", func() bool { return run.saved().ProcUUIDs["b"] != "" })
 	return run
 }
 
