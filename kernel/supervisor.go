@@ -55,6 +55,7 @@ type SupervisorSpec struct {
 type childExit struct {
 	index int
 	pid   types.PID // identifies which generation of child sent this event
+	now   types.PID // its PID when it exited; differs if it was resumed as a new instance
 	exit  ExitStatus
 }
 
@@ -147,6 +148,7 @@ func (k *KernelImpl) SpawnSupervisor(spec SupervisorSpec) (types.PID, error) {
 		"children":     len(spec.Children),
 	}, proc.PID, nil, time.Since(start))
 
+	proc.supervisor = sup
 	proc.wg.Go(func() {
 		_ = proc.Start()
 		sup.run()
@@ -182,14 +184,23 @@ func (s *Supervisor) run() {
 		}
 	}
 
-	// Phase 2: Monitor loop
+	s.monitor()
+}
+
+// monitor reacts to exits of the children until the supervisor ends or is
+// paused. Resuming the supervisor calls it again; exits in the meantime wait in
+// exitCh.
+func (s *Supervisor) monitor() {
 	for {
 		select {
 		case ce := <-s.exitCh:
 			if s.proc.GetState() != types.StateRunning {
 				return
 			}
-			s.handleChildExit(ce.index, ce.pid, ce.exit)
+			if c := s.children[ce.index]; c != nil && c.alive && c.pid == ce.pid {
+				c.pid = ce.now
+			}
+			s.handleChildExit(ce.index, ce.now, ce.exit)
 			if s.proc.GetState() != types.StateRunning {
 				return
 			}
@@ -200,6 +211,9 @@ func (s *Supervisor) run() {
 				return
 			}
 		case <-s.proc.ctx.Done():
+			if s.proc.IsSuspendRequested() {
+				return // paused; the children are paused with it
+			}
 			s.shutdownAll()
 			s.kernel.finishProcess(s.proc, ExitStatus{
 				Code: 0, Reason: "supervisor cancelled",
@@ -244,12 +258,41 @@ func (s *Supervisor) startChild(idx int, spec ChildSpec) (types.PID, error) {
 	}, pid, nil, 0)
 
 	childProc, _ := s.kernel.GetProcess(pid)
-	go func(index int, childPID types.PID, done <-chan ExitStatus) {
-		exit := <-done
-		s.exitCh <- childExit{index: index, pid: childPID, exit: exit}
-	}(idx, pid, childProc.Done)
+	s.watch(idx, childProc)
 
 	return pid, nil
+}
+
+// watch reports when a child exits or suspends itself. A pause by the user is
+// neither: the watch goes on, also when the child is resumed as a new instance.
+func (s *Supervisor) watch(idx int, proc *Process) {
+	pid := proc.PID
+	go func() {
+		for {
+			var exit ExitStatus
+			select {
+			case exit = <-proc.Done:
+				if exit.Code == ExitSuspended && isUserPause(exit) {
+					continue
+				}
+			case <-proc.TerminatedCh():
+				exit = proc.ExitSnapshot()
+			case <-proc.ReplacedCh():
+				if !proc.hasEnded() {
+					proc = proc.Replacement()
+					continue
+				}
+				exit = proc.ExitSnapshot()
+			case <-s.proc.TerminatedCh():
+				return
+			}
+			select {
+			case s.exitCh <- childExit{index: idx, pid: pid, now: proc.PID, exit: exit}:
+			case <-s.proc.TerminatedCh():
+			}
+			return
+		}
+	}()
 }
 
 // stopChild performs two-phase shutdown of a single child process.
@@ -263,7 +306,11 @@ func (s *Supervisor) stopChild(idx int) {
 
 	childProc, ok := s.kernel.GetProcess(child.pid)
 	if !ok {
-		return
+		// Resumed as a new instance after a pause?
+		if childProc, ok = s.kernel.GetProcessByUUID(child.uuid); !ok {
+			return
+		}
+		child.pid = childProc.PID
 	}
 
 	attr := KillAttribution{Origin: types.KillOriginSupervisor, Requester: "supervisor:" + child.spec.Name}
@@ -404,21 +451,16 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 				log.Printf("[kernel] supervisor pid=%d: child %q (old pid=%d) quota-suspend exit processed after detach-resume — adopting new pid=%d, re-arming monitor instead of restarting",
 					s.proc.PID, child.spec.Name, child.pid, newProc.PID)
 				child.pid = newProc.PID
-				go func(index int, childPID types.PID, done <-chan ExitStatus) {
-					exit := <-done
-					s.exitCh <- childExit{index: index, pid: childPID, exit: exit}
-				}(idx, newProc.PID, newProc.Done)
+				s.watch(idx, newProc)
 				return
 			}
-		} else if childProc.GetState() == types.StateRunning {
+		} else if state := childProc.GetState(); state == types.StateRunning ||
+			state == types.StateSuspended && childProc.GetSuspendReason() != SuspendReasonQuotaExhausted {
 			// Woken (scanner or in-place manual resume) while the event was
-			// queued. Already running again — restarting would duplicate it.
+			// queued, and possibly paused since. Already running again — restarting would duplicate it.
 			log.Printf("[kernel] supervisor pid=%d: child %q (pid=%d) quota-suspend exit processed after wake — child already Running, re-arming monitor instead of restarting",
 				s.proc.PID, child.spec.Name, child.pid)
-			go func(index int, childPID types.PID, done <-chan ExitStatus) {
-				exit := <-done
-				s.exitCh <- childExit{index: index, pid: childPID, exit: exit}
-			}(idx, pid, childProc.Done)
+			s.watch(idx, childProc)
 			return
 		}
 		if ok && childProc.GetState() == types.StateSuspended &&
@@ -451,10 +493,7 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 			// alive stays true: allDone() keeps returning false, so the supervisor
 			// neither completes nor escalates while the window is spent. No
 			// restart, no reap.
-			go func(index int, childPID types.PID, done <-chan ExitStatus) {
-				exit := <-done
-				s.exitCh <- childExit{index: index, pid: childPID, exit: exit}
-			}(idx, pid, childProc.Done)
+			s.watch(idx, childProc)
 			return
 		}
 		// Dead/Zombie/absent: the kill raced ahead of the event — fall

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Supervisor**: pausing a supervised process no longer starts a second one next
+  to it, and its supervisor waits until it is resumed. Pausing a supervisor pauses
+  its children instead of ending them; `rnix resume` continues the tree.
+- Killing a paused supervisor ends its children too. Supervised processes that are
+  paused when the daemon stops are ended, since the next daemon starts the tree
+  from `init.yaml` again.
+
 ## [0.18.0] - 2026-12-25
 
 Theme: **Nothing Lost, Nothing Glossed Over** — intents survive a pause or a restart of the daemon and go on where they stopped, and interrupted, refused or cut-off work is no longer reported as success.

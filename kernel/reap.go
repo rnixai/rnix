@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rnixai/rnix/debug"
@@ -611,6 +612,7 @@ func (k *KernelImpl) Shutdown() {
 	// on a child (ActionSpawn's WaitChildInReason) left the parent
 	// zombie+exit_code=1 — the dashboard's red ✗ marker — even though the
 	// user only paused the child. EchoMatrix 2026-05-26 reproduction.
+	k.stopSupervisors()
 	k.procTable.Range(func(_ types.PID, proc *Process) bool {
 		preState := proc.GetState()
 		if preState == types.StateRunning {
@@ -660,4 +662,32 @@ func (k *KernelImpl) Shutdown() {
 		}
 		return true
 	})
+}
+
+// stopSupervisors ends all supervisor trees. They are not suspended like other
+// processes: the next daemon starts them anew, and would otherwise resume the old
+// children next to the new ones. This must not run inside procTable.Range, since
+// a supervisor changes the table while it stops its children.
+func (k *KernelImpl) stopSupervisors() {
+	var wg sync.WaitGroup
+	for _, proc := range k.ListProcesses() {
+		if proc.supervisor == nil || proc.hasEnded() {
+			continue
+		}
+		wg.Go(func() {
+			if proc.GetState() == types.StateSuspended {
+				if err := k.killSuspendedProcess(proc, types.SIGTERM, "Kill", time.Now(), KillAttribution{Origin: types.KillOriginSupervisor, Requester: "shutdown"}); err != nil {
+					log.Printf("[shutdown] stop supervisor pid=%d: %v", proc.PID, err)
+				}
+				return
+			}
+			proc.Cancel()
+			select {
+			case <-proc.TerminatedCh():
+			case <-time.After(15 * time.Second):
+				log.Printf("[shutdown] supervisor pid=%d did not stop within 15s", proc.PID)
+			}
+		})
+	}
+	wg.Wait()
 }

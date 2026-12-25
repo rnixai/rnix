@@ -244,6 +244,9 @@ func (k *KernelImpl) killSuspendedProcess(proc *Process, sig types.Signal, sysca
 	default:
 	}
 	k.releaseMCPMounts(proc, mcpMounts)
+	if proc.supervisor != nil {
+		proc.supervisor.shutdownAll() // nothing else would end the children
+	}
 	if k.callbacks != nil {
 		k.callbacks.OnComplete(proc.PID, "", exit)
 	}

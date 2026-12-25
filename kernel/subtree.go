@@ -370,9 +370,14 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	// transition, but do NOT touch LastHeartbeat — without a driver writing
 	// heartbeats the monitor would otherwise escalate to stall recovery.
 	if proc.PrimaryDevice == "" {
+		action := "awaiting_script_driver"
+		if proc.supervisor != nil {
+			proc.wg.Go(proc.supervisor.monitor)
+			action = "resumed_supervisor"
+		}
 		k.emitEvent(proc, "Resume", map[string]any{
 			"pid":    proc.PID,
-			"action": "awaiting_script_driver",
+			"action": action,
 		}, nil, nil, 0)
 		return nil
 	}
