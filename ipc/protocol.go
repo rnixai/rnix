@@ -192,6 +192,8 @@ type SpawnRequest struct {
 	ProjectDir      string    `json:"project_dir,omitempty"`
 	RnixEnv         string    `json:"rnix_env,omitempty"`
 	ComposeNode     string    `json:"compose_node,omitempty"`
+	ComposeFile     string    `json:"compose_file,omitempty"`  // absolute path of the compose file
+	SystemPrompt    string    `json:"system_prompt,omitempty"` // put before the agent's instructions; compose passes upstream results here
 	ComposeDeps     []string  `json:"compose_deps,omitempty"`
 	PipelineIndex   int       `json:"pipeline_index"`
 	PipelineTotal   int       `json:"pipeline_total"`
@@ -301,6 +303,8 @@ type ProcInfoWire struct {
 	PausedAtMs          int64    `json:"paused_at_ms,omitempty"`
 	PausedTotalMs       int64    `json:"paused_total_ms,omitempty"`
 	ComposeNode         string   `json:"compose_node,omitempty"`
+	ComposeFile         string   `json:"compose_file,omitempty"`
+	ProjectDir          string   `json:"project_dir,omitempty"`
 	ComposeDeps         []string `json:"compose_deps,omitempty"`
 	PipelineIndex       int      `json:"pipeline_index"`
 	PipelineTotal       int      `json:"pipeline_total"`
@@ -388,6 +392,8 @@ func ProcInfoToWire(p vfs.ProcInfo) ProcInfoWire {
 		ThinkingBindingDrop:         p.ThinkingBindingDrop,
 		IsPaused:                    p.IsPaused,
 		ComposeNode:                 p.ComposeNode,
+		ProjectDir:                  p.ProjectDir,
+		ComposeFile:                 p.ComposeFile,
 		ComposeDeps:                 append([]string(nil), p.ComposeDeps...),
 		PipelineIndex:               p.PipelineIndex,
 		PipelineTotal:               p.PipelineTotal,
@@ -454,6 +460,8 @@ func WireToProcInfo(w ProcInfoWire) vfs.ProcInfo {
 		ThinkingBindingDrop:         w.ThinkingBindingDrop,
 		IsPaused:                    w.IsPaused,
 		ComposeNode:                 w.ComposeNode,
+		ProjectDir:                  w.ProjectDir,
+		ComposeFile:                 w.ComposeFile,
 		ComposeDeps:                 w.ComposeDeps,
 		PipelineIndex:               w.PipelineIndex,
 		PipelineTotal:               w.PipelineTotal,

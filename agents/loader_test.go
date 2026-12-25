@@ -215,17 +215,11 @@ func TestAgentLoader_Load_RealCodeAnalyst(t *testing.T) {
 	if info.Manifest.Name != "code-analyst" {
 		t.Errorf("Name = %q, want %q", info.Manifest.Name, "code-analyst")
 	}
-	if info.Manifest.Models.Provider != "deepseek" {
-		t.Errorf("Models.Provider = %q, want %q", info.Manifest.Models.Provider, "deepseek")
-	}
-	if info.Manifest.Models.Preferred != "deepseek-flash" {
-		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-flash")
-	}
-	if info.Manifest.Models.Fallback != "deepseek-v4-pro" {
-		t.Errorf("Models.Fallback = %q, want %q", info.Manifest.Models.Fallback, "deepseek-v4-pro")
+	if m := info.Manifest.Models; m.Provider != "" || m.Preferred != "" || m.Fallback != "" {
+		t.Errorf("Models = %+v, want none: built-in agents use the default provider", m)
 	}
 	// context_budget is intentionally unset: at spawn it auto-derives to 90% of
-	// the resolved model's context window (deepseek-v4 → 1M).
+	// the resolved model's context window.
 	if info.Manifest.ContextBudget != 0 {
 		t.Errorf("ContextBudget = %d, want 0 (unset, auto-derived at spawn)", info.Manifest.ContextBudget)
 	}
@@ -554,8 +548,8 @@ func TestAgentLoader_Load_RealOrchestrator(t *testing.T) {
 	if info.Manifest.Models.Provider != "" {
 		t.Errorf("Models.Provider = %q, want empty (follows CLI --provider / default_provider)", info.Manifest.Models.Provider)
 	}
-	if info.Manifest.Models.Preferred != "deepseek-flash" {
-		t.Errorf("Models.Preferred = %q, want %q", info.Manifest.Models.Preferred, "deepseek-flash")
+	if m := info.Manifest.Models; m.Preferred != "" || m.Fallback != "" {
+		t.Errorf("Models = %+v, want none: the model must fit the default provider", m)
 	}
 
 	if len(info.Skills) != 1 {

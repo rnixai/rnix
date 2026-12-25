@@ -69,7 +69,7 @@ func ParseBytes(data []byte) (*TestSuiteSpec, error) {
 
 	if isSuiteFormat(data) {
 		var suite TestSuiteSpec
-		if err := yaml.Unmarshal(data, &suite); err != nil {
+		if err := yaml.UnmarshalWithOptions(data, &suite, yaml.DisallowUnknownField()); err != nil {
 			return nil, fmt.Errorf("parse test suite yaml: %w", err)
 		}
 		if err := Validate(&suite, data); err != nil {
@@ -79,7 +79,7 @@ func ParseBytes(data []byte) (*TestSuiteSpec, error) {
 	}
 
 	var spec TestCaseSpec
-	if err := yaml.Unmarshal(data, &spec); err != nil {
+	if err := yaml.UnmarshalWithOptions(data, &spec, yaml.DisallowUnknownField()); err != nil {
 		return nil, fmt.Errorf("parse test case yaml: %w", err)
 	}
 	suite := &TestSuiteSpec{

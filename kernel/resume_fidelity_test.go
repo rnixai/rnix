@@ -549,6 +549,12 @@ func TestResumeFidelity_NewerStepsBeatOlderCheckpoint(t *testing.T) {
 	p := e.spawn(t, k, "work", nil, SpawnOpts{})
 	e.llm.waitParked(t)
 	dir := filepath.Join(e.base, "steps", p.UUID)
+	// Checkpoints are written in the background.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(dir, "checkpoint.json")); err == nil {
+			break
+		}
+	}
 	crash := map[string][]byte{}
 	for _, name := range []string{"checkpoint.json", "steps.jsonl", "proc-info.json", "process-meta.json"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))

@@ -25,7 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CLI providers are no longer limited to 4 concurrent sessions by default; set `max_concurrency` to limit them. API providers keep the default of 4.
 - A final answer that exceeds the context, token or cost limit completes the process with a warning; the limits still suspend a process that wants to continue.
 - The Anthropic driver asks for up to 32000 output tokens when streaming without an explicit `max_tokens` (8192 on third-party endpoints, unchanged for Claude 3 models), instead of 4096.
-- Sub-tasks of `rnix apply` may run for 30 minutes instead of 5.
+- Sub-tasks of an intent (`rnix apply`, `IntentExecute`) may run for 30 minutes, 90 steps and 1.5 million tokens each. A sub-task that reaches a limit or suspends itself fails at once instead of being started again from scratch; other failures are still retried. Set `timeout`, `max_steps`, `max_tokens` and `max_attempts` in the `intent` section of `config.yaml` to change this (0 steps: the agent's own limit; 0 tokens: no limit).
+- The built-in agents `orchestrator`, `code-analyst` and `playwright-demo` no longer name DeepSeek models and use your default provider and model.
+- `compose down` and `compose resume` only act on processes started from the given compose file. For processes of earlier versions, which did not record it, the project has to match.
+- `compose resume` runs only the nodes that depend on the resumed one, and also continues suspended nodes.
+- AgentShell: a failed `spawn` inside `for`, `while`, a function or a sourced file ends the script, as it already did elsewhere. A script in which a `parallel` task failed still runs to its end but exits with that task's code. Assigning the result to a variable or using `on-error` handles a failure as before.
+- agtest rejects unknown fields and empty `assert` blocks, and a test that only has negative assertions (`not_contains`, `excludes`) fails when the agent exits with an error.
 - Starting an agent with tool restrictions on a CLI provider logs a warning and emits `ToolRestrictionNotEnforced`: those restrictions apply to rnix's own tools, not to the CLI's.
 - `rnix serve` requires an API key: clients send `Authorization: Bearer <key>` with the key printed at startup, or set `RNIX_SERVE_TOKEN` to choose it. Requests for other host names or from other web sites are refused.
 - The `Read`, `Write`, `Edit` and `Grep` tools refuse credential locations (`~/.ssh`, `~/.aws`, `~/.netrc` and similar), rnix's own configuration except its skills and agents, and `/proc`. This does not restrict the shell tool.
@@ -88,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A process whose context is full tries to compact before suspending, and compacts first when resumed from the Dashboard.
 - Pausing a previously resumed process no longer makes it restart at an old step number.
 - Dashboard: typing in the Timeline or Agent Tree search box no longer triggers global shortcuts, and the Timeline query is shown while typing.
+- `compose`: agents receive the results of the agents they depend on. Previously the results were collected but never sent.
+- `compose resume` recognises nodes that finished successfully; it used to report every resumed node as failed. A node whose other dependencies never succeeded is no longer run as if they had.
+- `compose down` finds its processes by node instead of by intent text, and stops suspended ones too.
+- `IntentExecute` reports failed sub-tasks instead of success, also when it is called again for a failed intent.
+- AgentShell conditions compare against quoted strings and variables on the right-hand side.
+- Skills load when `allowed-tools` is a list or separated by commas, when `metadata` has nested values, and when the file starts with a byte order mark.
 
 ## [0.15.0] - 2026-12-16
 

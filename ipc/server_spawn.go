@@ -87,6 +87,8 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 		ParentSpanID:     types.SpanID(req.ParentSpanID),
 		ProjectConfig:    projectCfg,
 		ComposeNode:      req.ComposeNode,
+		ComposeFile:      req.ComposeFile,
+		SystemPrompt:     req.SystemPrompt,
 		ComposeDeps:      req.ComposeDeps,
 		PipelineIndex:    req.PipelineIndex,
 		PipelineTotal:    req.PipelineTotal,

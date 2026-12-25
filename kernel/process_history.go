@@ -284,6 +284,7 @@ type procInfoDisk struct {
 	// omitempty keeps legacy proc-info.json clean (absent → 0 → re-derive).
 	CompactTimeoutMs int64    `json:"compact_timeout_ms,omitempty"`
 	ComposeNode      string   `json:"compose_node,omitempty"`
+	ComposeFile      string   `json:"compose_file,omitempty"`
 	ComposeDeps      []string `json:"compose_deps,omitempty"`
 	PipelineIndex    int      `json:"pipeline_index"`
 	PipelineTotal    int      `json:"pipeline_total"`
@@ -365,6 +366,7 @@ func procInfoToDisk(info vfs.ProcInfo) procInfoDisk {
 		ProjectDir:                  info.ProjectDir,
 		ContextWindow:               info.ContextWindow,
 		ComposeNode:                 info.ComposeNode,
+		ComposeFile:                 info.ComposeFile,
 		ComposeDeps:                 append([]string(nil), info.ComposeDeps...),
 		PipelineIndex:               info.PipelineIndex,
 		PipelineTotal:               info.PipelineTotal,
@@ -450,6 +452,7 @@ func procInfoFromDisk(d procInfoDisk) vfs.ProcInfo {
 		ProjectDir:                  d.ProjectDir,
 		ContextWindow:               d.ContextWindow,
 		ComposeNode:                 d.ComposeNode,
+		ComposeFile:                 d.ComposeFile,
 		ComposeDeps:                 d.ComposeDeps,
 		PipelineIndex:               d.PipelineIndex,
 		PipelineTotal:               d.PipelineTotal,

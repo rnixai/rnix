@@ -888,8 +888,8 @@ func TestMatchComposeProcesses_AllRunning(t *testing.T) {
 	}
 
 	procs := []vfs.ProcInfo{
-		{PID: 1, State: types.StateRunning, Intent: "review code"},
-		{PID: 2, State: types.StateRunning, Intent: "analyze quality"},
+		{PID: 1, State: types.StateRunning, Intent: "review code", ComposeNode: "reviewer"},
+		{PID: 2, State: types.StateRunning, Intent: "analyze quality", ComposeNode: "analyst"},
 	}
 
 	running, completed := matchComposeProcesses(procs, spec)
@@ -915,9 +915,9 @@ func TestMatchComposeProcesses_MixedStates(t *testing.T) {
 	}
 
 	procs := []vfs.ProcInfo{
-		{PID: 1, State: types.StateRunning, Intent: "review code"},
-		{PID: 2, State: types.StateZombie, Intent: "analyze quality"},
-		{PID: 3, State: types.StateDead, Intent: "write docs"},
+		{PID: 1, State: types.StateRunning, Intent: "review code", ComposeNode: "reviewer"},
+		{PID: 2, State: types.StateZombie, Intent: "analyze quality", ComposeNode: "analyst"},
+		{PID: 3, State: types.StateDead, Intent: "write docs", ComposeNode: "writer"},
 	}
 
 	running, completed := matchComposeProcesses(procs, spec)
@@ -1370,10 +1370,12 @@ func TestComposeE2E_UpThenDown(t *testing.T) {
 
 	// Add processes to kernel: one Running, one Zombie
 	proc1 := kernel.NewProcess(0, "review code", nil)
+	proc1.ComposeNode = "reviewer"
 	_ = proc1.Start()
 	kern.AddProcess(proc1)
 
 	proc2 := kernel.NewProcess(0, "write docs", nil)
+	proc2.ComposeNode = "writer"
 	_ = proc2.Start()
 	_ = proc2.Terminate(kernel.ExitStatus{Code: 0, Reason: "completed"})
 	kern.AddProcess(proc2)

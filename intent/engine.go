@@ -21,6 +21,9 @@ type ExitStatus struct {
 	Reason string
 	Result string // F4: process's actual output, distinct from Reason (exit reason)
 	Err    error
+	// Permanent marks a failure that a new attempt would only repeat, such as a
+	// reached step or token limit.
+	Permanent bool
 }
 
 // EngineCallbacks provides hooks for engine lifecycle events.

@@ -117,6 +117,7 @@ type SpawnOpts struct {
 
 	// Orchestration metadata (Story 34.7)
 	ComposeNode   string   // compose node name (e.g. "summarizer")
+	ComposeFile   string   // absolute path of the compose file
 	ComposeDeps   []string // upstream dependency node names
 	PipelineIndex int      // 0-based stage index; -1 = not pipeline
 	PipelineTotal int      // total stages; 0 = not pipeline

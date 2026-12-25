@@ -194,11 +194,21 @@ func parseIfBlock(lines []string, ifLineIdx int) (*IfBlock, int, error) {
 func parseCondition(s string) (*Condition, error) {
 	s = strings.TrimSpace(s)
 	parts := strings.Fields(s)
-	if len(parts) != 3 {
+	if len(parts) < 3 {
 		return nil, fmt.Errorf("invalid condition: expected 3 parts, got %d in %q", len(parts), s)
 	}
 
-	left, op, right := parts[0], parts[1], parts[2]
+	left, op := parts[0], parts[1]
+	// The right-hand side may be a quoted string with spaces.
+	right := strings.TrimSpace(strings.TrimSpace(s)[len(left):])
+	right = strings.TrimSpace(strings.TrimPrefix(right, op))
+	if right[0] == '"' || right[0] == '\'' {
+		if _, ok := unquoteWhole(right, right[0]); !ok {
+			return nil, fmt.Errorf("invalid condition: malformed quoted string %s", right)
+		}
+	} else if len(parts) != 3 {
+		return nil, fmt.Errorf("invalid condition: expected 3 parts, got %d in %q (quote a value that contains spaces)", len(parts), s)
+	}
 	if op != "==" && op != "!=" {
 		return nil, fmt.Errorf("invalid operator %q: must be '==' or '!='", op)
 	}

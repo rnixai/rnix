@@ -1675,6 +1675,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	immuneCfg := kernel.DefaultImmuneConfig()
 	checkpointCfg := kernel.DefaultCheckpointConfig()
 	gcCfg := kernel.DefaultGcConfig()
+	intentCfg := defaultIntentLimits()
 	rawCaptureCfg := kernel.DefaultRawCaptureConfig()
 	globalConfigPath := filepath.Join(globalDir, "config.yaml")
 	if _, err := os.Stat(globalConfigPath); err == nil {
@@ -1707,6 +1708,13 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 						} else {
 							fmt.Fprintf(os.Stderr, "[kernel] warn: checkpoint.interval_seconds invalid (%T %v), using default %d\n", v, v, checkpointCfg.IntervalSeconds)
 						}
+					}
+				}
+				if intentRaw, ok := parsed["intent"].(map[string]any); ok {
+					var warnings []string
+					intentCfg, warnings = parseIntentLimits(intentRaw)
+					for _, w := range warnings {
+						fmt.Fprintf(os.Stderr, "[kernel] warn: %s\n", w)
 					}
 				}
 				// Story 42.5 — gc retention policy. Zero / missing values keep
@@ -2226,8 +2234,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			if !slices.Contains(opts.DeniedDevices, "/dev/intent") {
 				opts.DeniedDevices = append(opts.DeniedDevices, "/dev/intent")
 			}
-			opts.MaxTurns = 30
-			opts.MaxTokens = 500_000
+			opts.MaxTurns = intentCfg.MaxSteps
+			opts.MaxTokens = intentCfg.MaxTokens
 			// F4: prepend completed upstream dependency results so sequential
 			// sub-tasks (list → call → write-result) see prior output.
 			spawnIntent := node.Intent
@@ -2242,13 +2250,13 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return intent.ExitStatus{Code: 1, Reason: err.Error()}, err
 			}
-			// A task that suspended itself counts as failed and is retried as a
-			// new process. End this one, or it could be resumed next to the retry.
+			// A task that suspended itself counts as failed. End it: nothing would
+			// use its result if it were resumed.
 			if p, ok := k.GetProcess(pid); ok && p.GetState() == types.StateSuspended {
 				_ = k.KillWithOrigin(pid, types.SIGKILL,
 					kernel.KillAttribution{Origin: types.KillOriginWatchdog, Requester: "intent-reconciler"})
 			}
-			return intent.ExitStatus{Code: es.Code, Reason: es.Reason, Result: es.Result, Err: es.Err}, nil
+			return intent.ExitStatus{Code: es.Code, Reason: es.Reason, Result: es.Result, Err: es.Err, Permanent: exitIsPermanent(es)}, nil
 		},
 		KillFunc: func(pid types.PID) error {
 			return k.KillWithOrigin(pid, types.SIGKILL,
@@ -2256,9 +2264,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		},
 	}
 	reconcilerCfg := intent.DefaultReconcilerConfig()
-	// A CLI provider works through a whole sub-task in one session, which often
-	// takes more than the package default of 5 minutes.
-	reconcilerCfg.DefaultTimeout = 30 * time.Minute
+	reconcilerCfg.DefaultTimeout = intentCfg.Timeout
+	reconcilerCfg.DefaultMaxRetries = intentCfg.MaxAttempts
 	intentMgr := intent.NewManager(intentDecomposer, intentSpawner, reconcilerCfg)
 	srv.SetIntentManager(ipc.NewIntentManagerAdapter(intentMgr))
 

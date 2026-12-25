@@ -722,7 +722,7 @@ func TestE2E_CodeAnalystAgent(t *testing.T) {
 
 	devReg := vfs.NewDeviceRegistry()
 	vfsInst := vfs.NewVFS(devReg)
-	// code-analyst pins provider: deepseek, so spawn opens /dev/llm/deepseek.
+	// code-analyst names no provider, so the one of the spawn request is used.
 	_ = devReg.Register("/dev/llm/deepseek", llm.FileFactory(driver, "/dev/llm/deepseek", ""))
 	// Story 54.5: code-analysis 的 allowed-tools 改语义工具名后，spawn 归一化要经设备
 	// registry 反查工具名→设备根（[Read Write Edit Glob Grep]→/dev/fs、Bash→/dev/shell）。
@@ -743,7 +743,7 @@ func TestE2E_CodeAnalystAgent(t *testing.T) {
 	}
 
 	start := time.Now()
-	pid, err := kern.Spawn("分析 ./kernel/kernel.go", agentInfo, kernel.SpawnOpts{})
+	pid, err := kern.Spawn("分析 ./kernel/kernel.go", agentInfo, kernel.SpawnOpts{Provider: "deepseek", Model: "deepseek-flash"})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}

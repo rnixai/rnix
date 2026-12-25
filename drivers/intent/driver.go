@@ -1,6 +1,7 @@
 package intentdriver
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -279,38 +280,38 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 			tree = latest
 		}
 
-		// F2 (assessment integrity): reconciler.Execute returns nil on ANY
-		// terminal state — including IntentFailed — so a failed tree would
-		// otherwise surface as a *successful* tool result. The caller
-		// (orchestrator) then emits `complete` with exit 0, masking child
-		// failures (the rnix-eval mcp/hello-mcp "fake success"). Reflect the
-		// real terminal state: a failed tree returns a DriverError listing the
-		// failed sub-tasks, marked FailsParent so the kernel routes it through
-		// the orchestrator's failedChildren (a Layer-1 child failure) and
-		// `rnix apply` exits non-zero (spec-exit-code-tool-error-fidelity C8).
-		// intent sub-tasks do NOT flow through kernel ActionSpawn/MarkFailedChild
-		// on their own, so without this explicit signal the orchestration
-		// fake-success guard would silently vanish once the old HasToolError flag
-		// was removed from the exit path.
-		if tree.State == intent.IntentFailed {
-			failed := make([]string, 0, len(tree.Nodes))
-			for _, node := range tree.Nodes {
-				if node.State == intent.IntentFailed {
-					msg := node.Error
-					if msg == "" {
-						msg = "failed"
-					}
-					failed = append(failed, fmt.Sprintf("%s: %s", node.ID, msg))
-				}
-			}
-			sort.Strings(failed)
-			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Code: types.ErrDriver,
-				FailsParent: true,
-				Err:         fmt.Errorf("intent execution failed: %d of %d sub-task(s) failed [%s]", len(failed), len(tree.Nodes), strings.Join(failed, "; "))}
+		if err := f.failedTreeError(tree); err != nil {
+			return nil, err
 		}
 	}
 
 	return tree, nil
+}
+
+// failedTreeError returns an error for a tree that ended in failure, else nil.
+//
+// F2 (assessment integrity): reconciler.Execute returns nil on ANY terminal
+// state, including IntentFailed, so a failed tree would otherwise surface as a
+// *successful* tool result. The caller (orchestrator) then emits `complete` with
+// exit 0, masking child failures (the rnix-eval mcp/hello-mcp "fake success").
+// The error is marked FailsParent so the kernel routes it through the
+// orchestrator's failedChildren (a Layer-1 child failure) and `rnix apply` exits
+// non-zero (spec-exit-code-tool-error-fidelity C8). Intent sub-tasks do NOT flow
+// through kernel ActionSpawn/MarkFailedChild on their own.
+func (f *IntentFile) failedTreeError(tree *intent.IntentTree) error {
+	if tree.State != intent.IntentFailed {
+		return nil
+	}
+	failed := make([]string, 0, len(tree.Nodes))
+	for _, node := range tree.Nodes {
+		if node.State == intent.IntentFailed {
+			failed = append(failed, fmt.Sprintf("%s: %s", node.ID, cmp.Or(node.Error, "failed")))
+		}
+	}
+	sort.Strings(failed)
+	return &types.DriverError{Op: "Write", Device: f.devicePath, Code: types.ErrDriver,
+		FailsParent: true,
+		Err:         fmt.Errorf("intent execution failed: %d of %d sub-task(s) failed [%s]", len(failed), len(tree.Nodes), strings.Join(failed, "; "))}
 }
 
 func (f *IntentFile) handleStatus(data []byte) (*intent.IntentTree, error) {
@@ -362,6 +363,11 @@ func (f *IntentFile) handleExecute(ctx context.Context, data []byte) (any, error
 	ctx = f.withCallerContext(ctx)
 	if err := f.driver.manager.Execute(ctx, intent.IntentID(req.IntentID), intent.ReconcilerCallbacks{}); err != nil {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
+	}
+	if tree, err := f.driver.manager.Status(intent.IntentID(req.IntentID)); err == nil {
+		if err := f.failedTreeError(tree); err != nil {
+			return nil, err
+		}
 	}
 	return map[string]bool{"ok": true}, nil
 }

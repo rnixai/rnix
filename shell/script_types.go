@@ -44,7 +44,7 @@ type Condition struct {
 	VarName  string
 	Property string // "exitcode", "result", or "" for plain variable
 	Operator string // "==" or "!="
-	Value    string
+	Value    string // as written, including quotes; evaluated by conditionValue
 }
 
 // IfBlock holds a parsed if/else/end block with nested statement lists.

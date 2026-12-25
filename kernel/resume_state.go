@@ -90,6 +90,7 @@ func (k *KernelImpl) restoreProcState(proc *Process, info vfs.ProcInfo) {
 		proc.compactTimeoutExplicit = true
 	}
 	proc.ComposeNode = info.ComposeNode
+	proc.ComposeFile = info.ComposeFile
 	proc.ComposeDeps = append([]string(nil), info.ComposeDeps...)
 	proc.PipelineIndex = info.PipelineIndex
 	proc.PipelineTotal = info.PipelineTotal

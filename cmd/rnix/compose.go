@@ -62,6 +62,7 @@ func init() {
 type ipcKernelSpawner struct {
 	socketPath string
 	projectDir string
+	file       string // absolute path of the compose file
 	waitChans  *xsync.SyncMap[types.PID, chan waitResult]
 	results    *xsync.SyncMap[types.PID, string]
 	tokens     *xsync.SyncMap[types.PID, int]
@@ -104,6 +105,8 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 		ProjectDir:      s.projectDir,
 		ComposeNode:     opts.ComposeNode,
 		ComposeDeps:     opts.ComposeDeps,
+		ComposeFile:     s.file,
+		SystemPrompt:    opts.SystemPrompt,
 	}
 	if agent != nil {
 		req.Agent = agent.Manifest.Name
@@ -248,6 +251,7 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 
 	// 4. Create IPC KernelSpawner adapter
 	spawner := newIPCKernelSpawner(socketPath, cmp.Or(projectDir, cwd))
+	spawner.file = newComposeScope(flagComposeFile).file
 
 	// 5. Create AgentLoaderFunc (local loading)
 	globalDir, _ := config.GlobalDir()
@@ -384,19 +388,15 @@ func renderComposeJSON(r *ui.Renderer, results []compose.ScheduleResult, execErr
 	ui.RenderComposeSummaryJSON(r, results, tokenMap)
 }
 
-// matchComposeProcesses filters processes that match a compose spec's agent intents.
+// matchComposeProcesses splits the processes that run nodes of a compose spec into
+// those that can still be stopped, suspended ones included, and those that ended.
+// procs must be limited to the compose file, see composeScope.
 func matchComposeProcesses(procs []vfs.ProcInfo, spec *compose.ComposeSpec) (running []vfs.ProcInfo, completed []vfs.ProcInfo) {
-	// Build a set of intents from the compose spec
-	intentSet := make(map[string]bool)
-	for _, agent := range spec.Agents {
-		intentSet[agent.Intent] = true
-	}
-
 	for _, p := range procs {
-		if !intentSet[p.Intent] {
+		if _, ok := spec.Agents[p.ComposeNode]; !ok {
 			continue
 		}
-		if p.State == types.StateRunning || p.State == types.StateCreated {
+		if p.State != types.StateZombie && p.State != types.StateDead {
 			running = append(running, p)
 		} else {
 			completed = append(completed, p)
@@ -444,7 +444,7 @@ func runComposeDown(cmd *cobra.Command, args []string) error {
 	}
 
 	// 4. Match compose processes
-	running, completed := matchComposeProcesses(procs, spec)
+	running, completed := matchComposeProcesses(newComposeScope(flagComposeDownFile).only(procs), spec)
 
 	// 5. No matching processes
 	if len(running) == 0 && len(completed) == 0 {

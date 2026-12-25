@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -120,18 +122,19 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// 5. Find latest Dead/Zombie process for this compose node
-	target, ok := findResumableComposeProc(procs, flagComposeResumeNode)
+	// 5. Find the latest suspended or ended process for this compose node
+	scope := newComposeScope(flagComposeResumeFile)
+	target, ok := findResumableComposeProc(scope.only(procs), flagComposeResumeNode)
 	if !ok {
 		outputError(renderer, mode, "compose-resume",
 			fmt.Sprintf("ErrNotFound: no resumable process for compose node %q", flagComposeResumeNode),
-			"no Dead or Zombie history found for the named compose node",
+			"no suspended or finished run of this node from this compose file",
 			"rnix ps --uuid  to see processes with UUIDs")
 		exitCode = 1
 		return nil
 	}
 
-	// 6. Idempotent: latest target is Zombie + ExitReason empty (success). AC#5.
+	// 6. Idempotent: the latest target succeeded. AC#5.
 	if isComposeProcIdempotent(target) {
 		if mode == ui.ModeJSON {
 			payload := map[string]any{
@@ -197,6 +200,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	spawner := newIPCKernelSpawner(ipc.SocketPath(), workDir)
+	spawner.file = scope.file
 	spawner.interrupt.Track(resumeResp.PID)
 	defer watchInterrupts(func() {
 		if mode != ui.ModeJSON && mode != ui.ModeQuiet {
@@ -216,10 +220,10 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		exitCode = 1
 		return nil
 	}
-	if resumed.ExitReason != "" {
+	if !composeProcSucceeded(resumed) {
 		// Resumed process itself failed — skip downstream, return failure.
 		outputError(renderer, mode, "compose-resume",
-			fmt.Sprintf("resumed process exited with reason: %s", resumed.ExitReason),
+			fmt.Sprintf("resumed process ended with exit code %d: %s", resumed.ExitCode, resumed.ExitReason),
 			fmt.Sprintf("node %s failed during resume", flagComposeResumeNode),
 			"rnix proc  to inspect the failure")
 		exitCode = 1
@@ -234,7 +238,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		exitCode = 1
 		return nil
 	}
-	upstream, err := buildHistoricalUpstream(spec, procs, flagComposeResumeNode)
+	upstream, err := buildHistoricalUpstream(spec, scope.only(procs), flagComposeResumeNode)
 	if err != nil {
 		outputError(renderer, mode, "compose-resume", err.Error(),
 			"upstream history incomplete",
@@ -351,6 +355,7 @@ func waitResumedExit(ctx context.Context, client *ipc.Client, uuid string, timeo
 	}
 	progressTicker := time.NewTicker(composeResumeProgressInterval)
 	defer progressTicker.Stop()
+	suspendedPolls := 0
 	pollTimer := time.NewTimer(0) // fire immediately on first iteration
 	defer pollTimer.Stop()
 
@@ -374,6 +379,14 @@ func waitResumedExit(ctx context.Context, client *ipc.Client, uuid string, timeo
 			for _, p := range procs {
 				if p.UUID == uuid && (p.State == types.StateDead || p.State == types.StateZombie) {
 					return p, nil
+				}
+				// A user's pause ends with a resume; any other suspension (budget,
+				// quota, loop) would keep this command waiting forever. Several polls,
+				// so that the state from before the resume is not taken for it.
+				if p.UUID == uuid && p.State == types.StateSuspended && !strings.HasPrefix(p.SuspendReason, "user_") {
+					if suspendedPolls++; suspendedPolls >= 5 {
+						return vfs.ProcInfo{}, fmt.Errorf("resumed process %s suspended itself: %s", uuid, p.SuspendReason)
+					}
 				}
 			}
 			if timeout > 0 && time.Now().After(deadline) {
@@ -399,7 +412,7 @@ func validateComposeNodeInSpec(spec *compose.ComposeSpec, nodeName string) error
 	return nil
 }
 
-// findResumableComposeProc scans procs for the most recent Dead or Zombie
+// findResumableComposeProc scans procs for the most recent suspended or ended
 // process whose ComposeNode == nodeName, returning it and true. If none match,
 // it returns the zero ProcInfo and false (CLI maps to ErrNotFound, exit 1 —
 // AC#4).
@@ -409,7 +422,7 @@ func findResumableComposeProc(procs []vfs.ProcInfo, nodeName string) (vfs.ProcIn
 		if p.ComposeNode != nodeName {
 			continue
 		}
-		if p.State != types.StateDead && p.State != types.StateZombie {
+		if p.State != types.StateDead && p.State != types.StateZombie && p.State != types.StateSuspended {
 			continue
 		}
 		candidates = append(candidates, p)
@@ -424,14 +437,14 @@ func findResumableComposeProc(procs []vfs.ProcInfo, nodeName string) (vfs.ProcIn
 }
 
 // isComposeProcIdempotent reports whether a proc is a "nothing to resume"
-// success case — Zombie state with an empty ExitReason. AC#5.
+// success case. AC#5.
 func isComposeProcIdempotent(p vfs.ProcInfo) bool {
-	return p.State == types.StateZombie && p.ExitReason == ""
+	return composeProcSucceeded(p)
 }
 
 // buildHistoricalUpstream constructs a map[string]HistoricalNodeResult for the
 // resumed node's transitive upstream dependencies, sourcing from procs. Keys
-// are compose node names; values are the latest successful Zombie proc's
+// are compose node names; values are the latest successful proc's
 // persisted Result/TokensUsed/PID.
 //
 // Returns an error if any required upstream has no successful run (AC#6).
@@ -442,20 +455,35 @@ func buildHistoricalUpstream(spec *compose.ComposeSpec, procs []vfs.ProcInfo, re
 	}
 	required := compose.TransitiveUpstream(dag, resumedNode)
 
-	out := make(map[string]compose.HistoricalNodeResult, len(required))
-	for name := range required {
+	// Nodes downstream may also depend on other branches. Their results are taken
+	// when there are any; the engine skips a node that lacks one.
+	wanted := maps.Clone(required)
+	downstream := downstreamComposeNodes(spec, resumedNode)
+	for _, node := range downstream {
+		for dep := range compose.TransitiveUpstream(dag, node) {
+			if dep != resumedNode && !slices.Contains(downstream, dep) {
+				wanted[dep] = true
+			}
+		}
+	}
+
+	out := make(map[string]compose.HistoricalNodeResult, len(wanted))
+	for name := range wanted {
 		var best *vfs.ProcInfo
 		for i := range procs {
 			p := procs[i]
 			if p.ComposeNode != name {
 				continue
 			}
-			if p.State != types.StateZombie || p.ExitReason != "" {
+			if !composeProcSucceeded(p) {
 				continue
 			}
 			if best == nil || p.CreatedAt.After(best.CreatedAt) {
 				best = &procs[i]
 			}
+		}
+		if best == nil && !required[name] {
+			continue
 		}
 		if best == nil {
 			return nil, fmt.Errorf("ErrInvalid: upstream node %q has no successful run, cannot resume from %q", name, resumedNode)

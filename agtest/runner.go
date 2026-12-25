@@ -2,6 +2,7 @@ package agtest
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -141,6 +142,14 @@ func (r *Runner) runCase(ctx context.Context, tc *TestCaseSpec) CaseResult {
 	if execResult.Error != "" {
 		cr.Status = StatusError
 		cr.Error = execResult.Error
+		return cr
+	}
+
+	// Without an assertion that needs something to happen, an agent that failed at
+	// once would pass.
+	if tc.Assert != nil && !tc.Assert.requiresPresence() && execResult.ExitCode != 0 {
+		cr.Status = StatusError
+		cr.Error = fmt.Sprintf("non-zero exit code %d", execResult.ExitCode)
 		return cr
 	}
 

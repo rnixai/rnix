@@ -146,7 +146,7 @@ func TestReconciler_Execute_RetryExhausted(t *testing.T) {
 	}
 }
 
-// --- AC#5: Timeout triggers retry ---
+// --- AC#5: a timeout is final, a new attempt would start from scratch ---
 
 func TestReconciler_Execute_Timeout(t *testing.T) {
 	tree := &IntentTree{
@@ -160,7 +160,7 @@ func TestReconciler_Execute_Timeout(t *testing.T) {
 	}
 
 	spawner := newMockIntentSpawner()
-	// PID 1: times out (delay > node timeout); PID 2: succeeds immediately
+	// PID 1: times out (delay > node timeout); PID 2 would succeed immediately
 	spawner.results[types.PID(1)] = mockIntentExecResult{delay: 5 * time.Second}
 
 	var mu sync.Mutex
@@ -184,8 +184,8 @@ func TestReconciler_Execute_Timeout(t *testing.T) {
 	}
 
 	node := tree.Nodes["slow"]
-	if node.State != IntentCompleted {
-		t.Fatalf("expected node completed after timeout+retry, got %q", node.State)
+	if node.State != IntentFailed || node.PID != 1 {
+		t.Fatalf("node = %q with PID %d, want failed after its only attempt", node.State, node.PID)
 	}
 
 	mu.Lock()

@@ -25,6 +25,7 @@ func NewSkillLoader(searchDirs []string) *SkillLoader {
 // When extractBody is false, body string construction is skipped (used by LoadMetadata for efficiency).
 func parseSKILLMD(content string, extractBody bool) (frontmatter string, body string, err error) {
 	const sep = "---"
+	content = strings.TrimPrefix(content, "\xef\xbb\xbf") // byte order mark
 	lines := strings.Split(content, "\n")
 
 	if len(lines) == 0 || strings.TrimSpace(lines[0]) != sep {

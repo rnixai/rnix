@@ -20,6 +20,10 @@ type ScriptResult struct {
 	LastExitCode int
 	TotalTokens  int
 	Elapsed      time.Duration
+
+	// parallelExit is the first failure of a `parallel` task whose result is not
+	// assigned. The script goes on after it, but does not end with success.
+	parallelExit int
 }
 
 // SuspendController bridges the shell-side executor to the kernel's Suspend
@@ -203,7 +207,7 @@ func (e *ScriptExecutor) Execute(ctx context.Context, script *Script) (*ScriptRe
 
 	e.functions = script.Functions
 
-	err := e.executeBlock(ctx, script.Statements, result, &stageNum, totalStages)
+	_, err := e.executeBlock(ctx, script.Statements, result, &stageNum, totalStages)
 	result.Elapsed = time.Since(start)
 
 	if exitErr, ok := errors.AsType[*ErrScriptExit](err); ok {
@@ -215,6 +219,9 @@ func (e *ScriptExecutor) Execute(ctx context.Context, script *Script) (*ScriptRe
 	}
 	if err != nil {
 		return nil, err
+	}
+	if result.LastExitCode == 0 {
+		result.LastExitCode = result.parallelExit
 	}
 	return result, nil
 }
@@ -265,8 +272,10 @@ func conditionString(cond *Condition) string {
 	return sb.String()
 }
 
+// executeBlock runs stmts in order. stopped reports that a statement failed and
+// ends the script; every enclosing block has to pass it on.
 func (e *ScriptExecutor) executeBlock(ctx context.Context, stmts []Statement,
-	result *ScriptResult, stageNum *int, totalStages int) error {
+	result *ScriptResult, stageNum *int, totalStages int) (stopped bool, err error) {
 
 	for _, stmt := range stmts {
 		// Story 44.2: park at the statement boundary if a SIGPAUSE-driven
@@ -274,7 +283,7 @@ func (e *ScriptExecutor) executeBlock(ctx context.Context, stmts []Statement,
 		// suspend anchor lands at the not-yet-run statement and resume picks
 		// up exactly here (no skip, no replay).
 		if err := e.waitIfSuspended(ctx, string(stmt.Kind), stmt.Line); err != nil {
-			return err
+			return false, err
 		}
 		// Story 43.2 (OBS-1): emit Begin BEFORE the ctx.Err() check so a
 		// statement that we are about to skip due to cancellation still
@@ -293,7 +302,7 @@ func (e *ScriptExecutor) executeBlock(ctx context.Context, stmts []Statement,
 					"error":     err.Error(),
 				})
 			}
-			return err
+			return false, err
 		}
 
 		stop, stmtExitCode, stmtErr := e.executeStatement(ctx, stmt, result, stageNum, totalStages)
@@ -327,13 +336,13 @@ func (e *ScriptExecutor) executeBlock(ctx context.Context, stmts []Statement,
 		}
 
 		if stmtErr != nil {
-			return stmtErr
+			return false, stmtErr
 		}
 		if stop {
-			return nil
+			return true, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // isFlowControl reports whether err is a script flow-control sentinel
@@ -642,13 +651,10 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 			branch = stmt.If.Else
 		}
 		if len(branch) > 0 {
-			if blockErr := e.executeBlock(ctx, branch, result, stageNum, totalStages); blockErr != nil {
-				return false, 0, blockErr
-			}
-			if result.LastExitCode != 0 {
-				// Wrapper: do NOT propagate child exit to our own End event
-				// (the child's own End already carried it). Just request stop.
-				return true, 0, nil
+			// Wrapper: do NOT propagate child exit to our own End event
+			// (the child's own End already carried it). Just request stop.
+			if stopped, blockErr := e.executeBlock(ctx, branch, result, stageNum, totalStages); stopped || blockErr != nil {
+				return stopped, 0, blockErr
 			}
 		}
 
@@ -670,12 +676,9 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 				return false, 0, ctxErr
 			}
 			e.env.Set(stmt.For.VarName, e.env.Expand(item))
-			if blockErr := e.executeBlock(ctx, stmt.For.Body, result, stageNum, totalStages); blockErr != nil {
+			if stopped, blockErr := e.executeBlock(ctx, stmt.For.Body, result, stageNum, totalStages); stopped || blockErr != nil {
 				e.env.Delete(stmt.For.VarName)
-				return false, 0, blockErr
-			}
-			if result.LastExitCode != 0 {
-				break
+				return stopped, 0, blockErr
 			}
 		}
 		e.env.Delete(stmt.For.VarName)
@@ -722,11 +725,8 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 					"condition": conditionString(&stmt.While.Condition),
 				})
 			}
-			if blockErr := e.executeBlock(ctx, stmt.While.Body, result, stageNum, totalStages); blockErr != nil {
-				return false, 0, blockErr
-			}
-			if result.LastExitCode != 0 {
-				break
+			if stopped, blockErr := e.executeBlock(ctx, stmt.While.Body, result, stageNum, totalStages); stopped || blockErr != nil {
+				return stopped, 0, blockErr
 			}
 			if iterations >= MaxLoopIterations {
 				return false, 0, fmt.Errorf("while loop exceeded maximum iterations (%d), possible infinite loop", MaxLoopIterations)
@@ -788,7 +788,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 		}
 
 		e.callDepth++
-		fnErr := e.executeBlock(ctx, fnDef.Body, result, stageNum, totalStages)
+		stopped, fnErr := e.executeBlock(ctx, fnDef.Body, result, stageNum, totalStages)
 		e.callDepth--
 
 		for paramName, entry := range saved {
@@ -804,8 +804,8 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 			returnValue = returnErr.Value
 			fnErr = nil
 		}
-		if fnErr != nil {
-			return false, 0, fnErr
+		if stopped || fnErr != nil {
+			return stopped, 0, fnErr
 		}
 		if stmt.Assign != "" {
 			e.env.Set(stmt.Assign, returnValue)
@@ -819,17 +819,17 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 		return false, 0, &ErrFnReturn{Value: value}
 
 	case StmtSource:
-		if srcErr := e.executeSource(ctx, stmt, result, stageNum, totalStages); srcErr != nil {
-			return false, 0, srcErr
+		if stopped, srcErr := e.executeSource(ctx, stmt, result, stageNum, totalStages); stopped || srcErr != nil {
+			return stopped, 0, srcErr
 		}
 	}
 	return false, stmtExitCode, nil
 }
 
-func (e *ScriptExecutor) executeSource(ctx context.Context, stmt Statement, result *ScriptResult, stageNum *int, totalStages int) error {
+func (e *ScriptExecutor) executeSource(ctx context.Context, stmt Statement, result *ScriptResult, stageNum *int, totalStages int) (stopped bool, err error) {
 	expandedPath, err := e.env.ExpandStrict(stmt.Source.Path)
 	if err != nil {
-		return fmt.Errorf("line %d: source: %w", stmt.Line, err)
+		return false, fmt.Errorf("line %d: source: %w", stmt.Line, err)
 	}
 
 	// Resolve relative paths based on scriptDir
@@ -842,24 +842,24 @@ func (e *ScriptExecutor) executeSource(ctx context.Context, stmt Statement, resu
 	}
 	absPath, err := filepath.Abs(expandedPath)
 	if err != nil {
-		return fmt.Errorf("line %d: source %q: %w", stmt.Line, expandedPath, err)
+		return false, fmt.Errorf("line %d: source %q: %w", stmt.Line, expandedPath, err)
 	}
 
 	// Circular reference detection
 	if e.sourceStack[absPath] {
-		return fmt.Errorf("line %d: source %q: circular reference detected", stmt.Line, stmt.Source.Path)
+		return false, fmt.Errorf("line %d: source %q: circular reference detected", stmt.Line, stmt.Source.Path)
 	}
 
 	content, err := e.fileReader.ReadFile(absPath)
 	if err != nil {
-		return fmt.Errorf("line %d: source %q: %w", stmt.Line, stmt.Source.Path, err)
+		return false, fmt.Errorf("line %d: source %q: %w", stmt.Line, stmt.Source.Path, err)
 	}
 
 	content = stripShebang(content)
 
 	sourcedScript, err := ParseScript(content)
 	if err != nil {
-		return fmt.Errorf("line %d: source %q: %w", stmt.Line, stmt.Source.Path, err)
+		return false, fmt.Errorf("line %d: source %q: %w", stmt.Line, stmt.Source.Path, err)
 	}
 
 	// Register sourced script's functions into current function table
@@ -870,13 +870,13 @@ func (e *ScriptExecutor) executeSource(ctx context.Context, stmt Statement, resu
 	prevDir := e.scriptDir
 	e.scriptDir = filepath.Dir(absPath)
 
-	err = e.executeBlock(ctx, sourcedScript.Statements, result, stageNum, totalStages)
+	stopped, err = e.executeBlock(ctx, sourcedScript.Statements, result, stageNum, totalStages)
 
 	// Restore scriptDir and pop source stack
 	e.scriptDir = prevDir
 	delete(e.sourceStack, absPath)
 
-	return err
+	return stopped, err
 }
 
 func (e *ScriptExecutor) executeBuiltin(ctx context.Context, stmt *BuiltinStmt, result *ScriptResult) error {
@@ -1100,7 +1100,9 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 		}
 		result.TotalTokens += pr.tokens
 		result.LastResult = pr.result
-		result.LastExitCode = pr.exitCode
+		if pr.exitCode != 0 && tasks[i].stmt.Assign == "" && result.parallelExit == 0 {
+			result.parallelExit = pr.exitCode
+		}
 		*stageNum++
 		if e.OnStageStart != nil {
 			intent := tasks[i].expandedIntent
@@ -1119,6 +1121,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 		}
 	}
 
+	result.LastExitCode = 0 // failures are in parallelExit
 	return firstErr
 }
 
@@ -1231,11 +1234,47 @@ func (e *ScriptExecutor) evalConditionWithLeft(cond *Condition) (string, bool, e
 		}
 	}
 
+	right := e.conditionValue(cond.Value)
 	switch cond.Operator {
 	case "==":
-		return left, left == cond.Value, nil
+		return left, left == right, nil
 	case "!=":
-		return left, left != cond.Value, nil
+		return left, left != right, nil
 	}
 	return left, false, fmt.Errorf("unknown operator: %q", cond.Operator)
+}
+
+// conditionValue evaluates the right-hand side of a condition: '...' is literal,
+// variables are expanded in "..." and in a bare word, where $NAME.result and
+// $NAME.exitcode also work as on the left.
+func (e *ScriptExecutor) conditionValue(raw string) string {
+	if inner, ok := unquoteWhole(raw, '\''); ok {
+		return inner
+	}
+	if inner, ok := unquoteWhole(raw, '"'); ok {
+		return e.env.Expand(inner)
+	}
+	if ref, ok := strings.CutPrefix(raw, "$"); ok {
+		if name, property, ok := strings.Cut(ref, "."); ok {
+			if capture, ok := e.captures[name]; ok {
+				switch property {
+				case "exitcode":
+					return strconv.Itoa(capture.ExitCode)
+				case "result":
+					return capture.Result
+				}
+			} else if m, ok := e.env.GetMap(name); ok {
+				return m[property]
+			}
+		}
+	}
+	return e.env.Expand(raw)
+}
+
+// unquoteWhole strips a pair of quote characters that encloses all of s.
+func unquoteWhole(s string, quote byte) (string, bool) {
+	if len(s) < 2 || s[0] != quote || s[len(s)-1] != quote || strings.IndexByte(s[1:len(s)-1], quote) >= 0 {
+		return s, false
+	}
+	return s[1 : len(s)-1], true
 }

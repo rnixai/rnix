@@ -459,6 +459,8 @@ rnix skill list
 
 写入 `.agents/skills/` 的 SKILL.md 应只使用 [agentskills.io specification](https://agentskills.io/specification.md) 定义的标准字段（`name`、`description`、`allowed-tools` 等），避免 rnix-only 扩展字段。
 
+`allowed-tools` 可以写成空格或逗号分隔的字符串，也可以写成 YAML 列表；`metadata` 允许嵌套值（rnix 不使用它）。
+
 **`allowed-tools` 的值是语义工具名，不是设备路径。** frontmatter 的 `allowed-tools` 列出 LLM 实际看到的工具名（`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`、`IntentDecompose` 等），用于能力声明与**工具级**权限执行（agent 多 skill 先 union + 去重；spawn / specialize 时把声明的工具名归一化为进程的 `AllowedTools`〔权威判定〕+ `AllowedDevices`〔设备根路由〕；父进程传入继承约束时在设备根层取交集）。[`skills/manager.go`](../skills/manager.go) 的 `validateFrontmatter` 校验每个值是已知工具名**或**设备路径（兼容期仍接受 `/dev/` 前缀的旧式声明），enforcement 按工具名判定——`allowed-tools: Read` 只放行 `Read`，不放行同设备的 `Write`。这一方向由 [Architecture Decision 45](../_bmad-output/planning-artifacts/architecture/core-architectural-decisions.md#decision-45-设备路径纯内部化--应用层统一语义工具名decision-44-部分-superseded) 固化（部分推翻 Decision 44 的应用层露出）：设备路径已**内化为内核实现**——内核在 spawn / specialize 处归一化工具名↔设备根，应用层（skill frontmatter、agent instructions、prompt、docs）一律用语义工具名。
 
 **工具授权的两个并列基线声明层（skill `allowed-tools` 与 agent `tools`）。** 自 [Architecture Decision 46](../_bmad-output/planning-artifacts/architecture/core-architectural-decisions.md#decision-46-agentyaml-tools-字段--agent-级工具直接声明层修订-decision-45-前提)（Story 58.1）起，工具授权不再是「**仅** skill `allowed-tools` 是唯一权威」：`agent.yaml` 顶层新增 `tools` 字段，作为与 skill `allowed-tools` **并列**的第二个基线声明层。agent 可直接在 `tools` 写下需要的工具，不必为「挂一个工具」去改所引用的 skill 或新建一个空 skill；skill 因此回归为纯粹的「可移植能力包」。两层取**并集**构成进程的基线工具集（`agent.tools ∪ Σ skill.allowed-tools`，去重 + sort），随后**共用同一条** `normalizeDeclaredAllowedTools` 归一化管线 + 工具级 enforcement + 父约束交集收窄（零旁路，Decision 45 的三项核心机制——PascalCase 词表、设备路径从应用层剔除、工具级 enforcement——全部继承不变）。`tools` 字段语义：

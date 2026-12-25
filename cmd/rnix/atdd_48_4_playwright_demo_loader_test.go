@@ -82,12 +82,8 @@ func TestATDD_48_4_006_PlaywrightDemoAgent_ManifestParses(t *testing.T) {
 	if strings.TrimSpace(manifest.Description) == "" {
 		t.Error("Description must be non-empty")
 	}
-	if manifest.Models.Provider != "deepseek" {
-		t.Errorf("Models.Provider=%q, want %q (与 code-analyst 一致)",
-			manifest.Models.Provider, "deepseek")
-	}
-	if manifest.Models.Preferred == "" {
-		t.Error("Models.Preferred required (建议 deepseek-v4-flash)")
+	if m := manifest.Models; m.Provider != "" || m.Preferred != "" || m.Fallback != "" {
+		t.Errorf("Models=%+v, want none (跟随默认 provider)", m)
 	}
 
 	// MCP 字段 = ["playwright"] (大小写敏感,key 必须与 mcp.yaml 中 server name 匹配)

@@ -64,6 +64,8 @@ type SpawnRequest struct {
 	ProjectDir       string   `json:"project_dir,omitempty"`
 	RnixEnv          string   `json:"rnix_env,omitempty"`
 	ComposeNode      string   `json:"compose_node,omitempty"`
+	ComposeFile      string   `json:"compose_file,omitempty"`
+	SystemPrompt     string   `json:"system_prompt,omitempty"`
 	ComposeDeps      []string `json:"compose_deps,omitempty"`
 	PipelineIndex    int      `json:"pipeline_index"`
 	PipelineTotal    int      `json:"pipeline_total"`

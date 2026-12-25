@@ -42,6 +42,14 @@ type AssertConfig struct {
 	Quality  *QualityAssert `yaml:"quality,omitempty"`
 }
 
+// requiresPresence reports whether some assertion can only be met by an agent
+// that did something, as opposed to "does not contain" and "did not call".
+func (ac *AssertConfig) requiresPresence() bool {
+	return ac.Quality != nil ||
+		ac.Output != nil && len(ac.Output.Contains) > 0 ||
+		ac.Syscalls != nil && len(ac.Syscalls.Includes) > 0
+}
+
 // OutputAssert checks the agent's final text output.
 type OutputAssert struct {
 	Contains    []string `yaml:"contains,omitempty"`

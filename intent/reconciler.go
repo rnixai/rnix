@@ -53,12 +53,14 @@ type reconcileEvent struct {
 	evType reconcileEventType
 	result string
 	errMsg string
+	final  bool // do not try again
 }
 
 // Reconciler is an event-driven failure-retry orchestrator for an IntentTree.
 // It advances the tree on node completed/failed/timeout events: failures and
-// timeouts are recorded as drift items and retried, and a node whose retries are
-// exhausted cascades failure to its dependents. It is NOT a periodic
+// timeouts are recorded as drift items. Failures are retried, except for those a
+// new attempt would only repeat (timeouts, reached limits). A node that is not
+// retried any more cascades failure to its dependents. It is NOT a periodic
 // desired-state reconciliation loop — there is no ticker and no expected-state
 // comparison; "drift" here denotes a recorded node failure/timeout event.
 type Reconciler struct {
@@ -110,7 +112,7 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 	r.mu.Lock()
 	r.active += r.spawnRunnable(ctx)
 	if r.active == 0 {
-		r.tree.State = IntentCompleted
+		r.finalizeTreeState() // a tree that failed before stays failed
 		r.mu.Unlock()
 		return nil
 	}
@@ -177,14 +179,14 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 				}
 
 				node.IncrRetry()
-			if node.CanRetry() {
-				if r.callbacks.OnNodeRetry != nil {
-					r.callbacks.OnNodeRetry(ev.nodeID, node.RetryCount, node.MaxRetries)
-				}
-				node.State = IntentRetrying
-				node.Error = ""
-				node.PID = 0
-				node.Result = ""
+				if !ev.final && node.CanRetry() {
+					if r.callbacks.OnNodeRetry != nil {
+						r.callbacks.OnNodeRetry(ev.nodeID, node.RetryCount, node.MaxRetries)
+					}
+					node.State = IntentRetrying
+					node.Error = ""
+					node.PID = 0
+					node.Result = ""
 					r.tree.ClearDrift(ev.nodeID)
 					r.active += r.spawnRunnable(ctx)
 				} else {
@@ -308,7 +310,7 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNod
 	case <-nodeCtx.Done():
 		_ = r.spawner.Kill(pid)
 		if ctx.Err() == nil {
-			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeTimeout, errMsg: fmt.Sprintf("node timeout after %v", timeout)}
+			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeTimeout, errMsg: fmt.Sprintf("node timeout after %v", timeout), final: true}
 		} else {
 			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: "context cancelled"}
 		}
@@ -319,7 +321,7 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNod
 			if wr.err != nil {
 				errMsg = wr.err.Error()
 			}
-			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: errMsg}
+			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: errMsg, final: wr.status.Permanent}
 			return
 		}
 		// F4: prefer the child's real output (Result) over the exit reason, so a

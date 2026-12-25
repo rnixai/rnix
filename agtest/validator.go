@@ -188,6 +188,13 @@ func extractTestItems(node ast.Node) []map[string]int {
 
 func validateAssertConfig(ac *AssertConfig, prefix string, lm *lineMap, idx int) ValidationErrors {
 	var errs ValidationErrors
+	if ac.Output == nil && ac.Syscalls == nil && ac.Quality == nil {
+		errs = append(errs, ValidationError{
+			Field:   prefix + "assert",
+			Message: "needs at least one of output, syscalls, quality",
+			Line:    lm.lookupTest(idx, "assert"),
+		})
+	}
 	if ac.Output != nil && len(ac.Output.Contains) == 0 && len(ac.Output.NotContains) == 0 {
 		errs = append(errs, ValidationError{
 			Field:   prefix + "assert.output",

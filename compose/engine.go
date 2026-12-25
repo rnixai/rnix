@@ -284,6 +284,10 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 	}
 }
 
+// maxUpstreamRunes caps the output of one upstream agent, which stays in the
+// system prompt of every request.
+const maxUpstreamRunes = 20000
+
 // buildUpstreamPrompt constructs the system prompt prefix containing upstream agent outputs.
 func (e *Engine) buildUpstreamPrompt(name string, pids *xsync.SyncMap[string, types.PID]) string {
 	node := e.dag.Nodes[name]
@@ -300,6 +304,9 @@ func (e *Engine) buildUpstreamPrompt(name string, pids *xsync.SyncMap[string, ty
 		output, ok := e.kernel.GetProcessResult(pid)
 		if !ok || output == "" {
 			continue
+		}
+		if r := []rune(output); len(r) > maxUpstreamRunes {
+			output = string(r[:maxUpstreamRunes]) + "\n…(truncated)"
 		}
 		parts = append(parts, fmt.Sprintf("### %s output:\n%s", dep, output))
 	}
@@ -337,6 +344,8 @@ func (e *Engine) ExecuteFromNode(
 		return nil, err
 	}
 
+	allLayers := slices.Clone(layers)
+
 	resumedLayerIdx := -1
 	for i, layer := range layers {
 		if slices.Contains(layer, resumedNode) {
@@ -365,10 +374,21 @@ func (e *Engine) ExecuteFromNode(
 
 	seeder, _ := e.kernel.(HistoricalSeeder)
 
-	// Seed upstream historical results in topological order so allResults stays
-	// deterministic when the seeded entries are emitted at the head.
-	for layerIdx := 0; layerIdx < resumedLayerIdx; layerIdx++ {
-		for _, name := range layers[layerIdx] {
+	// Only what depends on the resumed node is left to run.
+	for i := resumedLayerIdx + 1; i < len(layers); i++ {
+		layers[i] = slices.DeleteFunc(slices.Clone(layers[i]), func(name string) bool {
+			return !transitiveUpstream(e.dag, name)[resumedNode]
+		})
+	}
+
+	// Seed historical results in topological order so allResults stays
+	// deterministic when the seeded entries are emitted at the head. They include
+	// other branches that a downstream node needs.
+	for _, layer := range allLayers {
+		for _, name := range layer {
+			if name == resumedNode {
+				continue
+			}
 			h, ok := upstreamResults[name]
 			if !ok {
 				continue
@@ -518,19 +538,21 @@ func (e *Engine) runLayers(
 
 			// Check if upstream dependencies all succeeded
 			node := e.dag.Nodes[name]
-			allDepsOK := true
+			var depErr error
 			for _, dep := range node.DependsOn {
-				if r, ok := resultMap[dep]; ok && r.Err != nil {
-					allDepsOK = false
+				if r, ok := resultMap[dep]; !ok {
+					// Another branch that never succeeded, see ExecuteFromNode.
+					depErr = fmt.Errorf("upstream node %q has no successful run, resume it as well", dep)
+				} else if r.Err != nil {
+					depErr = fmt.Errorf("upstream dependency failed")
+				}
+				if depErr != nil {
 					break
 				}
 			}
 
-			if !allDepsOK {
-				layerResults[i] = &ScheduleResult{
-					Name: name,
-					Err:  fmt.Errorf("upstream dependency failed"),
-				}
+			if depErr != nil {
+				layerResults[i] = &ScheduleResult{Name: name, Err: depErr}
 				continue
 			}
 
