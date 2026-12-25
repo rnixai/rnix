@@ -151,6 +151,10 @@ func TestATDD_71_4_AC2_FailureKindCancelled(t *testing.T) {
 	if kind := ev.Args["failure_kind"]; kind != "cancelled" {
 		t.Errorf("failure_kind = %v, want cancelled", kind)
 	}
+	// A pause is no evidence against compaction, so it must not switch it off.
+	if proc.GetCompactLatched() {
+		t.Error("a cancelled compaction set the latch")
+	}
 }
 
 // TestATDD_71_4_AC2_FailureKindOther_FakeTimeout pins §11's guard: the

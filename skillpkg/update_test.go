@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/rnixai/rnix/skills"
@@ -239,6 +240,26 @@ func TestInstaller_UpdateAll_MultipleSkills(t *testing.T) {
 	}
 	if !foundUpToDate {
 		t.Error("expected skill-b to have Updated=false (already up to date)")
+	}
+}
+
+// A skill that cannot be updated is reported, and the others are still updated.
+func TestInstaller_UpdateAll_ReportsFailures(t *testing.T) {
+	dir := t.TempDir()
+	loader := skills.NewSkillLoader([]string{dir})
+	for _, name := range []string{"skill-a", "skill-b"} {
+		srv, _, _ := setupMockRegistry(t, name)
+		if _, err := newSingleScopeInstaller(NewRegistryClient(srv.URL, srv.Client()), loader, dir).Install(name, InstallOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, _, _ := setupMockRegistry(t, "skill-b") // knows nothing about skill-a
+	results, err := newSingleScopeInstaller(NewRegistryClient(srv.URL, srv.Client()), loader, dir).UpdateAll(UpdateOpts{})
+	if err == nil || !strings.Contains(err.Error(), "skill-a") {
+		t.Errorf("err = %v, want one that names skill-a", err)
+	}
+	if len(results) != 1 || results[0].Name != "skill-b" {
+		t.Errorf("results = %+v, want skill-b", results)
 	}
 }
 

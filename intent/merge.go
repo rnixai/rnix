@@ -3,8 +3,6 @@ package intent
 import (
 	"fmt"
 	"sort"
-
-	"github.com/rnixai/rnix/internal/types"
 )
 
 // MergeResult describes the outcome of an incremental merge operation.
@@ -23,24 +21,13 @@ type MergeResult struct {
 //
 // After merging, validates all dependencies and checks for cycles.
 // Updates DesiredNodes for any newly added nodes.
-// nodeSnapshot captures the pre-modification state of a node for rollback.
-type nodeSnapshot struct {
-	intent     string
-	dependsOn  []string
-	state      IntentState
-	errorMsg   string
-	pid        types.PID
-	result     string
-	retryCount int
-}
-
 func MergeIncremental(existing *IntentTree, newNodes []*IntentNode) (*MergeResult, error) {
 	result := &MergeResult{}
 
-	// Track modified node snapshots for complete rollback on validation failure (H2).
-	var modifiedSnapshots []struct {
-		id   string
-		snap nodeSnapshot
+	// Every node as it was, for a complete rollback on validation failure.
+	before := make(map[string]IntentNode, len(existing.Nodes))
+	for id, node := range existing.Nodes {
+		before[id] = *node
 	}
 
 	for _, newNode := range newNodes {
@@ -61,25 +48,6 @@ func MergeIncremental(existing *IntentTree, newNodes []*IntentNode) (*MergeResul
 			}
 			result.AddedNodes = append(result.AddedNodes, newNode.ID)
 		} else if existingNode.Intent != newNode.Intent {
-			// Save snapshot before modifying for rollback
-			depsCopy := make([]string, len(existingNode.DependsOn))
-			copy(depsCopy, existingNode.DependsOn)
-			modifiedSnapshots = append(modifiedSnapshots, struct {
-				id   string
-				snap nodeSnapshot
-			}{
-				id: newNode.ID,
-				snap: nodeSnapshot{
-					intent:     existingNode.Intent,
-					dependsOn:  depsCopy,
-					state:      existingNode.State,
-					errorMsg:   existingNode.Error,
-					pid:        existingNode.PID,
-					result:     existingNode.Result,
-					retryCount: existingNode.RetryCount,
-				},
-			})
-
 			// Modified node: intent changed, reset to pending
 			existingNode.Intent = newNode.Intent
 			existingNode.DependsOn = newNode.DependsOn
@@ -103,20 +71,12 @@ func MergeIncremental(existing *IntentTree, newNodes []*IntentNode) (*MergeResul
 	sort.Strings(result.ModifiedNodes)
 	sort.Strings(result.UnchangedNodes)
 
-	// rollback reverts both added nodes and modified nodes to their original state.
 	rollback := func() {
 		for _, addedID := range result.AddedNodes {
 			delete(existing.Nodes, addedID)
 		}
-		for _, ms := range modifiedSnapshots {
-			node := existing.Nodes[ms.id]
-			node.Intent = ms.snap.intent
-			node.DependsOn = ms.snap.dependsOn
-			node.State = ms.snap.state
-			node.Error = ms.snap.errorMsg
-			node.PID = ms.snap.pid
-			node.Result = ms.snap.result
-			node.RetryCount = ms.snap.retryCount
+		for id, node := range before {
+			*existing.Nodes[id] = node
 		}
 	}
 

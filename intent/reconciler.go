@@ -2,7 +2,9 @@ package intent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,9 +72,23 @@ type Reconciler struct {
 	mu        *sync.Mutex // the tree's lock
 	callbacks ReconcilerCallbacks
 	eventCh   chan reconcileEvent
-	active    int             // in-flight goroutines (protected by mu)
-	execCtx   context.Context // stored execution context for InjectNodes scheduling
+	active    int                 // in-flight goroutines (protected by mu)
+	execCtx   context.Context     // stored execution context for InjectNodes scheduling
+	runs      map[string]*nodeRun // nodes with an in-flight goroutine (protected by mu)
 }
+
+// nodeRun is one in-flight attempt at a node.
+type nodeRun struct {
+	cancel context.CancelCauseFunc
+	// superseded: the node was redefined meanwhile, so the outcome of this
+	// attempt does not count. The node starts again when the attempt has ended.
+	superseded bool
+}
+
+var errSuperseded = errors.New("node was redefined")
+
+// supersededStopWait bounds the wait for the process of a redefined node to end.
+const supersededStopWait = 10 * time.Second
 
 // NewReconciler creates a Reconciler for the given IntentTree.
 func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerConfig, callbacks ReconcilerCallbacks) (*Reconciler, error) {
@@ -88,6 +104,7 @@ func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerCon
 		mu:        &tree.mu,
 		callbacks: callbacks,
 		eventCh:   make(chan reconcileEvent, len(tree.Nodes)*3),
+		runs:      make(map[string]*nodeRun),
 	}, nil
 }
 
@@ -130,6 +147,21 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 		case ev := <-r.eventCh:
 			r.mu.Lock()
 			r.active--
+			run := r.runs[ev.nodeID]
+			delete(r.runs, ev.nodeID)
+			if run != nil {
+				run.cancel(nil)
+			}
+			if run != nil && run.superseded {
+				r.active += r.spawnRunnable(ctx)
+				if r.active == 0 {
+					r.finalizeTreeState()
+					r.mu.Unlock()
+					return nil
+				}
+				r.mu.Unlock()
+				continue
+			}
 
 			switch ev.evType {
 			case evNodeCompleted:
@@ -222,6 +254,8 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 // spawnRunnable launches goroutines for all currently runnable nodes. Must be called with r.mu held.
 func (r *Reconciler) spawnRunnable(ctx context.Context) int {
 	runnable := r.tree.RunnableNodes()
+	// A redefined node waits until its previous attempt has ended.
+	runnable = slices.DeleteFunc(runnable, func(n *IntentNode) bool { return r.runs[n.ID] != nil })
 	for _, node := range runnable {
 		node.State = IntentExecuting
 		// F4: inject completed upstream dependency results into the node's
@@ -234,7 +268,10 @@ func (r *Reconciler) spawnRunnable(ctx context.Context) int {
 	count := len(runnable)
 	for _, node := range runnable {
 		// A copy: an incremental update may rewrite the node while it runs.
-		go r.executeNodeWithTimeout(ctx, node.clone())
+		runCtx, cancel := context.WithCancelCause(ctx)
+		run := &nodeRun{cancel: cancel}
+		r.runs[node.ID] = run
+		go r.executeNodeWithTimeout(runCtx, run, node.clone())
 	}
 	return count
 }
@@ -267,7 +304,7 @@ func (r *Reconciler) injectUpstreamContext(node *IntentNode) {
 }
 
 // executeNodeWithTimeout runs a single node with timeout and reports events.
-func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNode) {
+func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, run *nodeRun, node *IntentNode) {
 	timeout := node.Timeout
 	if timeout == 0 {
 		timeout = r.config.DefaultTimeout
@@ -287,12 +324,13 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNod
 	}
 
 	r.mu.Lock()
-	if live, ok := r.tree.Nodes[node.ID]; ok {
+	superseded := run.superseded
+	if live, ok := r.tree.Nodes[node.ID]; ok && !superseded {
 		live.PID = pid
 	}
 	r.mu.Unlock()
 
-	if r.callbacks.OnNodeStart != nil {
+	if r.callbacks.OnNodeStart != nil && !superseded {
 		r.callbacks.OnNodeStart(node.ID, pid)
 	}
 
@@ -309,6 +347,13 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, node *IntentNod
 	select {
 	case <-nodeCtx.Done():
 		_ = r.spawner.Kill(pid)
+		if context.Cause(ctx) == errSuperseded {
+			// The new attempt must not work next to this one.
+			select {
+			case <-waitCh:
+			case <-time.After(supersededStopWait):
+			}
+		}
 		if ctx.Err() == nil {
 			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeTimeout, errMsg: fmt.Sprintf("node timeout after %v", timeout), final: true}
 		} else {
@@ -364,6 +409,13 @@ func (r *Reconciler) MergeAndInject(newNodes []*IntentNode) (*MergeResult, error
 	result, err := MergeIncremental(r.tree, newNodes)
 	if err != nil {
 		return nil, err
+	}
+
+	for _, id := range result.ModifiedNodes {
+		if run := r.runs[id]; run != nil {
+			run.superseded = true
+			run.cancel(errSuperseded)
+		}
 	}
 
 	// Set default MaxRetries for newly added nodes

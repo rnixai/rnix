@@ -335,7 +335,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			var evt codexStreamEvent
 			if err := json.Unmarshal(line, &evt); err != nil {
 				select {
-				case ch <- StreamEvent{Type: "error", Err: NewLLMError("codex", 0, fmt.Errorf("failed to parse stream event: %w", err))}:
+				case ch <- malformedLine("codex", line, err):
 				case <-ctx.Done():
 				}
 				continue

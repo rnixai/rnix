@@ -515,6 +515,7 @@ type claudeContentBlock struct {
 	Input     any    `json:"input,omitempty"`       // tool_use input
 	ToolUseID string `json:"tool_use_id,omitempty"` // tool_result reference
 	Content   any    `json:"content,omitempty"`     // tool_result content (string or array)
+	IsError   bool   `json:"is_error,omitempty"`    // tool_result of a failed call
 }
 
 // addCLIJoinKeys copies the cross-process join keys (parent_tool_use_id +
@@ -642,7 +643,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			var evt claudeStreamEvent
 			if err := json.Unmarshal(line, &evt); err != nil {
 				select {
-				case ch <- StreamEvent{Type: "error", Err: NewLLMError("claude", 0, fmt.Errorf("failed to parse stream event: %w", err))}:
+				case ch <- malformedLine("claude", line, err):
 				case <-ctx.Done():
 				}
 				continue
@@ -989,6 +990,9 @@ func contentBlocksToAny(blocks []claudeContentBlock) []map[string]any {
 		}
 		if b.Content != nil {
 			m["content"] = b.Content
+		}
+		if b.IsError {
+			m["is_error"] = true
 		}
 		result = append(result, m)
 	}

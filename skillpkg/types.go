@@ -1,6 +1,10 @@
 package skillpkg
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 // SkillPackage represents a downloaded skill package from the community registry.
 type SkillPackage struct {
@@ -80,6 +84,26 @@ type UpdateResult struct {
 	Scope      string `json:"scope,omitempty"`     // "project" / "user" — origin scope
 	Namespace  string `json:"namespace,omitempty"` // "native" / "agents" — origin namespace
 	Path       string `json:"path,omitempty"`      // absolute path to the skill directory under origin scope
+}
+
+// UpdateFailure is one skill that UpdateAll could not update.
+type UpdateFailure struct {
+	Name string
+	Err  error
+}
+
+// UpdateAllError lists the skills UpdateAll could not update. The results
+// returned next to it are valid.
+type UpdateAllError struct {
+	Failures []UpdateFailure
+}
+
+func (e *UpdateAllError) Error() string {
+	msgs := make([]string, len(e.Failures))
+	for i, f := range e.Failures {
+		msgs[i] = fmt.Sprintf("%s: %v", f.Name, f.Err)
+	}
+	return "update failed for " + strings.Join(msgs, "; ")
 }
 
 // UpdateOpts configures update behavior.

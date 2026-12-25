@@ -470,6 +470,9 @@ func extractSummary(raw string) (string, error) {
 
 // restoreFiles builds restore messages from ReadFileState, sorted by timestamp descending.
 // Applies per-file (5K tokens) and total (50K tokens) budget limits.
+// RestoredPlanPrefix starts the message that carries the plan over a compaction.
+const RestoredPlanPrefix = "[Post-compact restore: plan]\n"
+
 // restorePlan builds the plan restore message, or nil for an empty plan. Shared
 // by Compact and EstimateRestoreTokens so the "[Post-compact restore: plan]"
 // prefix is counted exactly once, here — the same single-builder discipline the
@@ -481,7 +484,7 @@ func restorePlan(plan string) *Message {
 	}
 	return &Message{
 		Role:    RoleUser,
-		Content: fmt.Sprintf("[Post-compact restore: plan]\n%s", plan),
+		Content: RestoredPlanPrefix + plan,
 	}
 }
 

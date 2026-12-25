@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,15 @@ func newStreamScanner(r io.Reader) *bufio.Scanner {
 	s := bufio.NewScanner(r)
 	s.Buffer(make([]byte, 0, 64*1024), scannerMaxSize)
 	return s
+}
+
+// malformedLine reports an output line of a CLI that is not a valid event. It
+// does not fail the session: whether that worked is up to the final result
+// event. The text is kept for the error when that event never comes.
+func malformedLine(driver string, line []byte, err error) StreamEvent {
+	log.Printf("[llm] %s: skipped an unreadable output line (%d bytes): %v", driver, len(line), err)
+	text := strings.ToValidUTF8(string(line[:min(len(line), 300)]), "")
+	return StreamEvent{Type: "malformed", Data: map[string]any{"line": text}}
 }
 
 // configureCommandGrace installs a process-group SIGTERM→grace→SIGKILL shutdown
@@ -244,7 +254,7 @@ type LLMResponse struct {
 // subagent frames (claude-cli main-thread only) to keep the tally consistent
 // with `done`.
 type StreamEvent struct {
-	Type              string `json:"type"` // "content", "reasoning", "done", "error", "tool_call", "thinking", "system", "user", "usage"
+	Type              string `json:"type"` // "content", "reasoning", "done", "error", "malformed", "tool_call", "thinking", "system", "user", "usage"
 	Content           string `json:"content,omitempty"`
 	TokensUsed        int    `json:"tokens_used,omitempty"`
 	InputTokens       int    `json:"input_tokens,omitempty"`

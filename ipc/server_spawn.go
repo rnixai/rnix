@@ -146,11 +146,11 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 	payload, _ := json.Marshal(SpawnResponse{PID: pid, UUID: proc.UUID})
 	writeResponse(conn, Response{OK: true, Payload: payload})
 
-	doneCh := make(chan struct{})
+	completion := make(chan StreamEvent, 1)
 	waitCtx, stopWaiting := context.WithCancel(context.Background())
 	defer stopWaiting()
 	go func() {
-		defer close(doneCh)
+		defer close(completion)
 		// A pause by the user is not the end; the stream stays open.
 		proc, exit, waitErr := kernel.AwaitExit(waitCtx, proc, true)
 		if waitErr != nil {
@@ -176,41 +176,10 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 		}
 
 		payload, _ := json.Marshal(pp)
-		select {
-		case eventCh <- StreamEvent{Type: StreamComplete, Payload: payload}:
-		default:
-		}
+		completion <- StreamEvent{Type: StreamComplete, Payload: payload}
 	}()
 
-	enc := json.NewEncoder(conn)
-	for {
-		select {
-		case ev, ok := <-eventCh:
-			if !ok {
-				return
-			}
-			if err := enc.Encode(ev); err != nil {
-				return
-			}
-			if ev.Type == StreamComplete || ev.Type == StreamError {
-				return
-			}
-		case <-doneCh:
-			for {
-				select {
-				case ev := <-eventCh:
-					_ = enc.Encode(ev)
-					if ev.Type == StreamComplete || ev.Type == StreamError {
-						return
-					}
-				default:
-					return
-				}
-			}
-		case <-s.done:
-			return
-		}
-	}
+	streamProcessEvents(conn, eventCh, completion, s.done)
 }
 
 func isSpawnParentNotFound(err error) bool {

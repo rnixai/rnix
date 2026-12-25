@@ -532,6 +532,8 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 	}
 
 	if err != nil {
+		// Nobody would watch the other children once the supervisor is gone.
+		s.shutdownAll()
 		s.kernel.finishProcess(s.proc, ExitStatus{
 			Code:   1,
 			Reason: fmt.Sprintf("restart failed: %v", err),

@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"log"
+	"strings"
 	"time"
 )
 
@@ -45,6 +46,8 @@ var stopReasonClasses = map[string]string{
 	"IMAGE_SAFETY":             "refusal",
 	"IMAGE_PROHIBITED_CONTENT": "refusal",
 	"IMAGE_RECITATION":         "refusal",
+	"MODEL_ARMOR":              "refusal", // Gemini prompt block reasons
+	"JAILBREAK":                "refusal",
 
 	// turn ended for a provider-side or protocol reason, output incomplete
 	"insufficient_system_resource": "incomplete", // DeepSeek
@@ -66,6 +69,17 @@ func classifyStopReason(stopReason string) string {
 		return class
 	}
 	return "unknown"
+}
+
+// missingAnswer reports whether a turn without tool calls was refused or cut off
+// before any answer text. Reasoning alone, which the driver layer puts into an
+// empty Content, is not an answer then. Unknown stop reasons pass.
+func missingAnswer(resp *llmResponse) bool {
+	switch classifyStopReason(resp.StopReason) {
+	case "", "unknown":
+		return false
+	}
+	return strings.TrimSpace(resp.Content) == "" || resp.Content == resp.Reasoning
 }
 
 // observeStopReason emits at most one StopReason event (plus a log line) for

@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +30,7 @@ import (
 const (
 	DefaultIdleTimeout = 60 * time.Second
 	idleCheckEvery     = 5 * time.Second
+	maxRequestBytes    = 1 << 20
 )
 
 // AgentLoaderFunc loads an agent by name. Matches agents.AgentLoader.Load signature.
@@ -321,13 +325,17 @@ func (s *Server) Wait() {
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.wg.Done()
 	defer func() {
+		// A bug in one handler must not take down every running process.
+		if r := recover(); r != nil {
+			log.Printf("[ipc] panic in request handler: %v\n%s", r, debug.Stack())
+		}
 		conn.Close()
 		s.activeConns.Add(-1)
 		s.resetIdle()
 	}()
 
 	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 0, 1<<20), 1<<20)
+	scanner.Buffer(make([]byte, 0, maxRequestBytes), maxRequestBytes)
 
 	for scanner.Scan() {
 		var req Request
@@ -472,6 +480,19 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 	}
+	if errors.Is(scanner.Err(), bufio.ErrTooLong) {
+		rejectOversized(conn)
+	}
+}
+
+// rejectOversized answers a request that did not fit into maxRequestBytes. The
+// client may still be sending and reads the answer only afterwards, so the rest
+// is thrown away until it hangs up.
+func rejectOversized(conn net.Conn) {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INVALID",
+		Message: fmt.Sprintf("request is larger than %d bytes", maxRequestBytes)}})
+	_, _ = io.Copy(io.Discard, conn)
 }
 
 func (s *Server) handlePing(conn net.Conn) {

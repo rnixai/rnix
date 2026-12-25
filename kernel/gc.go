@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -105,6 +106,35 @@ func (k *KernelImpl) liveUUIDs() map[string]bool {
 	return live
 }
 
+// errGcChanged: the process ran again after the scan.
+var errGcChanged = errors.New("process ran again since the scan")
+
+// removeUnlessLive runs remove unless the process is in the process table. It
+// holds resumeMu, so a resume cannot start from files that are being deleted.
+// It reports whether remove ran and succeeded.
+func (k *KernelImpl) removeUnlessLive(uuid string, remove func() error) (bool, error) {
+	k.resumeMu.Lock()
+	defer k.resumeMu.Unlock()
+	if k.liveUUIDs()[uuid] {
+		return false, nil
+	}
+	if err := remove(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// sameDeath reports whether the process on disk is still in the state the scan
+// saw: it may have been resumed and have stopped again.
+func sameDeath(stepsDir string, c GcCandidate) bool {
+	data, err := os.ReadFile(filepath.Join(stepsDir, c.UUID, procInfoFilename))
+	if err != nil {
+		return false
+	}
+	var d procInfoDisk
+	return json.Unmarshal(data, &d) == nil && (d.State == "dead" || d.State == "zombie") && d.DeadAt == c.DeadAt
+}
+
 // pruneRawCaptures applies the raw.jsonl rules over all projects together.
 //
 // Files of processes in the process table are kept but count toward the total.
@@ -147,15 +177,17 @@ func (k *KernelImpl) pruneRawCaptures(baseDirs []string, cfg GcConfig, dryRun bo
 		if !expired && !tooMuch {
 			break // the rest is newer and the total only shrinks
 		}
-		// Checked per file: the process may have been resumed since the scan.
-		if k.liveUUIDs()[f.uuid] {
-			continue
-		}
-		if !dryRun {
-			if err := os.Remove(f.path); err != nil {
-				log.Printf("[gc] warn: remove %s: %v", f.path, err)
-				continue
+		removed, err := k.removeUnlessLive(f.uuid, func() error {
+			if dryRun {
+				return nil
 			}
+			return os.Remove(f.path)
+		})
+		if err != nil {
+			log.Printf("[gc] warn: remove %s: %v", f.path, err)
+		}
+		if !removed {
+			continue
 		}
 		total -= f.size
 		result.RawFiles++
@@ -196,9 +228,18 @@ func (k *KernelImpl) collectProcessDirs(baseDirs []string, cfg GcConfig, dryRun 
 		}
 
 		for _, c := range candidates {
-			freed, removeErr := removeGcCandidate(stepsDir, c.UUID)
+			var freed int64
+			removed, removeErr := k.removeUnlessLive(c.UUID, func() (err error) {
+				if !sameDeath(stepsDir, c) {
+					return errGcChanged
+				}
+				freed, err = removeGcCandidate(stepsDir, c.UUID)
+				return err
+			})
 			if removeErr != nil {
 				log.Printf("[gc] warn: remove %s: %v", c.UUID, removeErr)
+			}
+			if !removed {
 				continue
 			}
 			if k.procHistory != nil {

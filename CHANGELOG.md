@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A final turn that was refused or cut off before any answer text now fails the
+  process with `no answer: <stop reason>` instead of completing with an empty
+  result. Refusals that come with a text still complete.
+- Redefining an intent node that is being worked on ends its process first and
+  then starts the new one. Before, both ran side by side.
+- `rnix skill update` without names reports the skills it could not update and
+  exits non-zero; the others are still updated.
+
+### Fixed
+
+- **Data**: garbage collection no longer deletes a process that is resumed while
+  it runs. A resumed fork keeps its link to the original process.
+- **Pause and kill** during a fallback provider call work as during the primary
+  call; a pause used to end the process.
+- **Compaction**: pausing a process during an automatic compaction no longer
+  switches automatic compaction off, and the active plan survives more than one
+  compaction.
+- **Results**: slow clients always receive the final result; answers over 1 MiB
+  are read completely; a stray output line of a CLI provider no longer discards a
+  successful session; tool calls survive OpenAI-compatible endpoints that change
+  the chunk id; failed Claude subagents are no longer recorded as successful.
+- **Intent updates** that are rejected leave the tree exactly as it was.
+- **Supervisor**: when a child cannot be restarted, the other children are
+  stopped with the supervisor instead of being left unattended.
+- **Daemon**: a panic in a request handler closes that connection only, and
+  requests over 1 MiB get an error message. One damaged immune profile no longer
+  disables all the others.
+
 ## [0.17.0] - 2026-12-24
 
 Theme: **Keys, Files & Records** — API keys stay with the endpoints you configured, agents cannot rewrite the configuration that controls them, and crashes, full disks or compaction no longer lose files, history or messages.

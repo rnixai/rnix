@@ -2301,7 +2301,8 @@ func TestReasonStep_GdbModelOverride(t *testing.T) {
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
-	k := NewKernel(v, ctxMgr, nil)
+	gate := make(chan struct{})
+	k := NewKernel(v, ctxMgr, &testCallbacks{onStep: func(types.PID, int, int) { <-gate }})
 	defer k.Shutdown()
 
 	pid, err := k.Spawn("test gdb model override", nil, SpawnOpts{Model: "original-model"})
@@ -2312,10 +2313,9 @@ func TestReasonStep_GdbModelOverride(t *testing.T) {
 	proc, _ := k.GetProcess(pid)
 
 	// Set gdb model override BEFORE the process completes its first step.
-	// Since the mock LLM returns a text response immediately, the process
-	// will complete in one step. We set the override before Spawn's goroutine
-	// starts (race-safe because SetGdbModelOverride is mutex-protected).
+	// The mock LLM answers at once, so the gate holds the step until then.
 	proc.SetGdbModelOverride("gdb-overridden-model")
+	close(gate)
 
 	select {
 	case <-proc.Done:
@@ -2385,7 +2385,8 @@ func TestReasonStep_GdbEnvVarsInjection(t *testing.T) {
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
-	k := NewKernel(v, ctxMgr, nil)
+	gate := make(chan struct{})
+	k := NewKernel(v, ctxMgr, &testCallbacks{onStep: func(types.PID, int, int) { <-gate }})
 	defer k.Shutdown()
 
 	pid, err := k.Spawn("test env injection", nil, SpawnOpts{Model: "test-model", MaxTurns: 100})
@@ -2396,6 +2397,7 @@ func TestReasonStep_GdbEnvVarsInjection(t *testing.T) {
 	proc, _ := k.GetProcess(pid)
 	proc.SetGdbEnv("DEBUG", "true")
 	proc.SetGdbEnv("LOG_LEVEL", "verbose")
+	close(gate)
 
 	select {
 	case <-proc.Done:

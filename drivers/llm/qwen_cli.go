@@ -326,7 +326,7 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 			var evt qwenStreamEvent
 			if err := json.Unmarshal(line, &evt); err != nil {
 				select {
-				case ch <- StreamEvent{Type: "error", Err: NewLLMError("qwen", 0, fmt.Errorf("failed to parse stream event: %w", err))}:
+				case ch <- malformedLine("qwen", line, err):
 				case <-ctx.Done():
 				}
 				continue

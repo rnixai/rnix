@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 )
 
@@ -222,7 +223,7 @@ func (s *ImmuneStore) SaveProfile(profile *NormalProfile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filePath, data, 0o600)
+	return atomicfile.WriteFile(filePath, data, 0o600)
 }
 
 // LoadProfile loads a NormalProfile from disk.
@@ -359,12 +360,14 @@ func (s *ImmuneStore) LoadAllProfiles() (map[string]*NormalProfile, error) {
 
 		filePath := filepath.Join(profileDir, name)
 		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return nil, err
-		}
 		var profile NormalProfile
-		if err := json.Unmarshal(data, &profile); err != nil {
-			return nil, err
+		if err == nil {
+			err = json.Unmarshal(data, &profile)
+		}
+		if err != nil {
+			// One damaged file must not disable every other profile.
+			log.Printf("[immune] skip profile %s: %v", filePath, err)
+			continue
 		}
 		profiles[profile.AgentTemplate] = &profile
 	}

@@ -611,7 +611,14 @@ func runSkillUpdate(cmd *cobra.Command, args []string) error {
 	} else {
 		// Update all installed community skills
 		allResults, err := installer.UpdateAll(skillpkg.UpdateOpts{})
-		if err != nil {
+		if partial, ok := errors.AsType[*skillpkg.UpdateAllError](err); ok {
+			for _, f := range partial.Failures {
+				updateErrors = append(updateErrors, updateErrorEntry{Name: f.Name, Code: "UPDATE_ERROR", Message: f.Err.Error()})
+				if mode != ui.ModeJSON && mode != ui.ModeQuiet {
+					fmt.Fprintf(renderer.Writer, "%s Error: %s: %s\n", ui.KernelStyle.Render("[skill]"), f.Name, f.Err)
+				}
+			}
+		} else if err != nil {
 			if mode == ui.ModeJSON {
 				// Story 47.4 review patch P6: UpdateAll's error response must
 				// still carry diagnostics.trust so JSON consumers do not lose

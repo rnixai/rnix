@@ -459,6 +459,10 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 	if len(resp.Candidates) > 0 {
 		out.StopReason = string(resp.Candidates[0].FinishReason)
 	}
+	// A blocked prompt gets no candidates, only this reason.
+	if out.StopReason == "" && resp.PromptFeedback != nil {
+		out.StopReason = string(resp.PromptFeedback.BlockReason)
+	}
 	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
 		return out
 	}

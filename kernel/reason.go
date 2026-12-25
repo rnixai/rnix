@@ -541,7 +541,7 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 		return nil, fmt.Errorf("primary %s: %v; fallback %s: %w", primaryDevice, primaryErr, proc.FallbackDevice, writeErr)
 	}
 
-	respData, err := k.vfs.Read(proc.PID, fbFD, 1<<20)
+	respData, err := k.readLLMResponse(proc.PID, fbFD)
 	if err != nil {
 		k.emitEvent(proc, "ReasonStep", map[string]any{
 			"step":            step,
@@ -572,6 +572,29 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	k.captureRawLLMCall(proc, fbFD, step, nil)
 
 	return respData, nil
+}
+
+// llmReadChunk is how much of an LLM response is read at a time.
+const llmReadChunk = 1 << 20
+
+// readLLMResponse reads the whole buffered response. A read that fills the
+// chunk may have left a rest behind.
+func (k *KernelImpl) readLLMResponse(pid types.PID, fd types.FD) ([]byte, error) {
+	var all []byte
+	for {
+		data, err := k.vfs.Read(pid, fd, llmReadChunk)
+		if err != nil {
+			return all, err
+		}
+		if all == nil {
+			all = data
+		} else {
+			all = append(all, data...)
+		}
+		if len(data) < llmReadChunk {
+			return all, nil
+		}
+	}
 }
 
 // recoverProcessPanic turns a panic on a process's own goroutine (a driver or
@@ -1084,6 +1107,15 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			k.emitEvent(proc, "Write", map[string]any{"fd": llmFD, "size": len(reqJSON), "model": eventModel, "reasoning_effort": proc.ReasoningEffort}, nil, err, time.Since(writeStart))
 			fbData, fbErr := k.attemptFallback(proc, req, proc.PrimaryDevice, err, step)
 			if fbErr != nil {
+				// The fallback call can be paused or killed like the primary one.
+				if proc.ctx.Err() != nil {
+					proc.RunStreamCleanups()
+					if proc.IsSuspendRequested() && errors.Is(proc.ctx.Err(), gocontext.Canceled) {
+						return
+					}
+					k.handleInterruptedWrite(proc, step, promptResult, fbErr, stepStart)
+					return
+				}
 				reason := "llm write failed"
 				if proc.FallbackDevice != "" {
 					reason = "all providers exhausted"
@@ -1145,7 +1177,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			k.emitEvent(proc, "Write", map[string]any{"fd": llmFD, "size": len(reqJSON), "model": eventModel, "reasoning_effort": proc.ReasoningEffort}, nil, nil, time.Since(writeStart))
 			readStart := time.Now()
 			var readErr error
-			respData, readErr = k.vfs.Read(proc.PID, llmFD, 1<<20)
+			respData, readErr = k.readLLMResponse(proc.PID, llmFD)
 			readArgs := map[string]any{"fd": llmFD, "length": 1 << 20}
 			if len(respData) > 0 {
 				readArgs["content"] = string(respData)
@@ -1484,6 +1516,15 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 				return
 			default:
 			}
+		}
+
+		if missingAnswer(&resp) {
+			err := fmt.Errorf("the model gave no answer (stop reason: %s)", resp.StopReason)
+			k.writeStepRecord(proc, step, promptResult, rawResponseStr, &resp,
+				"error", err.Error(), "", "", "", "", 0, nil)
+			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "no_answer", "stop_reason": resp.StopReason}, nil, err, time.Since(stepStart))
+			k.finishProcess(proc, ExitStatus{Code: 1, Reason: "no answer: " + resp.StopReason, Err: err})
+			return
 		}
 
 		k.emitLog(proc, step, types.LogOutput, resp.Content, "")

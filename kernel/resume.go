@@ -615,6 +615,7 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 		proc.OriginUUID = uuid
 	} else {
 		proc.UUID = uuid
+		proc.OriginUUID = info.OriginUUID
 	}
 	proc.PrimaryDevice = llmDevice
 	k.restoreProcState(proc, info)

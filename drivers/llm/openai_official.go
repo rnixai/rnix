@@ -472,10 +472,20 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 
 		acc := openai.ChatCompletionAccumulator{}
 
+		streamID := ""
 		for stream.Next() {
 			idle.Reset()
 			chunk := stream.Current()
-			acc.AddChunk(chunk)
+			// Some compatible endpoints give every chunk its own id. The
+			// accumulator rejects those, which would lose tool calls.
+			if streamID == "" {
+				streamID = chunk.ID
+			}
+			chunk.ID = streamID
+			if !acc.AddChunk(chunk) && len(chunk.Choices) > 0 && len(chunk.Choices[0].Delta.ToolCalls) > 0 {
+				sendFinal(parent, ch, StreamEvent{Type: "error", Err: NewLLMError(d.name, 0, fmt.Errorf("invalid tool call chunk: %w", ErrStreamFailed))})
+				return
+			}
 
 			if len(chunk.Choices) > 0 {
 				delta := chunk.Choices[0].Delta

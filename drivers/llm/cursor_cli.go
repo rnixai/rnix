@@ -271,7 +271,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			var evt cursorStreamEvent
 			if err := json.Unmarshal(line, &evt); err != nil {
 				select {
-				case ch <- StreamEvent{Type: "error", Err: NewLLMError("cursor", 0, fmt.Errorf("failed to parse stream event: %w", err))}:
+				case ch <- malformedLine("cursor", line, err):
 				case <-ctx.Done():
 				}
 				continue

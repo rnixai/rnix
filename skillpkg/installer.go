@@ -452,13 +452,15 @@ func (inst *Installer) findScopeByPath(p string) (config.ScopePath, bool) {
 
 // UpdateAll checks and updates all installed community skills across every
 // scope's registry. Story 47.2 AC5: each Update call writes back to its
-// originating scope (no silent migration).
+// originating scope (no silent migration). Skills that fail do not stop the
+// others; they are reported together as an *UpdateAllError.
 func (inst *Installer) UpdateAll(opts UpdateOpts) ([]UpdateResult, error) {
 	if len(inst.scopes) == 0 {
 		return nil, errNoScopes
 	}
 
 	results := make([]UpdateResult, 0)
+	var failures []UpdateFailure
 	seen := make(map[string]bool)
 	for _, sp := range inst.scopes {
 		reg := inst.registries[sp.Path]
@@ -479,10 +481,14 @@ func (inst *Installer) UpdateAll(opts UpdateOpts) ([]UpdateResult, error) {
 			seen[entry.Name] = true
 			result, err := inst.Update(entry.Name, opts)
 			if err != nil {
+				failures = append(failures, UpdateFailure{Name: entry.Name, Err: err})
 				continue
 			}
 			results = append(results, *result)
 		}
+	}
+	if len(failures) > 0 {
+		return results, &UpdateAllError{Failures: failures}
 	}
 	return results, nil
 }

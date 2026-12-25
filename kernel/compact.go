@@ -789,7 +789,10 @@ func (k *KernelImpl) autoCompactIfNeeded(proc *Process, step int) {
 		// orchestrator cannot afford the silence that let 308 failures accumulate
 		// unseen. The latch state itself lives on CompactLatched, NOT
 		// SuspendReason — invariant.go forbids a Running process carrying one.
-		if !proc.GetCompactLatched() {
+		//
+		// A cancelled call says nothing about whether compaction works: the
+		// process was paused or killed meanwhile, and a paused one goes on later.
+		if failureKind != "cancelled" && !proc.GetCompactLatched() {
 			proc.SetCompactLatched(true)
 			k.emitEvent(proc, "CompactLatch", map[string]any{
 				"step":         step,
@@ -1092,7 +1095,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		}
 
 		// Read response
-		respData, err := k.vfs.Read(proc.PID, fd, 1<<20)
+		respData, err := k.readLLMResponse(proc.PID, fd)
 		if err != nil {
 			if compactCtx.Err() != nil {
 				if compactCtx.Err() == gocontext.DeadlineExceeded {
@@ -1130,6 +1133,10 @@ func (k *KernelImpl) extractActivePlan(cid types.CtxID) string {
 		// Tool results since plans moved there; assistant messages in older sessions.
 		if (msg.Role == rnixctx.RoleTool || msg.Role == rnixctx.RoleAssistant) && strings.HasPrefix(msg.Content, rnixctx.PlanMarker) {
 			return msg.Content
+		}
+		// The copy an earlier compaction restored.
+		if plan, ok := strings.CutPrefix(msg.Content, rnixctx.RestoredPlanPrefix); ok && msg.Role == rnixctx.RoleUser {
+			return plan
 		}
 	}
 	return ""
