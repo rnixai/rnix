@@ -51,6 +51,8 @@ type Client struct {
 	workDir    string
 
 	mu          sync.Mutex
+	writeMu     sync.Mutex // one message at a time; readLoop writes without mu
+	docs        workspace
 	cmd         *exec.Cmd
 	stdin       io.WriteCloser
 	stdout      *bufio.Reader
@@ -103,6 +105,8 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 	// individual request contexts.
 	cmd := c.cmdStarter(context.Background(), c.command, c.args...)
 	cmd.Dir = c.workDir
+	// Taken before the server looks at the files, so no change is missed.
+	c.docs = newWorkspace(c.workDir)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -138,10 +142,11 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 				"callHierarchy":     map[string]any{"dynamicRegistration": false},
 			},
 			"workspace": map[string]any{
-				"symbol": map[string]any{"dynamicRegistration": false},
+				"symbol":                map[string]any{"dynamicRegistration": false},
+				"didChangeWatchedFiles": map[string]any{"dynamicRegistration": false},
 			},
 		},
-		"rootUri": "file://" + c.workDir,
+		"rootUri": fileURI(c.workDir),
 	}
 
 	_, err = c.callLocked(ctx, "initialize", initParams)
@@ -158,6 +163,18 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 
 	c.initialized = true
 	return nil
+}
+
+// SyncFiles tells the server about every file change since the last call, and
+// opens target (an absolute path, or "") so the server answers from its current
+// content. Agents edit files behind the server's back.
+func (c *Client) SyncFiles(target string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		return fmt.Errorf("LSP client not initialized")
+	}
+	return c.docs.sync(target, c.notify)
 }
 
 // Call sends a JSON-RPC request and waits for the response.
@@ -270,6 +287,8 @@ func (c *Client) writeMessage(msg any) error {
 	if err != nil {
 		return fmt.Errorf("marshaling message: %w", err)
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
 	if _, err := io.WriteString(c.stdin, header); err != nil {
 		return fmt.Errorf("writing header: %w", err)
@@ -287,6 +306,23 @@ func (c *Client) readLoop() {
 		data, err := c.readMessage()
 		if err != nil {
 			return
+		}
+
+		// A request from the server has its own ID space; it must not be taken for
+		// the answer to one of ours, and the server may wait for a reply.
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(data, &req); err == nil && req.Method != "" {
+			if len(req.ID) > 0 && string(req.ID) != "null" {
+				_ = c.writeMessage(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   jsonRPCError{Code: -32601, Message: "method not supported: " + req.Method},
+				})
+			}
+			continue
 		}
 
 		var resp jsonRPCResponse

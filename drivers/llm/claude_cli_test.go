@@ -943,7 +943,7 @@ func TestClaudeCliDriver_BuildArgs_WithSkills(t *testing.T) {
 	t.Parallel()
 	d := NewClaudeCliDriver(WithCommandBuilder(mockCmdBuilder("cap_probe_full")))
 
-	projectDir := t.TempDir()
+	projectDir := newTestProject(t)
 	skillSrc := filepath.Join(t.TempDir(), "code-analysis")
 	if err := os.MkdirAll(skillSrc, 0o755); err != nil {
 		t.Fatalf("mkdir skill: %v", err)

@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/rnixai/rnix/agents"
 	rnixctx "github.com/rnixai/rnix/context"
+	drivefs "github.com/rnixai/rnix/drivers/fs"
 	drivershell "github.com/rnixai/rnix/drivers/shell"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/skills"
@@ -552,14 +555,23 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 
 		// Get file mtime for dedup and tracking
 		var fileMtime time.Time
-		absPath := filepath.Join(k.vfs.GetWorkDir(proc.PID), pathStr)
+		absPath := drivefs.ResolvePath(pathStr, k.vfs.GetWorkDir(proc.PID))
 		if info, err := os.Stat(absPath); err == nil {
 			fileMtime = info.ModTime()
 		}
 
-		// Dedup: if same path with same mtime was already read, return stub
+		if tc.Input["offset"] != nil || tc.Input["limit"] != nil {
+			content, err := k.readFileRange(proc, tc, mapping.VFSPath+"/"+pathStr)
+			if err != nil {
+				return "", err
+			}
+			k.trackReadFile(proc, absPath, rnixctx.ReadFileEntry{Path: pathStr, Content: content, Partial: true, Mtime: fileMtime})
+			return content, nil
+		}
+
+		// Dedup: an unchanged file whose content the conversation still holds
 		proc.mu.Lock()
-		if prev, ok := proc.ReadFileState[pathStr]; ok && !fileMtime.IsZero() && prev.Mtime.Equal(fileMtime) {
+		if prev, ok := proc.ReadFileState[absPath]; ok && prev.InContext && !fileMtime.IsZero() && prev.Mtime.Equal(fileMtime) {
 			tokens := rnixctx.EstimateTokens(prev.Content)
 			proc.mu.Unlock()
 			return fmt.Sprintf("<file_unchanged path=%q mtime=%d tokens=%d/>", pathStr, fileMtime.UnixMilli(), tokens), nil
@@ -573,11 +585,14 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		}
 		data, err := k.vfsReadWithEvent(proc, fd, 1<<20)
 		_ = k.vfsCloseWithEvent(proc, fd)
+		if errors.Is(err, io.EOF) {
+			data, err = []byte("[File is empty]"), nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("read failed: %w", err)
 		}
 		// Track ReadFileState for post-compact restore (Story 31.2)
-		k.trackReadFile(proc, pathStr, string(data), fileMtime)
+		k.trackReadFile(proc, absPath, rnixctx.ReadFileEntry{Path: pathStr, Content: string(data), Mtime: fileMtime, InContext: true})
 		return string(data), nil
 
 	case "Write":
@@ -587,13 +602,17 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 			return "", fmt.Errorf("tool %q: missing required 'path' parameter. Received: %s. Expected: {\"path\": \"<relative_path>\", \"content\": \"<text>\"}", "Write", string(received))
 		}
 
+		// A missing or non-string content must not empty the file.
+		contentStr, ok := tc.Input["content"].(string)
+		if !ok {
+			return "", fmt.Errorf("tool %q: 'content' must be a string, got %s. To write JSON, pass it as a string. To empty the file, pass \"\"", "Write", describeArg(tc.Input, "content"))
+		}
+
 		// Read-before-write safety check (Story 32.1 AC#3)
 		warning, rbwErr := k.checkReadBeforeWrite(proc, pathStr)
 		if rbwErr != nil {
 			return "", rbwErr
 		}
-
-		contentStr, _ := tc.Input["content"].(string)
 		vfsPath := mapping.VFSPath + "/" + pathStr
 		fd, err := k.vfsOpenWithEvent(proc, vfsPath, vfs.O_WRONLY)
 		if err != nil {
@@ -613,7 +632,7 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		if warning != "" {
 			result = warning + "\n" + result
 		}
-		k.updateReadFileMtime(proc, pathStr)
+		k.refreshReadFile(proc, pathStr)
 		return result, nil
 
 	case "Edit":
@@ -658,7 +677,7 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		if warning != "" {
 			result = warning + "\n" + result
 		}
-		k.updateReadFileMtime(proc, pathStr)
+		k.refreshReadFile(proc, pathStr)
 		return result, nil
 
 	case "Glob":
@@ -791,7 +810,7 @@ func (k *KernelImpl) buildLLMOpener(proc *Process) func(provider string) (vfs.VF
 // Returns (warning, nil) for mtime drift, ("", error) to block writes to unread files,
 // and ("", nil) when all clear. Allows writes to new files (file doesn't exist on disk).
 func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (string, error) {
-	absPath := filepath.Join(k.vfs.GetWorkDir(proc.PID), pathStr)
+	absPath := drivefs.ResolvePath(pathStr, k.vfs.GetWorkDir(proc.PID))
 
 	// Allow writing new files without prior read
 	if _, err := os.Stat(absPath); os.IsNotExist(err) {
@@ -799,7 +818,7 @@ func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (string
 	}
 
 	proc.mu.Lock()
-	entry, hasRead := proc.ReadFileState[pathStr]
+	entry, hasRead := proc.ReadFileState[absPath]
 	proc.mu.Unlock()
 
 	if !hasRead {
@@ -820,20 +839,92 @@ func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (string
 	return "", nil
 }
 
-// updateReadFileMtime refreshes the mtime in ReadFileState after a successful write/edit
-// so subsequent dedup checks use the post-write mtime.
-func (k *KernelImpl) updateReadFileMtime(proc *Process, pathStr string) {
-	absPath := filepath.Join(k.vfs.GetWorkDir(proc.PID), pathStr)
-	info, err := os.Stat(absPath)
+// refreshReadFile updates the read state after a successful write or edit: the new
+// mtime and content are recorded, and the conversation no longer holds the
+// current content, so the next read returns it in full.
+func (k *KernelImpl) refreshReadFile(proc *Process, pathStr string) {
+	absPath := drivefs.ResolvePath(pathStr, k.vfs.GetWorkDir(proc.PID))
+	proc.mu.Lock()
+	_, tracked := proc.ReadFileState[absPath]
+	proc.mu.Unlock()
+	if !tracked {
+		return
+	}
+	file, err := os.Open(absPath)
 	if err != nil {
 		return
 	}
-	proc.mu.Lock()
-	defer proc.mu.Unlock()
-	if entry, ok := proc.ReadFileState[pathStr]; ok {
-		entry.Mtime = info.ModTime()
-		proc.ReadFileState[pathStr] = entry
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return
 	}
+	data, err := io.ReadAll(io.LimitReader(file, 1<<20))
+	if err != nil {
+		return
+	}
+	content, cut := rnixctx.TruncateResult(string(data), refreshedFileTokens)
+	k.trackReadFile(proc, absPath, rnixctx.ReadFileEntry{Path: pathStr, Content: content, Partial: cut, Mtime: info.ModTime()})
+}
+
+// refreshedFileTokens caps the content kept of a written file; more than what a
+// Read returns is never restored.
+const refreshedFileTokens = 25000
+
+// readFileRange reads the lines selected by a Read call's offset and limit.
+func (k *KernelImpl) readFileRange(proc *Process, tc llmToolCall, vfsPath string) (string, error) {
+	req := map[string]any{"op": "read"}
+	for _, key := range []string{"offset", "limit"} {
+		if v := tc.Input[key]; v != nil {
+			n, ok := intArg(v)
+			if !ok {
+				return "", fmt.Errorf("tool %q: %q must be a whole number, got %s", "Read", key, describeArg(tc.Input, key))
+			}
+			req[key] = n
+		}
+	}
+	fd, err := k.vfsOpenWithEvent(proc, vfsPath, vfs.O_RDWR)
+	if err != nil {
+		return "", fmt.Errorf("open failed: %w", err)
+	}
+	defer func() { _ = k.vfsCloseWithEvent(proc, fd) }()
+	reqData, _ := json.Marshal(req)
+	if err := k.vfsWriteWithEvent(proc, fd, reqData); err != nil {
+		return "", fmt.Errorf("read failed: %w", err)
+	}
+	data, err := k.vfsReadWithEvent(proc, fd, 1<<20)
+	if err != nil {
+		return "", fmt.Errorf("read failed: %w", err)
+	}
+	return string(data), nil
+}
+
+// intArg accepts a whole number as JSON number or, as some models send it, as a
+// string.
+func intArg(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int(n), n == math.Trunc(n) && math.Abs(n) < 1<<53
+	case int:
+		return n, true
+	case string:
+		i, err := strconv.Atoi(strings.TrimSpace(n))
+		return i, err == nil
+	}
+	return 0, false
+}
+
+// describeArg renders a tool argument for an error message.
+func describeArg(input map[string]any, key string) string {
+	v, ok := input[key]
+	if !ok {
+		return "nothing"
+	}
+	data, _ := json.Marshal(v)
+	if r := []rune(string(data)); len(r) > 200 {
+		return string(r[:200]) + "…"
+	}
+	return string(data)
 }
 
 func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping toolMapping, step int, stepStart time.Time, counter *errFingerprintCounter, seen map[string]bool, promptResult *rnixctx.PromptResult, rawResponseStr string, resp *llmResponse) bool {
@@ -924,14 +1015,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		if childProvider == "" {
 			childProvider = proc.Provider
 		}
-		childDevices := stripOrchestrationDevices(proc.AllowedDevices)
-		childTools := intersectDevices(proc.AllowedTools, expandDevicesToTools(k.deviceRegistry(), childDevices))
-		if len(childTools) == 0 && len(childDevices) == len(proc.AllowedDevices) {
-			// Nothing orchestration-only was stripped, so an empty intersection
-			// means the parent holds only kernel meta tools. Empty would read as
-			// "unrestricted" in the child — inherit the parent's list instead.
-			childTools = slices.Clone(proc.AllowedTools)
-		}
+		limits := k.ChildLimits(proc)
 		childOpts := SpawnOpts{
 			Model:          modelStr,
 			Provider:       childProvider,
@@ -939,8 +1023,8 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			Depth:          proc.Depth + 1,
 			TraceID:        proc.TraceID,
 			ProjectConfig:  proc.ProjectConfig,
-			AllowedDevices: childDevices,
-			DeniedDevices:  unionDevices(proc.DeniedDevices, orchestrationOnlyDevices),
+			AllowedDevices: limits.AllowedDevices,
+			DeniedDevices:  unionDevices(limits.DeniedDevices, orchestrationOnlyDevices),
 			// Story 54.1 (review patch A): derive the child's tool whitelist from the
 			// PARENT's authoritative proc.AllowedTools — intersected with the
 			// orchestration-stripped device expansion — so a parent already narrowed
@@ -949,7 +1033,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			// ≡ device expansion (54.5 subset skills would break that). The intersect
 			// still drops orchestration-only tools (intent_*) via the stripped set.
 			// k.deviceRegistry() is nil-safe (SkipReasonLoop script-runner nil VFS).
-			AllowedTools: childTools,
+			AllowedTools: limits.AllowedTools,
 		}
 		if proc.TraceID != "" {
 			childOpts.ParentSpanID = proc.SpanID

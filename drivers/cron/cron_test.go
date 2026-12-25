@@ -166,7 +166,7 @@ func TestJobStore_AddAndGet(t *testing.T) {
 	s := NewJobStore("")
 	next := time.Now().Add(time.Hour)
 
-	job, err := s.Add("@hourly", "check status", "stem", "", false, next)
+	job, err := s.Add(CronJob{Schedule: "@hourly", Prompt: "check status", Agent: "stem", Durable: false, NextRun: next})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,13 +196,13 @@ func TestJobStore_MaxLimit(t *testing.T) {
 	next := time.Now().Add(time.Hour)
 
 	for i := range MaxActiveJobs {
-		_, err := s.Add("@hourly", "task", "stem", "", false, next)
+		_, err := s.Add(CronJob{Schedule: "@hourly", Prompt: "task", Agent: "stem", Durable: false, NextRun: next})
 		if err != nil {
 			t.Fatalf("unexpected error at job %d: %v", i, err)
 		}
 	}
 
-	_, err := s.Add("@hourly", "one too many", "stem", "", false, next)
+	_, err := s.Add(CronJob{Schedule: "@hourly", Prompt: "one too many", Agent: "stem", Durable: false, NextRun: next})
 	if err == nil {
 		t.Fatal("expected error when exceeding max jobs")
 	}
@@ -211,7 +211,7 @@ func TestJobStore_MaxLimit(t *testing.T) {
 func TestJobStore_Delete(t *testing.T) {
 	s := NewJobStore("")
 	next := time.Now().Add(time.Hour)
-	job, _ := s.Add("@hourly", "task", "stem", "", false, next)
+	job, _ := s.Add(CronJob{Schedule: "@hourly", Prompt: "task", Agent: "stem", Durable: false, NextRun: next})
 
 	if !s.Delete(job.ID) {
 		t.Fatal("expected Delete to return true")
@@ -230,12 +230,12 @@ func TestJobStore_Persistence(t *testing.T) {
 	next := time.Now().Add(time.Hour)
 
 	// Add a durable job
-	_, err := s1.Add("@daily", "backup", "stem", "", true, next)
+	_, err := s1.Add(CronJob{Schedule: "@daily", Prompt: "backup", Agent: "stem", Durable: true, NextRun: next})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Add a non-durable job (should NOT be persisted)
-	_, err = s1.Add("@hourly", "check", "stem", "", false, next)
+	_, err = s1.Add(CronJob{Schedule: "@hourly", Prompt: "check", Agent: "stem", Durable: false, NextRun: next})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestJobStore_PruneExpired(t *testing.T) {
 	s := NewJobStore("")
 	next := time.Now().Add(time.Hour)
 
-	job, _ := s.Add("@hourly", "old task", "stem", "", false, next)
+	job, _ := s.Add(CronJob{Schedule: "@hourly", Prompt: "old task", Agent: "stem", Durable: false, NextRun: next})
 	// Manually set created time to past
 	j := s.Get(job.ID)
 	j.CreatedAt = time.Now().Add(-(NonDurableExpiry + time.Hour))

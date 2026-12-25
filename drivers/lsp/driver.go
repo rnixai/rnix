@@ -179,6 +179,22 @@ func (d *LspDriver) execute(ctx context.Context, workDir string, req lspRequest)
 		return "", err
 	}
 
+	target := ""
+	if strings.HasPrefix(method, "textDocument/") {
+		target = req.FilePath
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(workDir, target)
+		}
+		target = filepath.Clean(target)
+	}
+	if err := client.SyncFiles(target); err != nil {
+		code := types.ErrDriver
+		if os.IsNotExist(err) {
+			code = types.ErrNotFound
+		}
+		return "", &types.DriverError{Op: "Write", Device: "/dev/lsp", Err: fmt.Errorf("%s failed: %w", req.Operation, err), Code: code}
+	}
+
 	result, err := client.Call(ctx, method, params)
 	if err != nil {
 		return "", &types.DriverError{
@@ -248,7 +264,7 @@ func (d *LspDriver) buildParams(req lspRequest, method string, workDir string) (
 				Code:   types.ErrPermission,
 			}
 		}
-		uri := "file://" + absPath
+		uri := fileURI(absPath)
 
 		params := map[string]any{
 			"textDocument": map[string]any{"uri": uri},

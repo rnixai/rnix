@@ -11,7 +11,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/dashboard/detail"
 	"github.com/rnixai/rnix/internal/dashboard/inspector"
 	"github.com/rnixai/rnix/internal/dashboard/timeline"
@@ -469,8 +468,7 @@ func resumeProcessCmd(uuid string) tea.Cmd {
 			return resumeResultMsg{err: err}
 		}
 		defer client.Close()
-		cwd, _ := os.Getwd()
-		projectDir, _ := config.ProjectDir(cwd)
+		projectDir := spawnDir()
 		rnixEnv := os.Getenv("RNIX_ENV")
 		result, err := client.ResumeWithOptsV3(uuid, false, 0, projectDir, rnixEnv)
 		return resumeResultMsg{result: result, err: err}
@@ -497,8 +495,7 @@ func forkProcessCmd(uuid string) tea.Cmd {
 			return forkResultMsg{err: err}
 		}
 		defer client.Close()
-		cwd, _ := os.Getwd()
-		projectDir, _ := config.ProjectDir(cwd)
+		projectDir := spawnDir()
 		rnixEnv := os.Getenv("RNIX_ENV")
 		result, err := client.ResumeWithOptsV3(uuid, true, 0, projectDir, rnixEnv)
 		return forkResultMsg{result: result, err: err}

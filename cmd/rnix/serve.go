@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,7 +22,7 @@ var flagServePort int
 var serveCmd = &cobra.Command{
 	Use:   "serve",
 	Short: "Start OpenAI-compatible HTTP gateway",
-	Long:  "Start an OpenAI-compatible HTTP server that exposes registered LLM providers as standard API endpoints.",
+	Long:  "Start an OpenAI-compatible HTTP server that exposes registered LLM providers as standard API endpoints.\n\nClients must send the API key printed at startup as \"Authorization: Bearer <key>\".\nSet RNIX_SERVE_TOKEN to choose the key yourself.",
 	RunE:  runServe,
 }
 
@@ -55,7 +56,19 @@ func runServe(cmd *cobra.Command, args []string) error {
 	openaiSrv := ipc.NewOpenAIServer(driverReg, addr)
 	openaiSrv.SetDefaultProvider(providersCfg.ResolveDefaultProvider())
 
+	token := os.Getenv("RNIX_SERVE_TOKEN")
+	generated := token == ""
+	if generated {
+		token = rand.Text()
+	}
+	openaiSrv.SetAuthToken(token)
+
 	fmt.Fprintf(os.Stderr, "Serving %d providers on http://%s\n", driverReg.Len(), addr)
+	if generated {
+		fmt.Fprintf(os.Stderr, "API key for this run: %s (set RNIX_SERVE_TOKEN to keep the same key)\n", token)
+	} else {
+		fmt.Fprintln(os.Stderr, "API key: the value of RNIX_SERVE_TOKEN")
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

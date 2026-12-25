@@ -218,7 +218,9 @@ func (t *StdioTransport) Connect(ctx context.Context) error {
 func (t *StdioTransport) startProcessLocked(ctx context.Context) error {
 	cmd := exec.Command(t.config.Command, t.config.Args...)
 	if len(t.config.Env) > 0 {
-		cmd.Env = t.config.Env
+		// The configured variables come on top: without PATH and HOME most servers
+		// (npx, uvx) do not even start.
+		cmd.Env = append(os.Environ(), t.config.Env...)
 	}
 	if t.config.WorkDir != "" {
 		cmd.Dir = t.config.WorkDir
@@ -438,8 +440,8 @@ func (t *StdioTransport) pumpStderr(rc io.ReadCloser) {
 // Call sends a JSON-RPC 2.0 request and returns the result. Story 48.5 layers
 // two opportunistic health checks ahead of the blocking stdio I/O:
 //
-//	L1 (every call, ≤1ms): is the child process alive? If not, fast-fail with
-//	    ErrDeviceDisconnected instead of blocking on the 30s stdout scan (AC1).
+//	L1 (every call, ≤1ms): is the child process alive? If not, restart it with
+//	    backoff; ErrDeviceDisconnected if that fails (AC1).
 //	L2 (only after >30s idle): ping the server (2s budget). On ping failure,
 //	    mark Error and trigger the backoff reconnecter (AC2/AC3).
 //
@@ -459,13 +461,16 @@ func (t *StdioTransport) Call(ctx context.Context, method string, params json.Ra
 		return nil, fmt.Errorf("not connected")
 	}
 
-	// L1 liveness (AC1): a local syscall, ≤1ms. A dead child short-circuits
-	// before any blocking stdio.
+	// L1 liveness (AC1): a local syscall, ≤1ms. A dead child is restarted; this
+	// request has not been sent yet, so nothing runs twice.
 	if !t.isChildAliveLocked() {
 		t.status.Store(int32(vfs.MCPStatusError))
-		return nil, types.NewDriverError("Call", method,
-			fmt.Errorf("mcp child process not alive (pid %d)", t.lastChildPID.Load()),
-			types.ErrDeviceDisconnected)
+		deadPID := t.lastChildPID.Load()
+		if rerr := t.reconnectLocked(ctx); rerr != nil {
+			return nil, types.NewDriverError("Call", method,
+				fmt.Errorf("mcp child process not alive (pid %d), restart failed: %w", deadPID, rerr),
+				types.ErrDeviceDisconnected)
+		}
 	}
 
 	// L2 readiness (AC2): only after >30s idle. Zero overhead on the hot path.

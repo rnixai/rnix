@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Anthropic driver asks for up to 32000 output tokens when streaming without an explicit `max_tokens` (8192 on third-party endpoints, unchanged for Claude 3 models), instead of 4096.
 - Sub-tasks of `rnix apply` may run for 30 minutes instead of 5.
 - Starting an agent with tool restrictions on a CLI provider logs a warning and emits `ToolRestrictionNotEnforced`: those restrictions apply to rnix's own tools, not to the CLI's.
+- `rnix serve` requires an API key: clients send `Authorization: Bearer <key>` with the key printed at startup, or set `RNIX_SERVE_TOKEN` to choose it. Requests for other host names or from other web sites are refused.
+- The `Read`, `Write`, `Edit` and `Grep` tools refuse credential locations (`~/.ssh`, `~/.aws`, `~/.netrc` and similar), rnix's own configuration except its skills and agents, and `/proc`. This does not restrict the shell tool.
+- Agents started outside a project work in the directory of the command instead of the daemon's, and `Write` and `Edit` are confined to it.
+- Sub-tasks of an intent and cron jobs inherit the tool restrictions of the process that created them. A sub-task whose agent cannot be loaded fails instead of running without one.
+- `WebFetch` no longer passes page text to a CLI provider; without an API provider as default it returns the page itself.
 
 ### Fixed
 
@@ -53,6 +58,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Anthropic tool calls cut off by the output limit are reported to the model instead of running with empty arguments.
 - The context limit counts cached prompt tokens for Anthropic, and is no longer compared with the session-wide token total of CLI providers.
 - Gemini: thought signatures of tool calls are kept across turns, results of parallel calls are sent together and matched to the right call, and server errors are retried.
+- `Read` returns a file again when its content is no longer in the conversation or was changed by `Edit`, instead of claiming it is unchanged.
+- `Read` accepts `offset` and `limit`, so all of a large file can be read, and says where to continue.
+- `Write` rejects missing or non-text content instead of emptying the file, and `Edit` with an empty `old_string` no longer replaces an existing file.
+- The check that a file was read before it is overwritten also holds for absolute and unusual spellings of its path.
+- `Glob` and `Grep` support `{a,b}` and `**` anywhere in a pattern, and report malformed patterns.
+- Commands with very large output no longer exhaust the daemon's memory; the start and end are shown and the output (up to 100 MiB) is saved to a file.
+- MCP servers with `env` set keep the inherited environment (`PATH`, `HOME`), and a server that died is restarted on the next call.
+- `WebFetch` falls back to HTTP for hosts without HTTPS.
+- The LSP tools see files that were changed after the language server started.
 - Codex: a session that recovers from a dropped connection is no longer reported as failed and run again; failure messages are kept.
 - Claude and Codex subscription limits are recognised and suspend the process; for Claude it resumes when the limit resets.
 - Claude CLI: installing or repairing the CLI takes effect without restarting the daemon, and a hanging capability check no longer blocks a start.

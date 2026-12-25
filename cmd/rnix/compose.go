@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -246,7 +247,7 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 	projectDir, _ := config.ProjectDir(cwd)
 
 	// 4. Create IPC KernelSpawner adapter
-	spawner := newIPCKernelSpawner(socketPath, projectDir)
+	spawner := newIPCKernelSpawner(socketPath, cmp.Or(projectDir, cwd))
 
 	// 5. Create AgentLoaderFunc (local loading)
 	globalDir, _ := config.GlobalDir()

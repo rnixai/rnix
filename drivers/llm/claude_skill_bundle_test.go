@@ -65,7 +65,7 @@ func TestPrepareClaudeSkillsBundle_EmptyInput(t *testing.T) {
 
 func TestPrepareClaudeSkillsBundle_CreatesSymlinks(t *testing.T) {
 	t.Parallel()
-	projectDir := t.TempDir()
+	projectDir := newTestProject(t)
 
 	// Set up a fake skill source directory
 	skillSrc := filepath.Join(t.TempDir(), "code-analysis")
@@ -112,7 +112,7 @@ func TestPrepareClaudeSkillsBundle_CreatesSymlinks(t *testing.T) {
 
 func TestPrepareClaudeSkillsBundle_Idempotent(t *testing.T) {
 	t.Parallel()
-	projectDir := t.TempDir()
+	projectDir := newTestProject(t)
 	skillSrc := filepath.Join(t.TempDir(), "s")
 	if err := os.MkdirAll(skillSrc, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -146,7 +146,7 @@ func TestPrepareClaudeSkillsBundle_Idempotent(t *testing.T) {
 
 func TestPrepareClaudeSkillsBundle_Race(t *testing.T) {
 	t.Parallel()
-	projectDir := t.TempDir()
+	projectDir := newTestProject(t)
 	skillSrc := filepath.Join(t.TempDir(), "s")
 	if err := os.MkdirAll(skillSrc, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -187,5 +187,28 @@ func TestPrepareClaudeSkillsBundle_Race(t *testing.T) {
 		if len(e.Name()) > 0 && e.Name()[0] == '.' {
 			t.Errorf("leftover tmp directory: %s", e.Name())
 		}
+	}
+}
+
+// newTestProject returns a directory with a .rnix, where bundles stay inside it.
+func newTestProject(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".rnix"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPrepareClaudeSkillsBundle_OutsideProject(t *testing.T) {
+	t.Setenv("RNIX_DATA_DIR", t.TempDir())
+	dir := t.TempDir()
+	root, err := prepareClaudeSkillsBundle(dir, []Skill{{Name: "x", Body: "y", Dir: t.TempDir()}})
+	if err != nil || root == "" {
+		t.Fatalf("root = %q, err = %v", root, err)
+	}
+	// A .rnix would turn the directory into a project.
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("working directory was written to: %v", entries)
 	}
 }

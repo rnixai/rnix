@@ -96,6 +96,20 @@ func DataDir() (string, error) {
 	return filepath.Join(home, ".local", "share", "rnix"), nil
 }
 
+// ScratchDir returns where rnix keeps files such as saved tool output for a
+// working directory: <workDir>/.rnix/data/<name> in a project, otherwise
+// <data dir>/<name>/<directory id>. Creating .rnix would turn an ordinary directory into a
+// project.
+func ScratchDir(workDir, name string) string {
+	rnixDir := filepath.Join(workDir, ".rnix")
+	if info, err := os.Stat(rnixDir); err != nil || !info.IsDir() {
+		if dataDir, err := DataDir(); err == nil {
+			return filepath.Join(dataDir, name, ProjectDataID(workDir))
+		}
+	}
+	return filepath.Join(rnixDir, "data", name)
+}
+
 var unsafeChars = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 var multiDash = regexp.MustCompile(`-{2,}`)
 

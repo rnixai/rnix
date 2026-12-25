@@ -162,6 +162,33 @@ func (k *KernelImpl) restoreAllowedTools(proc *Process, persisted []string) {
 	}
 }
 
+// ChildLimits are the restrictions that whatever a process starts must inherit.
+type ChildLimits struct {
+	AllowedDevices []string
+	AllowedTools   []string
+	DeniedDevices  []string
+}
+
+// ChildLimits derives them for proc. Orchestration devices are not passed on: a
+// process that holds nothing else starts unrestricted children by design.
+func (k *KernelImpl) ChildLimits(proc *Process) ChildLimits {
+	proc.mu.Lock()
+	devices := slices.Clone(proc.AllowedDevices)
+	tools := slices.Clone(proc.AllowedTools)
+	denied := slices.Clone(proc.DeniedDevices)
+	proc.mu.Unlock()
+
+	childDevices := stripOrchestrationDevices(devices)
+	childTools := intersectDevices(tools, expandDevicesToTools(k.deviceRegistry(), childDevices))
+	if len(childTools) == 0 && len(childDevices) == len(devices) {
+		// Nothing orchestration-only was stripped, so an empty intersection
+		// means the parent holds only kernel meta tools. Empty would read as
+		// "unrestricted" in the child — inherit the parent's list instead.
+		childTools = tools
+	}
+	return ChildLimits{AllowedDevices: childDevices, AllowedTools: childTools, DeniedDevices: denied}
+}
+
 // normalizeDeclaredAllowedTools normalizes a skill/agent's declared allowed-tools
 // values into two orthogonal projections. After Story 54.5 a declaration may use
 // semantic tool names ("Read", "Bash", "IntentDecompose", …) instead of device

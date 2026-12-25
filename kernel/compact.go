@@ -234,6 +234,12 @@ func (k *KernelImpl) runMechanicalFallback(proc *Process, target fallbackTarget)
 		out.TokensFreed = pruneRes.TokensFreed
 		out.ReleasableTokens = pruneRes.ReleasableTokens
 	}
+	// Runs before returning on every path: file contents may have been cleared.
+	defer func() {
+		if out.Pruned > 0 || out.DroppedRounds > 0 {
+			k.markReadFilesEvicted(proc)
+		}
+	}()
 
 	if target.NeedSlots > 0 {
 		if dropRes, err := k.ctxMgr.DropOldestRounds(proc.CtxID, rnixctx.DropOpts{NeedSlots: target.NeedSlots}); err != nil {
@@ -490,6 +496,7 @@ func (k *KernelImpl) reclaimLeakedIfNeeded(proc *Process, step int) {
 			proc.PID, step, trigger, res, minTokens)
 		return
 	}
+	k.markReadFilesEvicted(proc)
 
 	args := map[string]any{
 		"step":             step,
@@ -1187,15 +1194,27 @@ func (k *KernelImpl) BuildActiveSkills(proc *Process) []rnixctx.SkillEntry {
 
 // trackReadFile records a file read into the process's ReadFileState for
 // post-compact restore (Story 31.2 AC#5).
-func (k *KernelImpl) trackReadFile(proc *Process, path string, content string, mtime time.Time) {
+func (k *KernelImpl) trackReadFile(proc *Process, absPath string, entry rnixctx.ReadFileEntry) {
 	proc.mu.Lock()
 	defer proc.mu.Unlock()
+	if prev, ok := proc.ReadFileState[absPath]; ok && entry.Partial && !prev.Partial && prev.Mtime.Equal(entry.Mtime) {
+		return // the whole file is known already
+	}
 	if proc.ReadFileState == nil {
 		proc.ReadFileState = make(map[string]rnixctx.ReadFileEntry)
 	}
-	proc.ReadFileState[path] = rnixctx.ReadFileEntry{
-		Content:   content,
-		Timestamp: time.Now(),
-		Mtime:     mtime,
+	entry.Timestamp = time.Now()
+	proc.ReadFileState[absPath] = entry
+}
+
+// markReadFilesEvicted records that tool results were removed from the
+// conversation, so repeated reads must return content again. The entries stay:
+// the files still count as read for the read-before-write check.
+func (k *KernelImpl) markReadFilesEvicted(proc *Process) {
+	proc.mu.Lock()
+	defer proc.mu.Unlock()
+	for path, entry := range proc.ReadFileState {
+		entry.InContext = false
+		proc.ReadFileState[path] = entry
 	}
 }

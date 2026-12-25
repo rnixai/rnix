@@ -134,7 +134,7 @@ other agentskills.io-compatible clients without extra configuration.
 | `rnix daemon stop` | Stop the running daemon |
 | `rnix daemon start` | Start the daemon if not already running |
 | `rnix heartbeat status` | Show daemon heartbeat status |
-| `rnix serve` | Start the OpenAI-compatible HTTP gateway |
+| `rnix serve` | Start the OpenAI-compatible HTTP gateway; clients need the API key it prints (or `RNIX_SERVE_TOKEN`) |
 
 Spawning/execution commands auto-start the daemon. Passive query/attach commands
 such as `ps`, `mcp list`, `top`, `log`, `gdb`, `suspend`, and `resume` dial the

@@ -116,6 +116,9 @@ func TestEndTruncatingAccumulator_ShortMaxChars(t *testing.T) {
 
 func TestWriteOverflow(t *testing.T) {
 	tmpDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(tmpDir, ".rnix"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	content := "overflow content here"
 	path, err := WriteOverflow(content, tmpDir)
@@ -140,6 +143,7 @@ func TestWriteOverflow(t *testing.T) {
 }
 
 func TestWriteOverflow_Dedup(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	tmpDir := t.TempDir()
 
 	content := "same content"

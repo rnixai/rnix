@@ -46,6 +46,14 @@ func (d *HostFSDriver) ToolDefs() []vfs.ToolDef {
 						"type":        "string",
 						"description": "File path relative to the working directory",
 					},
+					"offset": map[string]any{
+						"type":        "integer",
+						"description": "Line number to start reading from (1-based). Only provide it for large files",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Number of lines to read. Only provide it for large files",
+					},
 				},
 				"required": []string{"path"},
 			},
@@ -148,7 +156,7 @@ func (d *HostFSDriver) ToolDefs() []vfs.ToolDef {
 					},
 					"glob": map[string]any{
 						"type":        "string",
-						"description": "File name filter (e.g., \"*.go\")",
+						"description": "File filter (e.g., \"*.go\", \"*.{ts,tsx}\", \"src/**/*.go\")",
 					},
 					"context": map[string]any{
 						"type":        "integer",
@@ -189,7 +197,11 @@ type HostFSFile struct {
 // writeRequest is the JSON payload for /dev/fs command-mode writes.
 type writeRequest struct {
 	Content *string `json:"content"` // pointer to distinguish absent from empty string
-	Op      string  `json:"op"`      // "edit", "glob", "grep"
+	Op      string  `json:"op"`      // "read", "edit", "glob", "grep"
+
+	// read fields
+	Offset int `json:"offset"` // first line, 1-based (0 = 1)
+	Limit  int `json:"limit"`  // number of lines (0 = as many as fit)
 
 	// edit_file fields
 	OldString  *string `json:"old_string"`  // exact match to find
@@ -252,6 +264,7 @@ func (f *HostFSFile) Read(length int) ([]byte, error) {
 	if didTruncate {
 		originalTokens := rnixctx.EstimateTokens(content)
 		shownTokens := rnixctx.EstimateTokens(truncated)
+		nextLine := strings.Count(truncated, "\n") + 1
 
 		var overflowPath string
 		if f.workDir != "" {
@@ -259,6 +272,8 @@ func (f *HostFSFile) Read(length int) ([]byte, error) {
 		}
 
 		truncated += rnixctx.FormatTruncationNotice(originalTokens, shownTokens, overflowPath)
+		// The last shown line may be cut, so continue with it.
+		truncated += fmt.Sprintf("\n[Continue with offset=%d]", nextLine)
 		return []byte(truncated), nil
 	}
 
@@ -266,7 +281,7 @@ func (f *HostFSFile) Read(length int) ([]byte, error) {
 }
 
 // Write executes a filesystem command in command mode.
-// Accepts JSON: {"content": "..."} to write a file, or {"op": "edit"|"glob"|"grep"} for other operations.
+// Accepts JSON: {"content": "..."} to write a file, or {"op": "read"|"edit"|"glob"|"grep"} for other operations.
 func (f *HostFSFile) Write(_ context.Context, data []byte) error {
 	if f.closed {
 		return fmt.Errorf("write to closed hostfs file: %s", f.path)
@@ -281,6 +296,8 @@ func (f *HostFSFile) Write(_ context.Context, data []byte) error {
 	}
 
 	switch {
+	case req.Op == "read":
+		return f.execRead(req)
 	case req.Op == "edit":
 		return f.execEdit(req)
 	case req.Op == "glob":
@@ -290,7 +307,7 @@ func (f *HostFSFile) Write(_ context.Context, data []byte) error {
 	case req.Content != nil:
 		return f.execWrite(*req.Content)
 	default:
-		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("unknown operation: payload must contain \"content\", or \"op\" must be one of: edit, glob, grep"), Code: types.ErrDriver}
+		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("unknown operation: payload must contain \"content\", or \"op\" must be one of: read, edit, glob, grep"), Code: types.ErrDriver}
 	}
 }
 
@@ -329,22 +346,25 @@ func (f *HostFSFile) execEdit(req writeRequest) error {
 		return err
 	}
 
-	data, err := os.ReadFile(f.path)
-	if err != nil {
-		return mapOSError("Write", device, err)
-	}
-
-	content := string(data)
 	oldStr := *req.OldString
 	newStr := *req.NewString
 
+	data, err := os.ReadFile(f.path)
 	if oldStr == "" {
-		if newStr != "" {
-			// Create new file — equivalent to write_file (AC1: skip read-before-write)
+		// An empty old_string creates a file. It must never replace content.
+		switch {
+		case newStr == "":
+			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("old_string and new_string must not both be empty"), Code: types.ErrDriver}
+		case os.IsNotExist(err), err == nil && len(data) == 0:
 			return f.execWrite(newStr)
+		case err == nil:
+			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("old_string is empty but the file already has content: give the text to replace, or use Write to replace the whole file"), Code: types.ErrInvalid}
 		}
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("old_string and new_string must not both be empty"), Code: types.ErrDriver}
 	}
+	if err != nil {
+		return mapOSError("Write", device, err)
+	}
+	content := string(data)
 
 	count := strings.Count(content, oldStr)
 	if count == 0 {
@@ -417,7 +437,7 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 	if f.workDir != "" {
 		absRoot, _ := filepath.Abs(searchRoot)
 		absWork, _ := filepath.Abs(f.workDir)
-		if !strings.HasPrefix(absRoot, absWork+string(filepath.Separator)) && absRoot != absWork {
+		if !isWithin(absRoot, absWork) {
 			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search root outside sandbox"), Code: types.ErrPermission}
 		}
 	}
@@ -427,10 +447,13 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 		limit = maxGlobResults
 	}
 
-	var matches []globEntry
-	pattern := req.Pattern
+	matches := []globEntry{} // "[]", not "null", for the model
+	pattern, err := compileGlob(req.Pattern)
+	if err != nil {
+		return &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
+	}
 
-	err := filepath.WalkDir(searchRoot, func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(searchRoot, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip inaccessible dirs
 		}
@@ -449,7 +472,7 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 			return filepath.SkipDir
 		}
 
-		if matchGlob(pattern, rel) {
+		if pattern.match(rel) {
 			entry := globEntry{Path: rel, IsDir: d.IsDir()}
 			if info, err := d.Info(); err == nil {
 				entry.Size = info.Size()
@@ -483,49 +506,6 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 	}
 	f.response = b
 	return nil
-}
-
-// matchGlob matches a path against a glob pattern with ** support.
-func matchGlob(pattern, name string) bool {
-	// Handle ** (match across directory boundaries)
-	if strings.Contains(pattern, "**") {
-		parts := strings.SplitN(pattern, "**", 2)
-		prefix := parts[0]
-		suffix := strings.TrimPrefix(parts[1], "/")
-		suffix = strings.TrimPrefix(suffix, string(filepath.Separator))
-
-		if prefix != "" {
-			prefix = strings.TrimSuffix(prefix, "/")
-			prefix = strings.TrimSuffix(prefix, string(filepath.Separator))
-			if !strings.HasPrefix(name, prefix+string(filepath.Separator)) && name != prefix {
-				return false
-			}
-		}
-
-		if suffix == "" {
-			return true
-		}
-
-		// Check if any suffix of the path matches the remaining pattern
-		segments := strings.Split(name, string(filepath.Separator))
-		for i := range segments {
-			tail := strings.Join(segments[i:], string(filepath.Separator))
-			// Recurse to handle chained ** in suffix
-			if matchGlob(suffix, tail) {
-				return true
-			}
-			// Also try matching just the filename for patterns like **/*.go
-			if i == len(segments)-1 {
-				if matched, _ := filepath.Match(suffix, segments[i]); matched {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	matched, _ := filepath.Match(pattern, name)
-	return matched
 }
 
 // grepMatch represents a single grep match.
@@ -567,7 +547,7 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 	if f.workDir != "" {
 		absRoot, _ := filepath.Abs(searchRoot)
 		absWork, _ := filepath.Abs(f.workDir)
-		if !strings.HasPrefix(absRoot, absWork+string(filepath.Separator)) && absRoot != absWork {
+		if !isWithin(absRoot, absWork) {
 			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search path outside sandbox"), Code: types.ErrPermission}
 		}
 	}
@@ -595,13 +575,31 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 
 	var globFilter func(string) bool
 	if req.Glob != "" {
-		globFilter = func(name string) bool {
-			matched, _ := filepath.Match(req.Glob, filepath.Base(name))
-			return matched
+		glob, err := compileGlob(req.Glob)
+		if err != nil {
+			return &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
+		}
+		hasDir := strings.Contains(req.Glob, "/")
+		globFilter = func(p string) bool {
+			if !hasDir {
+				return glob.match(filepath.Base(p))
+			}
+			// Relative to the search path, or to the working directory as in ripgrep.
+			for _, root := range []string{searchRoot, f.workDir} {
+				if rel, err := filepath.Rel(root, p); root != "" && err == nil && glob.match(rel) {
+					return true
+				}
+			}
+			return false
 		}
 	}
 
-	var results []grepMatch
+	protect := newProtection(f.workDir)
+	if err := protect.check("Write", searchRoot); err != nil {
+		return err
+	}
+
+	results := []grepMatch{} // "[]", not "null", for the model
 	totalMatches := 0
 
 	walkErr := filepath.WalkDir(searchRoot, func(p string, d os.DirEntry, err error) error {
@@ -613,6 +611,9 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 			if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".rnix" {
 				return filepath.SkipDir
 			}
+			if abs, err := filepath.Abs(p); err == nil && protect.covers(abs) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if totalMatches >= limit {
@@ -620,7 +621,17 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 		}
 
 		rel, _ := filepath.Rel(searchRoot, p)
-		if globFilter != nil && !globFilter(rel) {
+		if rel == "." { // the search path is a file
+			rel = filepath.Base(p)
+		}
+		if globFilter != nil && !globFilter(p) {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if protect.check("Write", p) != nil {
+				return nil
+			}
+		} else if abs, err := filepath.Abs(p); err == nil && protect.covers(abs) {
 			return nil
 		}
 
@@ -797,7 +808,7 @@ func (f *HostFSFile) checkSandbox() error {
 	if err != nil {
 		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("cannot resolve workDir: %w", err), Code: types.ErrDriver}
 	}
-	if !strings.HasPrefix(absPath, absWorkDir+string(filepath.Separator)) && absPath != absWorkDir {
+	if !isWithin(absPath, absWorkDir) {
 		return &types.DriverError{
 			Op: "Write", Device: "/dev/fs",
 			Err:  fmt.Errorf("path outside sandbox: %s is not within %s", absPath, absWorkDir),
@@ -844,6 +855,16 @@ func (f *HostFSFile) Stat() (vfs.FileStat, error) {
 		IsDevice:   false,
 		DevicePath: "/dev/fs",
 	}, nil
+}
+
+// ResolvePath returns the absolute host path that a tool's path argument refers to
+// for a process with the given working directory.
+func ResolvePath(path, workDir string) string {
+	resolved := resolvePath("/"+path, workDir)
+	if abs, err := filepath.Abs(resolved); err == nil {
+		return abs
+	}
+	return resolved
 }
 
 // resolvePath resolves a VFS subpath to a host filesystem path using workDir.
@@ -901,6 +922,9 @@ func FileFactory() vfs.VFSFileFactory {
 		}
 
 		// Read mode: open the file immediately.
+		if err := newProtection(workDir).check("Open", resolved); err != nil {
+			return nil, err
+		}
 		f, err := os.Open(resolved)
 		if err != nil {
 			return nil, mapOSError("Open", device, err)

@@ -23,6 +23,12 @@ type CronJob struct {
 	Durable    bool      `json:"durable"`
 	ProjectDir string    `json:"project_dir,omitempty"` // project of the creating process; empty = none
 	CreatorPID types.PID `json:"creator_pid"`
+
+	// Restrictions of the creating process; its jobs run under them too.
+	AllowedDevices []string `json:"allowed_devices,omitempty"`
+	AllowedTools   []string `json:"allowed_tools,omitempty"`
+	DeniedDevices  []string `json:"denied_devices,omitempty"`
+
 	CreatedAt  time.Time `json:"created_at"`
 	NextRun    time.Time `json:"next_run"`
 	LastRun    time.Time `json:"last_run,omitzero"`
@@ -62,8 +68,8 @@ func (s *JobStore) Count() int {
 	return count
 }
 
-// Add creates a new cron job and persists if durable.
-func (s *JobStore) Add(schedule, prompt, agent, projectDir string, durable bool, nextRun time.Time) (*CronJob, error) {
+// Add stores spec as a new job with a fresh ID, and persists it if durable.
+func (s *JobStore) Add(spec CronJob) (*CronJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -72,20 +78,13 @@ func (s *JobStore) Add(schedule, prompt, agent, projectDir string, durable bool,
 	}
 
 	id := fmt.Sprintf("cron-%d", s.counter.Add(1))
-	job := &CronJob{
-		ID:         id,
-		Schedule:   schedule,
-		Prompt:     prompt,
-		Agent:      agent,
-		Durable:    durable,
-		ProjectDir: projectDir,
-		CreatedAt:  time.Now(),
-		NextRun:    nextRun,
-	}
+	job := &spec
+	job.ID = id
+	job.CreatedAt = time.Now()
 
 	s.jobs.Store(id, job)
 
-	if durable {
+	if job.Durable {
 		if err := s.persist(); err != nil {
 			return job, fmt.Errorf("persist failed: %w", err)
 		}

@@ -176,10 +176,9 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 
 	// 8. Resume target via daemon — Epic 42 fix: pass ProjectDir + RNIX_ENV so
 	// the resumed compose node inherits project-level API keys.
-	cwd, _ := os.Getwd()
-	projectDir, _ := config.ProjectDir(cwd)
+	workDir := spawnDir()
 	rnixEnv := os.Getenv("RNIX_ENV")
-	resumeResp, err := client.ResumeWithOptsV3(target.UUID, flagComposeResumeFork, flagComposeResumeFromStep, projectDir, rnixEnv)
+	resumeResp, err := client.ResumeWithOptsV3(target.UUID, flagComposeResumeFork, flagComposeResumeFromStep, workDir, rnixEnv)
 	if err != nil {
 		outputError(renderer, mode, "compose-resume", err.Error(),
 			fmt.Sprintf("resume failed for UUID %s", target.UUID),
@@ -197,7 +196,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	spawner := newIPCKernelSpawner(ipc.SocketPath(), projectDir)
+	spawner := newIPCKernelSpawner(ipc.SocketPath(), workDir)
 	spawner.interrupt.Track(resumeResp.PID)
 	defer watchInterrupts(func() {
 		if mode != ui.ModeJSON && mode != ui.ModeQuiet {
@@ -253,7 +252,6 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	if projectErr != nil {
 		fmt.Fprintf(os.Stderr, "[compose-resume] warning: config.ProjectDir failed: %v (skill/agent search confined to global dir)\n", projectErr)
 	}
-	spawner.projectDir = projectDir
 	spawner.interrupt.Done(resumeResp.PID)
 	globalDir, globalErr := config.GlobalDir()
 	if globalErr != nil {

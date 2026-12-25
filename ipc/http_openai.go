@@ -2,11 +2,14 @@ package ipc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -24,6 +27,7 @@ type OpenAIServer struct {
 	driverReg       *llm.DriverRegistry
 	listenAddr      string       // default "127.0.0.1:8080"
 	server          *http.Server // set by ListenAndServe
+	authToken       string       // required as Bearer token on /v1/; "" = not required
 	defaultProvider string       // fallback provider when model name doesn't match any provider
 }
 
@@ -42,6 +46,67 @@ func (s *OpenAIServer) SetDefaultProvider(name string) {
 	s.defaultProvider = name
 }
 
+// SetAuthToken makes every /v1/ request require "Authorization: Bearer <token>".
+func (s *OpenAIServer) SetAuthToken(token string) {
+	s.authToken = token
+}
+
+// handler is buildMux behind the access checks.
+//
+// The gateway spends the user's quota and listens where any local program and,
+// through the browser, any web page can reach it. The Host check defeats DNS
+// rebinding, the Origin check plain cross-site requests, the token the rest.
+func (s *OpenAIServer) handler() http.Handler {
+	mux := s.buildMux()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.allowedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "invalid_request_error", "forbidden_host",
+				"This gateway only answers requests addressed to the local machine")
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || !s.allowedHost(u.Host) {
+				writeError(w, http.StatusForbidden, "invalid_request_error", "forbidden_origin",
+					"Requests from other web sites are not allowed")
+				return
+			}
+		}
+		if s.authToken != "" && r.URL.Path != "/health" {
+			scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+			if !strings.EqualFold(scheme, "Bearer") ||
+				subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(s.authToken)) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key",
+					"Missing or wrong API key: use the key that 'rnix serve' printed at startup, or the value of RNIX_SERVE_TOKEN")
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// allowedHost reports whether a Host header or origin host (with optional port)
+// names the loopback interface or the address the server was told to listen on.
+func (s *OpenAIServer) allowedHost(hostport string) bool {
+	host := hostOnly(hostport)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") || strings.EqualFold(host, hostOnly(s.listenAddr)) {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func hostOnly(hostport string) string {
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		return host
+	}
+	return strings.Trim(hostport, "[]")
+}
+
 // buildMux creates the ServeMux with all registered routes.
 func (s *OpenAIServer) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -53,10 +118,9 @@ func (s *OpenAIServer) buildMux() *http.ServeMux {
 
 // ListenAndServe starts the HTTP server on the configured listen address.
 func (s *OpenAIServer) ListenAndServe() error {
-	mux := s.buildMux()
 	s.server = &http.Server{
 		Addr:              s.listenAddr,
-		Handler:           mux,
+		Handler:           s.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	return s.server.ListenAndServe()

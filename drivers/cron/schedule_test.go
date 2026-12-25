@@ -11,7 +11,7 @@ import (
 
 func addJob(t *testing.T, d *CronDriver, durable bool) *CronJob {
 	t.Helper()
-	job, err := d.store.Add("@hourly", "p", "stem", "", durable, time.Now().Add(time.Hour))
+	job, err := d.store.Add(CronJob{Schedule: "@hourly", Prompt: "p", Agent: "stem", Durable: durable, NextRun: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,8 +3,8 @@ A search operation built on regex matching, similar to ripgrep.
 Usage:
 - ALWAYS use Grep for content search tasks. NEVER invoke `grep` or `rg` via Bash. The Grep operation has been optimized for correct permissions, sandbox enforcement, and context-aware output
 - Supports full regex syntax (e.g., "log.*Error", "function\\s+\\w+")
-- Filter files with the glob parameter (e.g., "*.js", "**/*.tsx")
-- Output modes: "files_with_matches" shows only file paths (default), "content" shows matching lines with context, "count" shows match counts per file
+- Filter files with the glob parameter (e.g., "*.js", "*.{ts,tsx}", "src/**/*.tsx"). A pattern without "/" matches the file name in any directory
+- Output modes: "content" shows matching lines with line numbers (default), "files_with_matches" shows only file paths, "count" shows match counts per file
 - When you are doing an open-ended search that may require multiple rounds, consider spawning a child process instead
 - Pattern syntax: Uses regex (not shell glob) — literal braces need escaping (use `interface\{\}` to find `interface{}` in Go code)
 - By default, patterns match within single lines only
@@ -12,9 +12,9 @@ Usage:
 Parameters:
 - pattern: Regular expression to search for
 - path: Directory or file to search in (default: process working directory)
-- output_mode: One of "files_with_matches" (default), "content", or "count"
+- output_mode: One of "content" (default), "files_with_matches", or "count"
 - case_insensitive: Ignore case when matching (default: false)
-- glob: File name filter (e.g., "*.go")
+- glob: File filter (e.g., "*.go", "src/**/*.go")
 - context: Number of context lines around matches (only with output_mode "content")
 - head_limit: Maximum number of results to return
 

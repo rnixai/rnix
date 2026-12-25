@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/rnixai/rnix/agtest"
-	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/spf13/cobra"
@@ -244,11 +243,7 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 	// req.ProjectDir is set (ipc/server_spawn.go per-spawn merge). The spawn CLI
 	// path fills this from config.ProjectDir(cwd) — mirror it here (Story 68.2
 	// 裁决 5) or the replay provider declaration never takes effect.
-	if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-		if projectDir, pdErr := config.ProjectDir(cwd); pdErr == nil {
-			req.ProjectDir = projectDir
-		}
-	}
+	req.ProjectDir = spawnDir()
 	if tc.Timeout > 0 {
 		req.TimeoutMs = int64(tc.Timeout)
 	} else if deadline, ok := ctx.Deadline(); ok {

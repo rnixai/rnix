@@ -2,7 +2,6 @@
 package shell
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -200,7 +199,8 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 	applyProcessGroupIsolation(cmd)
 	cmd.WaitDelay = waitDelay
 
-	var combined bytes.Buffer
+	combined := outputBuffer{workDir: f.workDir}
+	defer combined.finish()
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined
 
@@ -213,7 +213,7 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 	// message is the agent's only window into the captured output.
 	if ctx.Err() == context.DeadlineExceeded {
 		fmt.Fprintf(&combined, "\n[command timed out after %v; partial output above]", timeout)
-		f.response = f.finalizeResponse(combined.String())
+		f.response = f.finalizeResponse(&combined)
 		f.offset = 0
 		return &types.DriverError{
 			Op:     "Write",
@@ -231,7 +231,7 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 	// generic "command execution failed" branch and was discarded.
 	if ctx.Err() == context.Canceled {
 		fmt.Fprint(&combined, "\n[command canceled before completion; partial output above]")
-		f.response = f.finalizeResponse(combined.String())
+		f.response = f.finalizeResponse(&combined)
 		f.offset = 0
 		return &types.DriverError{
 			Op:     "Write",
@@ -248,7 +248,7 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 	// of discarding everything as a hard ErrTimeout (the legacy `||` bug).
 	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {
 		fmt.Fprintf(&combined, "\n[warning: a background process held the output pipe open past the %v grace window; the command itself completed]", waitDelay)
-		f.response = f.finalizeResponse(combined.String())
+		f.response = f.finalizeResponse(&combined)
 		f.offset = 0
 		return nil
 	}
@@ -263,7 +263,7 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 		}
 	}
 
-	f.response = f.finalizeResponse(combined.String())
+	f.response = f.finalizeResponse(&combined)
 	f.offset = 0
 
 	return nil
@@ -273,7 +273,23 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 // (EndTruncatingAccumulator + overflow spill) and returns the bytes to buffer
 // as f.response. Shared by the success, timeout (AC4), and ErrWaitDelay (AC5)
 // paths so partial output is truncated consistently.
-func (f *ShellFile) finalizeResponse(output string) []byte {
+func (f *ShellFile) finalizeResponse(out *outputBuffer) []byte {
+	if out.overflowed() {
+		total, path := out.total, out.finish()
+		head := firstPart(string(out.head), headLines, maxOutputChars/2)
+		tail := lastPart(string(out.tail), tailLines, maxOutputChars/2)
+		result := fmt.Sprintf("%s\n... [output too large: %d bytes in total, only its start and end are shown] ...\n%s", head, total, tail)
+		switch {
+		case path == "":
+		case out.saved < total:
+			result += fmt.Sprintf("\n[First %d bytes of the output saved to %s]", out.saved, path)
+		default:
+			result += fmt.Sprintf("\n[Full output saved to %s]", path)
+		}
+		return []byte(result)
+	}
+
+	output := string(out.head)
 	truncated, didTruncate := rnixctx.EndTruncatingAccumulator(output, maxOutputChars, headLines, tailLines)
 	if !didTruncate {
 		return []byte(output)

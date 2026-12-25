@@ -273,6 +273,16 @@ func (d *WebDriver) setCache(rawURL, content string) {
 	d.cache[rawURL] = cacheEntry{data: content, expiresAt: time.Now().Add(cacheTTL)}
 }
 
+func (d *WebDriver) get(ctx context.Context, rawURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating request: %w", err)
+	}
+	req.Header.Set("User-Agent", "Rnix/1.0 (Agent OS)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain,*/*")
+	return d.httpClient.Do(req)
+}
+
 // fetch retrieves a URL, converting HTML to Markdown.
 func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, error) {
 	// Validate URL
@@ -284,40 +294,32 @@ func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, e
 		return "", fmt.Errorf("invalid URL: missing scheme or host")
 	}
 
-	// Auto-upgrade HTTP → HTTPS
-	fetchURL := rawURL
+	// Auto-upgrade HTTP → HTTPS, but keep the original URL: not every host has HTTPS.
+	urls := []string{rawURL}
 	if parsed.Scheme == "http" {
-		parsed.Scheme = "https"
-		fetchURL = parsed.String()
+		secure := *parsed
+		secure.Scheme = "https"
+		urls = []string{secure.String(), rawURL}
 	}
 
 	// Check cache
-	if cached, ok := d.getCached(fetchURL); ok {
-		return d.formatResult(ctx, cached, prompt)
+	for _, u := range urls {
+		if cached, ok := d.getCached(u); ok {
+			return d.formatResult(ctx, cached, prompt)
+		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("creating request: %w", err)
-	}
-	req.Header.Set("User-Agent", "Rnix/1.0 (Agent OS)")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain,*/*")
-
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		// If HTTPS upgrade failed, retry with original HTTP URL
-		if parsed.Scheme == "http" && fetchURL != rawURL {
-			req2, err2 := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-			if err2 != nil {
-				return "", fmt.Errorf("fetch failed (HTTPS): %w; HTTP fallback failed: %w", err, err2)
-			}
-			req2.Header.Set("User-Agent", "Rnix/1.0 (Agent OS)")
-			resp, err = d.httpClient.Do(req2)
-			if err != nil {
-				return "", fmt.Errorf("fetch failed: %w", err)
-			}
-			fetchURL = rawURL
-		} else {
+	var (
+		resp     *http.Response
+		fetchURL string
+	)
+	for i, u := range urls {
+		fetchURL = u
+		resp, err = d.get(ctx, u)
+		if err == nil {
+			break
+		}
+		if i == len(urls)-1 || ctx.Err() != nil {
 			return "", fmt.Errorf("fetch failed: %w", err)
 		}
 	}

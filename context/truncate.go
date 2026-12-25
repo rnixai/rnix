@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/rnixai/rnix/internal/config"
 )
 
 // TruncateResult truncates content if it exceeds maxTokens.
@@ -52,8 +55,9 @@ func FormatTruncationNotice(originalTokens, shownTokens int, overflowPath string
 }
 
 // EndTruncatingAccumulator truncates long output by keeping the first headLines
-// and last tailLines, inserting a truncation notice in between.
-// If the content has fewer lines than headLines+tailLines, it is returned as-is.
+// and last tailLines, inserting a truncation notice in between. Output that is
+// far over maxChars (few but long lines) is cut by size instead, so the result
+// stays within twice maxChars plus the notice.
 func EndTruncatingAccumulator(content string, maxChars int, headLines int, tailLines int) (string, bool) {
 	if maxChars <= 0 || len(content) <= maxChars {
 		return content, false
@@ -61,28 +65,44 @@ func EndTruncatingAccumulator(content string, maxChars int, headLines int, tailL
 
 	lines := strings.Split(content, "\n")
 	totalLines := len(lines)
-
-	if totalLines <= headLines+tailLines {
-		return content, false
+	if totalLines > headLines+tailLines {
+		head := strings.Join(lines[:headLines], "\n")
+		tail := strings.Join(lines[totalLines-tailLines:], "\n")
+		if len(head)+len(tail) <= 2*maxChars {
+			notice := fmt.Sprintf("\n... [%d lines truncated, showing first %d + last %d lines] ...\n",
+				totalLines-headLines-tailLines, headLines, tailLines)
+			return head + notice + tail, true
+		}
 	}
 
-	head := lines[:headLines]
-	tail := lines[totalLines-tailLines:]
-	truncatedCount := totalLines - headLines - tailLines
-
-	notice := fmt.Sprintf("\n... [%d lines truncated, showing first %d + last %d lines] ...\n",
-		truncatedCount, headLines, tailLines)
-
-	result := strings.Join(head, "\n") + notice + strings.Join(tail, "\n")
-	return result, true
+	head := content[:runeBoundary(content, maxChars/2)]
+	tail := content[runeBoundary(content, len(content)-maxChars/2):]
+	notice := fmt.Sprintf("\n... [%d bytes truncated, showing first %d + last %d bytes] ...\n",
+		len(content)-len(head)-len(tail), len(head), len(tail))
+	return head + notice + tail, true
 }
 
-// WriteOverflow writes content to an overflow file under the given base directory.
+// runeBoundary returns the start of the character that contains byte i.
+func runeBoundary(s string, i int) int {
+	for back := 0; back < utf8.UTFMax && i-back > 0; back++ {
+		if utf8.RuneStart(s[i-back]) {
+			return i - back
+		}
+	}
+	return i
+}
+
+// OverflowDir is where full copies of truncated output go.
+func OverflowDir(baseDir string) string {
+	return config.ScratchDir(baseDir, "overflow")
+}
+
+// WriteOverflow writes content to an overflow file for the given working directory.
 // Returns the path to the overflow file.
 // The filename is derived from the SHA256 hash of the content (first 16 hex chars).
 func WriteOverflow(content string, baseDir string) (string, error) {
-	overflowDir := filepath.Join(baseDir, ".rnix", "data", "overflow")
-	if err := os.MkdirAll(overflowDir, 0o755); err != nil {
+	overflowDir := OverflowDir(baseDir)
+	if err := os.MkdirAll(overflowDir, 0o700); err != nil {
 		return "", fmt.Errorf("create overflow dir: %w", err)
 	}
 
@@ -90,7 +110,7 @@ func WriteOverflow(content string, baseDir string) (string, error) {
 	filename := fmt.Sprintf("%x", hash[:8]) // first 16 hex chars (8 bytes)
 	path := filepath.Join(overflowDir, filename)
 
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		return "", fmt.Errorf("write overflow file: %w", err)
 	}
 

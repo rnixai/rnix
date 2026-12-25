@@ -11,9 +11,14 @@ import (
 
 // ReadFileEntry records a file's content and when it was last read.
 type ReadFileEntry struct {
+	Path      string // as the model wrote it; state maps are keyed by absolute path
 	Content   string
+	Partial   bool // Content is only a part of the file
 	Timestamp time.Time
 	Mtime     time.Time // file modification time at read
+	// InContext reports that the conversation still holds this Content as a tool
+	// result, so a repeated read may refer to it.
+	InContext bool
 }
 
 // SkillEntry represents a loaded skill's name and body content.
@@ -481,9 +486,16 @@ func restoreFiles(state map[string]ReadFileEntry) []Message {
 			break
 		}
 
+		name := item.entry.Path
+		if name == "" {
+			name = item.path
+		}
+		if item.entry.Partial {
+			name += " (partial)"
+		}
 		messages = append(messages, Message{
 			Role:    RoleUser,
-			Content: fmt.Sprintf("[Post-compact restore: file] %s\n%s", item.path, content),
+			Content: fmt.Sprintf("[Post-compact restore: file] %s\n%s", name, content),
 		})
 		totalTokens += tokens
 		count++

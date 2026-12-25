@@ -5,7 +5,6 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/spf13/cobra"
@@ -104,8 +103,7 @@ func runResume(cmd *cobra.Command, args []string) error {
 	// (project .env / providers.yaml / LLMFileOpener). Without this, resumed
 	// processes fall back to the global VFS driver and lose project-level API
 	// keys (Dashboard `r` 401 root cause).
-	cwd, _ := os.Getwd()
-	projectDir, _ := config.ProjectDir(cwd)
+	projectDir := spawnDir()
 	rnixEnv := os.Getenv("RNIX_ENV")
 
 	resp, err := client.ResumeWithRequest(ipc.ResumeRequest{

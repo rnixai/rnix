@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -533,8 +534,7 @@ func runRoot(cmd *cobra.Command, args []string) error {
 	}
 
 	// Discover project directory (CLI-side, passed to daemon via IPC)
-	cwd, _ := os.Getwd()
-	projectDir, _ := config.ProjectDir(cwd)
+	projectDir := spawnDir()
 
 	client, err := ipc.EnsureDaemon()
 	if err != nil {
@@ -2191,7 +2191,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	intentDecomposer := intent.NewDecomposer(vfsCaller)
 	intentSpawner := &ipc.IntentKernelSpawner{
 		SpawnFunc: func(ctx context.Context, node *intent.IntentNode) (types.PID, error) {
-			agentInfo, _ := agentLoader.Load(node.Agent)
 			opts := kernel.SpawnOpts{Model: node.Model, Provider: node.Provider}
 			if cfg := intentdriver.ProjectConfigFromContext(ctx); cfg != nil {
 				if pc, ok := cfg.(*config.ProjectConfig); ok {
@@ -2204,6 +2203,16 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 				opts.Depth = cpInfo.Depth + 1
 				if caller, ok := k.GetProcess(cpInfo.PID); ok {
 					callerProvider, callerModel = caller.Provider, caller.Model
+					limits := k.ChildLimits(caller)
+					opts.AllowedDevices, opts.AllowedTools, opts.DeniedDevices = limits.AllowedDevices, limits.AllowedTools, limits.DeniedDevices
+				}
+			}
+			var agentInfo *agents.AgentInfo
+			if node.Agent != "" {
+				// Without its agent the task would run without the agent's limits.
+				var err error
+				if agentInfo, err = loadProjectAgent(node.Agent, opts.ProjectConfig, agentLoader.Load); err != nil {
+					return 0, fmt.Errorf("load agent %q: %w", node.Agent, err)
 				}
 			}
 			// F3 (model routing 401): inherit the caller's provider/model when the
@@ -2214,7 +2223,9 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 				knownProviders[i] = p.Name
 			}
 			opts.Provider, opts.Model = resolveChildSpawnRouting(opts.Provider, opts.Model, callerProvider, callerModel, knownProviders)
-			opts.DeniedDevices = []string{"/dev/intent"}
+			if !slices.Contains(opts.DeniedDevices, "/dev/intent") {
+				opts.DeniedDevices = append(opts.DeniedDevices, "/dev/intent")
+			}
 			opts.MaxTurns = 30
 			opts.MaxTokens = 500_000
 			// F4: prepend completed upstream dependency results so sequential
@@ -2299,7 +2310,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// /dev/cron (Story 33-2) — scheduled recurring jobs
 	cronDataDir := filepath.Join(dataDir, "cron")
 	cronDriver := cron.NewDriver(cronDataDir, func(job cron.CronJob) (types.PID, error) {
-		var opts kernel.SpawnOpts
+		opts := kernel.SpawnOpts{AllowedDevices: job.AllowedDevices, AllowedTools: job.AllowedTools, DeniedDevices: job.DeniedDevices}
 		if job.ProjectDir != "" {
 			pc, err := srv.LoadProjectConfig(job.ProjectDir)
 			if err != nil {
@@ -2307,7 +2318,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			}
 			opts.ProjectConfig = pc
 		}
-		agentInfo, err := loadCronAgent(job.Agent, opts.ProjectConfig, agentLoader.Load)
+		agentInfo, err := loadProjectAgent(job.Agent, opts.ProjectConfig, agentLoader.Load)
 		if err != nil {
 			return 0, fmt.Errorf("cron: load agent %q: %w", job.Agent, err)
 		}
@@ -2316,6 +2327,15 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			go func() { _, _ = k.Wait(pid) }() // nobody else collects the result
 		}
 		return pid, err
+	})
+	cronDriver.SetLimitsFunc(func(job *cron.CronJob) error {
+		creator, ok := k.GetProcess(job.CreatorPID)
+		if !ok {
+			return fmt.Errorf("creating process %d not found", job.CreatorPID)
+		}
+		limits := k.ChildLimits(creator)
+		job.AllowedDevices, job.AllowedTools, job.DeniedDevices = limits.AllowedDevices, limits.AllowedTools, limits.DeniedDevices
+		return nil
 	})
 	_ = devReg.RegisterWithDriver("/dev/cron", cron.FileFactory(cronDriver), cronDriver)
 	defer cronDriver.Close()
@@ -2462,8 +2482,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// loadCronAgent prefers the agent definition of the project the job belongs to.
-func loadCronAgent(name string, pc *config.ProjectConfig, global func(string) (*agents.AgentInfo, error)) (*agents.AgentInfo, error) {
+// loadProjectAgent prefers the agent definition of the project over the global one.
+func loadProjectAgent(name string, pc *config.ProjectConfig, global func(string) (*agents.AgentInfo, error)) (*agents.AgentInfo, error) {
 	if pc == nil || pc.AgentLoader == nil {
 		return global(name)
 	}
@@ -2476,6 +2496,20 @@ func loadCronAgent(name string, pc *config.ProjectConfig, global func(string) (*
 		return nil, fmt.Errorf("unexpected agent type %T", loaded)
 	}
 	return info, nil
+}
+
+// spawnDir returns the directory agents started from here work in: the project
+// root, or the current directory outside a project. Without it their tools would
+// run wherever the daemon happened to be started.
+func spawnDir() string {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	if dir, err := config.ProjectDir(cwd); err == nil && dir != "" {
+		return dir
+	}
+	return cwd
 }
 
 // watchDaemonSignals is the only receiver of sigCh. The returned channel closes on
@@ -2621,6 +2655,13 @@ func newLLMExtractor(driverReg *llm.DriverRegistry, cfg *llm.ProvidersConfig) we
 	driver, ok := driverReg.Get(providerName)
 	if !ok {
 		return nil
+	}
+	for _, p := range cfg.Providers {
+		if p.Name == providerName && llm.IsCLIDriver(p.Driver) {
+			// A CLI provider is a full agent with its own tools. It must not be
+			// started on the text of an arbitrary web page.
+			return nil
+		}
 	}
 	// Use the provider's default model — the provider config should point to
 	// a fast model suitable for utility calls.

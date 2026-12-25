@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"cmp"
 	"fmt"
 	"os"
 	"strconv"
@@ -82,7 +83,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 		FallbackModel:    flagFallbackModel,
 		FallbackProvider: flagFallbackProvider,
 		ReasoningEffort:  flagReasoningEffort,
-		ProjectDir:       projectDir,
+		ProjectDir:       cmp.Or(projectDir, cwd),
 		RnixEnv:          os.Getenv("RNIX_ENV"),
 	}
 

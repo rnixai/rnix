@@ -221,7 +221,8 @@ func isSpawnParentNotFound(err error) bool {
 
 // resolveProjectContext builds a ProjectConfig and project-aware agent loader for a spawn request.
 // If projectDir is empty, returns (nil, s.agentLoader, nil) — pure global mode.
-// If projectDir is non-empty, loads .env files, merges project providers with global,
+// If projectDir has no .rnix/, the config only carries it as working directory.
+// Otherwise loads .env files, merges project providers with global,
 // creates project-level LLM drivers, and builds project-aware loaders.
 func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.ProjectConfig, AgentLoaderFunc, error) {
 	if projectDir == "" {
@@ -239,10 +240,12 @@ func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.Proj
 		return nil, s.agentLoader, nil
 	}
 
-	// Safety: verify projectDir contains a .rnix/ subdirectory
 	if _, err := os.Stat(filepath.Join(projectDir, ".rnix")); err != nil {
-		// No .rnix/ directory — fall back to global mode
-		return nil, s.agentLoader, nil
+		if info, err := os.Stat(projectDir); err != nil || !info.IsDir() {
+			return nil, s.agentLoader, nil
+		}
+		// Not a project: global configuration, but the caller's directory.
+		return &config.ProjectConfig{ProjectDir: projectDir}, s.agentLoader, nil
 	}
 
 	// F-02: Validate rnixEnv early (also validated in LoadDotenvDir, but defense-in-depth)

@@ -5,6 +5,9 @@ package mcp
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -70,17 +73,8 @@ func swapNowFunc(t *testing.T, fn func() time.Time) {
 	t.Cleanup(func() { nowFunc = old })
 }
 
-// -----------------------------------------------------------------------------
-// _010: L1 — child killed → Call returns ErrDeviceDisconnected FAST (< 2s),
-//
-//	NOT after the 30s mcpCallTimeout stdio scan. (AC1)
-//
-// -----------------------------------------------------------------------------
-func TestATDD_48_5_010_L1_ChildDead_FastFailDeviceDisconnected(t *testing.T) {
-	tr := connectMock(t, mockMCPServer)
-	defer tr.Close()
-
-	// Kill the child out from under the transport (simulates server crash).
+func killChild(t *testing.T, tr *StdioTransport) {
+	t.Helper()
 	pid := tr.lastChildPID.Load()
 	if pid <= 0 {
 		t.Fatalf("lastChildPID not set: %d", pid)
@@ -90,28 +84,76 @@ func TestATDD_48_5_010_L1_ChildDead_FastFailDeviceDisconnected(t *testing.T) {
 	}
 	// Give the kernel a beat to reap the PID so syscall.Kill(pid,0) reports ESRCH.
 	time.Sleep(100 * time.Millisecond)
+}
+
+// _010: L1 — child killed → Call restarts the server and succeeds. (AC1; until
+// the 2026-12 audit it failed for good, while L2 did reconnect.)
+func TestATDD_48_5_010_L1_ChildDead_Reconnects(t *testing.T) {
+	tr := connectWithTools(t, fastBackoff(3))
+	defer tr.Close()
+	killChild(t, tr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := tr.Call(ctx, "tools/call", nil); err != nil {
+		t.Fatalf("Call after the server died: %v", err)
+	}
+	if tr.Status() != vfs.MCPStatusConnected || tr.ReconnectCount() != 1 {
+		t.Errorf("Status = %v, ReconnectCount = %d; want Connected, 1", tr.Status(), tr.ReconnectCount())
+	}
+}
+
+// _010b: a server that cannot be restarted → ErrDeviceDisconnected, without
+// waiting for the 30s stdio scan.
+func TestATDD_48_5_010b_L1_ChildDead_RestartFails(t *testing.T) {
+	tr := connectWithTools(t, fastBackoff(3))
+	defer tr.Close()
+	killChild(t, tr)
+	tr.config.Command = "/nonexistent/mcp-binary-48-5"
+	tr.config.Args = nil
 
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-
 	start := time.Now()
 	_, err := tr.Call(ctx, "tools/call", nil)
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("Call succeeded against a dead child; want ErrDeviceDisconnected")
-	}
-	// Must be the L1 sentinel, NOT a generic stdio read error.
 	var de *types.DriverError
 	if !errors.As(err, &de) || de.Code != types.ErrDeviceDisconnected {
-		t.Fatalf("error = %v (code mismatch); want *types.DriverError{Code: ErrDeviceDisconnected}", err)
+		t.Fatalf("error = %v; want *types.DriverError{Code: ErrDeviceDisconnected}", err)
 	}
-	// Fast-fail: L1 is a local syscall, must NOT wait on the 30s scan.
-	if elapsed > 2*time.Second {
-		t.Errorf("Call took %v — L1 did not short-circuit before the 30s stdio scan", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Call took %v", elapsed)
 	}
 	if tr.Status() == vfs.MCPStatusConnected {
-		t.Errorf("Status still Connected after L1 detected dead child")
+		t.Error("Status still Connected")
+	}
+}
+
+// Configured variables are added to the environment, not put in its place:
+// without PATH and HOME, npx and uvx servers do not start.
+func TestStdioTransport_EnvKeepsInheritedVariables(t *testing.T) {
+	t.Setenv("MCP_TEST_INHERITED", "kept")
+	t.Setenv("MCP_TEST_OVERRIDE", "old")
+	out := filepath.Join(t.TempDir(), "env")
+	tr := NewStdioTransport(TransportConfig{
+		Command:       "bash",
+		Args:          []string{"-c", "env > " + out + "\n" + mockMCPWithTools},
+		Env:           []string{"MCP_TEST_OVERRIDE=new"},
+		TimeoutMillis: 3000,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := tr.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"MCP_TEST_INHERITED=kept\n", "MCP_TEST_OVERRIDE=new\n", "PATH=" + os.Getenv("PATH") + "\n"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("server environment lacks %q", want)
+		}
 	}
 }
 

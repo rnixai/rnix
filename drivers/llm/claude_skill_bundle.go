@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"github.com/rnixai/rnix/internal/config"
 )
 
 // prepareClaudeSkillsBundle materializes a content-addressed skills directory
-// at <projectDir>/.rnix/data/claude-bundles/<sha>/.claude/skills/<name>. Each
+// at <config.ScratchDir>/claude-bundles/<sha>/.claude/skills/<name>. Each
 // entry is a symlink to the source skill directory so that the same bundle
 // hash always points at the same on-disk layout — a precondition for Claude
 // CLI's prompt cache to hit the prefix across reasonSteps.
@@ -26,7 +28,7 @@ func prepareClaudeSkillsBundle(projectDir string, skills []Skill) (string, error
 		return "", nil
 	}
 	key := bundleKey(skills)
-	root := filepath.Join(projectDir, ".rnix", "data", "claude-bundles", key)
+	root := filepath.Join(config.ScratchDir(projectDir, "claude-bundles"), key)
 	skillsHome := filepath.Join(root, ".claude", "skills")
 
 	// Fast path: bundle already exists.

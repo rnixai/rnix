@@ -11,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
@@ -85,8 +84,7 @@ func runRunCmd(cmd *cobra.Command, args []string) error {
 	defer client.Close()
 
 	// Discover project directory
-	runCwd, _ := os.Getwd()
-	projectDir, _ := config.ProjectDir(runCwd)
+	projectDir := spawnDir()
 
 	req := ipc.ExecScriptRequest{
 		Script:     content,

@@ -21,6 +21,7 @@ type SpawnFunc func(job CronJob) (types.PID, error)
 type CronDriver struct {
 	store   *JobStore
 	spawn   SpawnFunc
+	limits  func(job *CronJob) error
 	timers  map[string]*time.Timer
 	mu      sync.Mutex
 	done    chan struct{}
@@ -39,6 +40,10 @@ func NewDriver(dataDir string, spawn SpawnFunc) *CronDriver {
 		done:   make(chan struct{}),
 	}
 }
+
+// SetLimitsFunc sets the function that fills in the restrictions of the process
+// job.CreatorPID when it creates a job. Call it before the device is used.
+func (d *CronDriver) SetLimitsFunc(fn func(job *CronJob) error) { d.limits = fn }
 
 // LoadAndStart loads persisted jobs and starts their timers.
 func (d *CronDriver) LoadAndStart() error {
@@ -155,6 +160,7 @@ type CronFile struct {
 	driver     *CronDriver
 	devicePath string
 	projectDir string
+	callerPID  types.PID
 	buf        []byte
 	requested  bool // a request was handled; its result is or was in buf
 	closed     bool
@@ -167,6 +173,9 @@ func (f *CronFile) SetProjectConfig(cfg any) {
 		f.projectDir = pc.ProjectDir
 	}
 }
+
+// SetCallerProcessInfo implements vfs.CallerProcessInfoAware.
+func (f *CronFile) SetCallerProcessInfo(pid types.PID, _ int) { f.callerPID = pid }
 
 func (f *CronFile) Write(_ context.Context, data []byte) error {
 	if f.closed {
@@ -269,7 +278,14 @@ func (f *CronFile) opCreate(raw map[string]any) (*CronJob, error) {
 
 	nextRun := expr.NextAfter(time.Now())
 
-	job, err := f.driver.store.Add(schedule, prompt, agent, f.projectDir, durable, nextRun)
+	spec := CronJob{Schedule: schedule, Prompt: prompt, Agent: agent, ProjectDir: f.projectDir, Durable: durable, NextRun: nextRun}
+	if f.driver.limits != nil && f.callerPID > 0 {
+		spec.CreatorPID = f.callerPID
+		if err := f.driver.limits(&spec); err != nil {
+			return nil, &types.DriverError{Op: "CronCreate", Device: f.devicePath, Err: err, Code: types.ErrInternal}
+		}
+	}
+	job, err := f.driver.store.Add(spec)
 	if err != nil {
 		return nil, &types.DriverError{Op: "CronCreate", Device: f.devicePath, Err: err, Code: types.ErrResourceExhausted}
 	}
