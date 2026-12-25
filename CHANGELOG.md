@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sub-tasks of an intent and cron jobs inherit the tool restrictions of the process that created them. A sub-task whose agent cannot be loaded fails instead of running without one.
 - `WebFetch` no longer passes page text to a CLI provider; without an API provider as default it returns the page itself.
 
+### Security
+
+- Builds use Go 1.26.12, and `google.golang.org/grpc` (1.86.0) and `golang.org/x/net` (0.65.0) are updated, which fixes known vulnerabilities in the standard library and in both modules.
+
 ### Fixed
 
 - Dashboard: a multi-line intent or failure message no longer pushes the status bar and the kill prompt off the screen, and the Step Inspector shows its last lines, search box and key hints.

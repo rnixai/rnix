@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 env:
-  GO_VERSION: "1.26.1"
+  GO_VERSION: "1.26.12"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Skip TSan's 1s atexit sleep per -race process exit (mirrors the Makefile
   # GORACE_FAST rationale). Races are still reported live.
