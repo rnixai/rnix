@@ -182,6 +182,8 @@ type cursorStreamEvent struct {
 	Model   string `json:"model,omitempty"`
 	CallID  string `json:"call_id,omitempty"`
 	Text    string `json:"text,omitempty"` // thinking delta text
+
+	SessionID string `json:"session_id,omitempty"`
 	Message struct {
 		Content []claudeContentBlock `json:"content,omitempty"`
 	} `json:"message,omitzero"`
@@ -279,11 +281,11 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 
 			switch evt.Type {
 			case "system":
-				se := StreamEvent{
-					Type:    "system",
-					Content: evt.Subtype,
-					Data:    map[string]any{"subtype": evt.Subtype},
+				data := map[string]any{"subtype": evt.Subtype}
+				if evt.Subtype == "init" && evt.SessionID != "" {
+					data["session_id"] = evt.SessionID
 				}
+				se := StreamEvent{Type: "system", Content: evt.Subtype, Data: data}
 				select {
 				case ch <- se:
 				case <-ctx.Done():
@@ -429,6 +431,10 @@ func (d *CursorCliDriver) buildArgs(req LLMRequest, outputFormat string) []strin
 		args = append(args, "--model", model)
 	}
 
+	if req.Session != nil {
+		args = append(args, "--resume", req.Session.ID)
+	}
+
 	prompt := d.buildPrompt(req)
 	args = append(args, prompt)
 	return args
@@ -500,7 +506,7 @@ func extractToolCallInfo(raw json.RawMessage) map[string]any {
 
 // buildPrompt constructs the prompt with optional system prompt prefix.
 func (d *CursorCliDriver) buildPrompt(req LLMRequest) string {
-	if req.SystemPrompt != "" {
+	if req.SystemPrompt != "" && req.Session == nil {
 		return "[System Instructions]\n" + req.SystemPrompt + "\n[End System Instructions]\n\n" + req.Intent
 	}
 	return req.Intent

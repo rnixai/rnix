@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -326,7 +325,7 @@ func ShouldExtract(cfg WritebackConfig, exitCode int, exitReason string, stepsDi
 // exactly that, and the read error was not even checked. The count remains
 // best-effort (signature unchanged), but a read failure now leaves a breadcrumb.
 func countToolCalls(path string, limit int) int {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return 0
 	}
@@ -372,7 +371,7 @@ type skillSuggestionResponse struct {
 // analyzeForSkill checks if a completed process has reusable workflow patterns.
 // Returns a skill suggestion if a pattern is detected, nil otherwise.
 func (w *WritebackWorker) analyzeForSkill(stepsPath string) *skillSuggestion {
-	f, err := os.Open(stepsPath)
+	f, err := jsonl.Open(stepsPath)
 	if err != nil {
 		return nil
 	}

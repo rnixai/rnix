@@ -15,6 +15,7 @@ type Command struct {
 	FallbackProvider string // --fallback-provider: fallback provider override
 	FallbackModel    string // --fallback-model: fallback model override
 	ReasoningEffort  string // --effort: per-spawn reasoning effort override (passthrough, Story 55.2)
+	Tools            string // --tools: comma-separated names of the only tools it may use
 	ResultLastLine   bool   // --result-last-line: capture only last non-empty line
 }
 
@@ -106,6 +107,11 @@ func parseSpawnCommand(seg string) (Command, error) {
 			cmd.FallbackModel = after
 		} else if after, ok := strings.CutPrefix(tok, "--effort="); ok {
 			cmd.ReasoningEffort = after
+		} else if after, ok := strings.CutPrefix(tok, "--tools="); ok {
+			if _, err := ParseTools(after); err != nil {
+				return Command{}, err
+			}
+			cmd.Tools = after
 		} else if tok == "--result-last-line" {
 			cmd.ResultLastLine = true
 		} else if !intentFound {
@@ -120,6 +126,21 @@ func parseSpawnCommand(seg string) (Command, error) {
 		return Command{}, fmt.Errorf("missing intent after 'spawn'")
 	}
 	return cmd, nil
+}
+
+// ParseTools splits the value of --tools. An empty list is an error: taken as
+// "no limit" it would grant every tool.
+func ParseTools(value string) ([]string, error) {
+	var tools []string
+	for name := range strings.SplitSeq(value, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			tools = append(tools, name)
+		}
+	}
+	if len(tools) == 0 {
+		return nil, fmt.Errorf("--tools: no tool named")
+	}
+	return tools, nil
 }
 
 // tokenize splits a command string into tokens, respecting quoted strings.

@@ -92,7 +92,7 @@ func ReadAllEvents(path string) ([]SyscallEventDisk, error) {
 // ReadAllEventsWithErrors is ReadAllEvents plus a count of lines that failed to
 // unmarshal (Story 72.1 AC4). Blank lines are skipped without counting.
 func ReadAllEventsWithErrors(path string) ([]SyscallEventDisk, int, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return nil, 0, err
 	}

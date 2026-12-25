@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rnixai/rnix/vfs"
 )
 
 const (
@@ -209,6 +211,9 @@ type LLMRequest struct {
 	// MUST match kernel/action.go llmRequest (caller_uuid) or the field is
 	// silently dropped across the VFS boundary.
 	CallerUUID string `json:"caller_uuid,omitempty"`
+	// Session asks a CLI driver to continue an earlier conversation. Intent is
+	// then only the next message. API drivers ignore it.
+	Session *vfs.CLISession `json:"session,omitempty"`
 }
 
 // LLMResponse represents a response from an LLM driver.

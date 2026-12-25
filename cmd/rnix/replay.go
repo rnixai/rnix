@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/rnixai/rnix/debug"
+	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/kernel"
@@ -565,7 +566,7 @@ func findStepsByUUIDPrefix(prefix string) string {
 	if match == "" {
 		return ""
 	}
-	if _, err := os.Stat(match); err != nil {
+	if !jsonl.Exists(match) {
 		return ""
 	}
 	return match

@@ -79,6 +79,28 @@ type LaunchConfig struct {
 	// CLIFollowUp carries inputs given at resume time to CLI providers, which
 	// receive the intent instead of the message history.
 	CLIFollowUp string `json:"cli_follow_up,omitempty"`
+	// CLISession is the conversation the CLI keeps on its own side; CLINewInput
+	// holds the inputs it has not been sent yet.
+	CLISession  *CLISession `json:"cli_session,omitempty"`
+	CLINewInput string      `json:"cli_new_input,omitempty"`
+}
+
+// CLISession identifies a conversation stored by an external CLI, so that a
+// later run can continue it instead of starting over.
+type CLISession struct {
+	ID         string `json:"id"`
+	Provider   string `json:"provider,omitempty"`
+	DriverType string `json:"driver_type,omitempty"`
+	Fork       bool   `json:"fork,omitempty"` // branch off instead of appending
+	Done       bool   `json:"done,omitempty"` // the last run ended with an answer
+
+	// Totals already accounted for. A continued session reports usage (codex)
+	// or cost (claude) for its whole life, not for the current run.
+	InputTokens       int     `json:"input_tokens,omitempty"`
+	CachedInputTokens int     `json:"cached_input_tokens,omitempty"`
+	OutputTokens      int     `json:"output_tokens,omitempty"`
+	ReasoningTokens   int     `json:"reasoning_tokens,omitempty"`
+	CostUSD           float64 `json:"cost_usd,omitempty"`
 }
 
 // DeferredSkill is the persisted form of a metadata-only skill entry.

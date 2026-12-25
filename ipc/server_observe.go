@@ -542,15 +542,15 @@ func (s *Server) listStepsViaCache(stepsPath string, procAlive bool) ([]kernel.S
 				// fall through to the disk-idx read below
 			} else {
 				// No disk idx yet — track jsonl growth.
-				fi, err := os.Stat(stepsPath)
+				size, _, err := jsonl.Stat(stepsPath)
 				if err != nil {
 					delete(s.idxCache, stepsPath)
 					return nil, 0, 0, false
 				}
-				if fi.Size() == cs.jsonlSize {
+				if size == cs.jsonlSize {
 					return s.cacheToEntries(cs), cs.total, cs.parseErrors, true
 				}
-				if fi.Size() > cs.jsonlSize {
+				if size > cs.jsonlSize {
 					consumed, mErr := s.mergeJSONLAppend(cs, stepsPath, cs.jsonlSize, procAlive)
 					if mErr != nil {
 						delete(s.idxCache, stepsPath) // P3: torn read — full scan
@@ -665,14 +665,11 @@ func (s *Server) mergeIdxAppend(cs *idxCacheState, idxPath string, fromSize int6
 // cache (for fallback-backfilled caches with no disk idx). See mergeIdxAppend
 // for the P3 consumed-bytes / error contract.
 func (s *Server) mergeJSONLAppend(cs *idxCacheState, jsonlPath string, fromSize int64, procAlive bool) (int64, error) {
-	f, err := os.Open(jsonlPath)
+	f, err := jsonl.OpenAt(jsonlPath, fromSize)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(fromSize, 0); err != nil {
-		return 0, err
-	}
 	// offset tracks the absolute jsonl byte position of the current line so each
 	// parsed entry carries a correct StepIdxEntry.Offset (for get_step_detail).
 	// consumed tracks only complete-line bytes for the watermark (P3).
@@ -722,11 +719,7 @@ func (s *Server) backfillIdxCache(stepsPath string, entries []kernel.StepIdxEntr
 		return // already cached (race between concurrent requests)
 	}
 
-	fi, _ := os.Stat(stepsPath)
-	jsonlSize := int64(0)
-	if fi != nil {
-		jsonlSize = fi.Size()
-	}
+	jsonlSize, _, _ := jsonl.Stat(stepsPath)
 
 	cs := &idxCacheState{
 		last:        make(map[int]kernel.StepIdxEntry, len(entries)),
@@ -856,7 +849,7 @@ func (s *Server) resolveEventsPath(uuid string) string {
 		return ""
 	}
 	path := filepath.Join(baseDir, "steps", uuid, "events.jsonl")
-	if _, err := os.Stat(path); err != nil {
+	if !jsonl.Exists(path) {
 		return ""
 	}
 	return path
@@ -944,7 +937,7 @@ func (s *Server) resolveRawPath(uuid string) string {
 		return ""
 	}
 	path := filepath.Join(baseDir, "steps", uuid, "raw.jsonl")
-	if _, err := os.Stat(path); err != nil {
+	if !jsonl.Exists(path) {
 		return ""
 	}
 	return path

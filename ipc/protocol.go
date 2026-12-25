@@ -196,6 +196,7 @@ type SpawnRequest struct {
 	ComposeFile     string    `json:"compose_file,omitempty"`  // absolute path of the compose file
 	SystemPrompt    string    `json:"system_prompt,omitempty"` // put before the agent's instructions; compose passes upstream results here
 	ComposeDeps     []string  `json:"compose_deps,omitempty"`
+	Tools           []string  `json:"tools,omitempty"` // the only tools the process may use; empty = no limit
 	PipelineIndex   int       `json:"pipeline_index"`
 	PipelineTotal   int       `json:"pipeline_total"`
 }
@@ -931,6 +932,7 @@ type SpawnPipelineCommand struct {
 	FallbackModel    string `json:"fallback_model,omitempty"`
 	// ReasoningEffort: per-stage reasoning effort override (passthrough, Story 55.2).
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Tools []string `json:"tools,omitempty"` // the only tools the stage may use; empty = no limit
 }
 
 // SpawnPipelineResponse is the final result of a pipeline spawn (sent as StreamComplete payload).

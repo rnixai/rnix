@@ -237,6 +237,8 @@ type qwenStreamEvent struct {
 		Content []claudeContentBlock `json:"content,omitempty"`
 		Role    string               `json:"role,omitempty"`
 	} `json:"message,omitzero"`
+	SessionID string `json:"session_id,omitempty"`
+
 	Tools   []string        `json:"tools,omitempty"` // system:init tools list
 	Event   json.RawMessage `json:"event,omitempty"` // raw stream event for stream_event type
 	Result  string          `json:"result,omitempty"`
@@ -335,6 +337,9 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 			switch evt.Type {
 			case "system":
 				data := map[string]any{"subtype": evt.Subtype}
+				if evt.Subtype == "init" && evt.SessionID != "" {
+					data["session_id"] = evt.SessionID
+				}
 				if len(evt.Tools) > 0 {
 					data["tools"] = evt.Tools
 				}
@@ -498,6 +503,10 @@ func (d *QwenCliDriver) buildArgs(req LLMRequest, outputFormat string) []string 
 		args = append(args, "--max-session-turns", strconv.Itoa(req.MaxTurns))
 	}
 
+	if req.Session != nil {
+		args = append(args, "--resume", req.Session.ID)
+	}
+
 	args = append(args, d.extraArgs...)
 
 	return args
@@ -505,7 +514,7 @@ func (d *QwenCliDriver) buildArgs(req LLMRequest, outputFormat string) []string 
 
 // buildPrompt constructs the prompt for a CLI Agent invocation.
 // CLI Agents manage their own agent loop internally, so each Call is an
-// independent task — no cross-invocation history serialization needed.
+// independent task, or continues the CLI's own session (LLMRequest.Session).
 func (d *QwenCliDriver) buildPrompt(req LLMRequest) string {
 	return req.Intent
 }

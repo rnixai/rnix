@@ -100,6 +100,7 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 		ReasoningEffort: opts.ReasoningEffort,
 		MaxTokens:       opts.MaxTokens,
 		TimeoutMs:       opts.TimeoutMs,
+		Tools:           opts.Tools,
 		TraceID:         string(opts.TraceID),
 		ParentSpanID:    string(opts.ParentSpanID),
 		ProjectDir:      s.projectDir,

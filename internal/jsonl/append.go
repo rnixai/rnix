@@ -22,8 +22,12 @@ type Appender struct {
 }
 
 // OpenAppend opens or creates path for appending. An incomplete last line, left
-// by a process that died while writing, is removed first.
+// by a process that died while writing, is removed first, and a file that
+// Compress replaced is restored.
 func OpenAppend(path string, perm os.FileMode) (*Appender, error) {
+	if err := Restore(path); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, perm)
 	if err != nil {
 		return nil, err

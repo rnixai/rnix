@@ -226,6 +226,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 	var receivedDone bool
 	var streamErr error
 	var malformed string // first output line a CLI driver could not read
+	var sessionOpened bool
 
 	for evt := range ch {
 		// 56.7 裁决 1（G1）：error 事件不再立即 return——CLI driver 的 sink.set
@@ -237,6 +238,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		if streamErr != nil {
 			continue
 		}
+		sessionOpened = sessionOpened || opensSession(evt)
 		switch evt.Type {
 		case "content":
 			content.WriteString(evt.Content)
@@ -376,7 +378,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		if malformed != "" && errors.Is(streamErr, ErrStreamIncomplete) {
 			return fmt.Errorf("%w (unreadable output: %s)", streamErr, malformed)
 		}
-		return streamErr
+		return sessionError(req.Session, sessionOpened, streamErr)
 	}
 
 	finalContent := content.String()
@@ -397,7 +399,7 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 		if malformed != "" {
 			diag += fmt.Sprintf(" (unreadable output: %s)", malformed)
 		}
-		return fmt.Errorf("stream closed without result event%s: %w", diag, ErrStreamIncomplete)
+		return sessionError(req.Session, sessionOpened, fmt.Errorf("stream closed without result event%s: %w", diag, ErrStreamIncomplete))
 	}
 
 	resp := &LLMResponse{

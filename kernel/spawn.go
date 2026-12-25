@@ -119,6 +119,10 @@ func projectHasProvider(pc *config.ProjectConfig, name string) bool {
 func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpts) (types.PID, error) {
 	start := time.Now()
 
+	if err := k.applyToolLimit(&opts); err != nil {
+		return 0, err
+	}
+
 	var skillNames []string
 	if agent != nil {
 		for _, s := range agent.Skills {

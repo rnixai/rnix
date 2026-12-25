@@ -51,6 +51,8 @@ func (p *Process) launchConfigLocked() *vfs.LaunchConfig {
 		Language:            p.Language,
 		FailedChildren:      p.failedChildren,
 		CLIFollowUp:         p.cliFollowUp,
+		CLISession:          p.cliSession,
+		CLINewInput:         p.cliNewInput,
 	}
 	for _, ds := range p.DeferredSkills {
 		lc.DeferredSkills = append(lc.DeferredSkills, vfs.DeferredSkill{
@@ -148,6 +150,7 @@ func (k *KernelImpl) restoreProcState(proc *Process, info vfs.ProcInfo) {
 		})
 	}
 	proc.cliFollowUp = lc.CLIFollowUp
+	proc.cliSession, proc.cliNewInput = lc.CLISession, lc.CLINewInput
 	if lc.FallbackProvider != "" {
 		proc.FallbackModel = lc.FallbackModel
 		proc.FallbackProvider = lc.FallbackProvider
@@ -516,17 +519,28 @@ func (p *Process) addCLIFollowUp(previousResult, input string) {
 	b.WriteString(input)
 	p.mu.Lock()
 	p.cliFollowUp += b.String()
+	if p.cliNewInput != "" {
+		p.cliNewInput += "\n\n"
+	}
+	p.cliNewInput += input
 	p.mu.Unlock()
 }
 
-// warnCLIRestart reports that resuming on a CLI provider starts a new session.
-// Returns "" for API providers.
+// warnCLIRestart reports that a resumed task on a CLI provider starts over
+// because there is no session to continue. Returns "" when it does not.
 func (k *KernelImpl) warnCLIRestart(proc *Process) string {
-	if !proc.usesCLIDriver() {
+	proc.mu.Lock()
+	hasSession := proc.cliSession != nil
+	proc.mu.Unlock()
+	if hasSession || !proc.usesCLIDriver() {
 		return ""
 	}
-	msg := fmt.Sprintf("provider %q runs an external CLI that cannot continue its earlier session: "+
-		"the task starts over from its original intent, and steps already done may be repeated", proc.Provider)
+	return k.emitCLIRestart(proc, "has no earlier session to continue")
+}
+
+func (k *KernelImpl) emitCLIRestart(proc *Process, why string) string {
+	msg := fmt.Sprintf("the CLI of provider %q %s: "+
+		"the task starts over from its original intent, and steps already done may be repeated", proc.Provider, why)
 	k.emitEvent(proc, "ResumeWarning", map[string]any{"provider": proc.Provider, "message": msg}, nil, nil, 0)
 	log.Printf("[resume] pid=%d uuid=%s: %s", proc.PID, proc.UUID, msg)
 	return msg

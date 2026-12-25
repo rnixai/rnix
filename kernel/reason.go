@@ -489,6 +489,7 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	proc.fallbackDriverType = fbType
 	proc.mu.Unlock()
 	req.Intent = proc.intentFor(fbType, step > 1)
+	req.Session = nil // belongs to the primary provider
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
 		return nil, primaryErr
@@ -570,6 +571,8 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	// step as the primary-failure record — ReadRawForStep resolves via
 	// last-match (terminal outcome wins).
 	k.captureRawLLMCall(proc, fbFD, step, nil)
+
+	proc.clearCLISession() // it does not contain this answer
 
 	return respData, nil
 }
@@ -818,8 +821,10 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		// Story 79.7: detect the kernel's own prefix rewrites before the
 		// binding hint is read below.
 		k.observePrefix(proc, step, sysPrompt, skillList, proc.nativeToolDefs, promptResult.Messages)
+		intent, cliSession := proc.nextCLICall()
 		req := llmRequest{
-			Intent:          proc.intentFor(proc.driverType(), false),
+			Intent:          intent,
+			Session:         cliSession,
 			SystemPrompt:    sysPrompt,
 			Model:           model,
 			ReasoningEffort: proc.ReasoningEffort,
@@ -919,6 +924,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			// to the terminal path instead of looping.
 			if k.latchThinkingBindingDrop(proc, step, "reason", err) {
 				continue // retry current step with drop_block
+			}
+			if k.restartLostCLISession(proc, err) {
+				continue // retry current step with the full task
 			}
 
 			// Transient error retry. Story 73.2 / D5: the rate-limit family
@@ -1320,6 +1328,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		proc.CumCachedInputTokens += resp.CachedInputTokens
 		proc.CumCacheCreationInputTokens += resp.CacheCreationInputTokens
 		proc.CumOutputTokens += resp.OutputTokens
+		proc.finishCLICallLocked(&resp)
 		budget := proc.ContextBudget
 		tokens := proc.TokensUsed
 		hasTrace := proc.TraceID != ""

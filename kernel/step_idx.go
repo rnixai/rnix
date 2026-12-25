@@ -58,11 +58,10 @@ type idxHeader struct {
 // via GetProcess/GetProcessByUUID; ReadStepsFromIdx has no kernel access.
 func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) ([]StepIdxEntry, int, int, error) {
 	// Stat jsonl for consistency check.
-	jsonlFi, err := os.Stat(jsonlPath)
+	jsonlSize, _, err := jsonl.Stat(jsonlPath)
 	if err != nil {
 		return nil, 0, 0, ErrIdxUnavailable
 	}
-	jsonlSize := jsonlFi.Size()
 
 	f, err := os.Open(idxPath)
 	if err != nil {
@@ -140,11 +139,10 @@ func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) 
 // instead of sequential-scanning the full jsonl.
 func ReadStepOffsetFromIdx(idxPath, jsonlPath string, step int) (int64, error) {
 	// Stat jsonl for consistency check.
-	jsonlFi, err := os.Stat(jsonlPath)
+	jsonlSize, _, err := jsonl.Stat(jsonlPath)
 	if err != nil {
 		return -1, ErrIdxUnavailable
 	}
-	jsonlSize := jsonlFi.Size()
 
 	f, err := os.Open(idxPath)
 	if err != nil {
@@ -228,14 +226,11 @@ func ParseIdxEntryFromJSONL(line []byte, offset int64) (StepIdxEntry, error) {
 // offset. Story 72.2 F10: used by handleGetStepDetail for O(line) reads via
 // idx, eliminating the O(file) sequential scan of ReadStep.
 func ReadStepAtOffset(jsonlPath string, offset int64) (*types.StepRecord, error) {
-	f, err := os.Open(jsonlPath)
+	f, err := jsonl.OpenAt(jsonlPath, offset)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if _, err := f.Seek(offset, 0); err != nil {
-		return nil, err
-	}
 	reader := bufio.NewReaderSize(f, 64*1024)
 	line, err := reader.ReadBytes('\n')
 	if err != nil && err != io.EOF {
@@ -300,16 +295,11 @@ func RebuildIdx(jsonlPath string, procAlive bool) {
 
 	idxPath := IdxPathForJSONL(jsonlPath)
 
-	f, err := os.Open(jsonlPath)
+	f, err := jsonl.Open(jsonlPath)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-
-	jsonlFi, err := f.Stat()
-	if err != nil {
-		return
-	}
 
 	tmp, err := atomicfile.Create(idxPath, 0o600)
 	if err != nil {
@@ -323,7 +313,7 @@ func RebuildIdx(jsonlPath string, procAlive bool) {
 
 	// Write header.
 	header := fmt.Sprintf(`{"v":1,"jsonl_size":%d,"jsonl_mtime_ms":%d}`,
-		jsonlFi.Size(), jsonlFi.ModTime().UnixMilli())
+		f.Size, f.ModTime.UnixMilli())
 	if _, err := tmp.WriteString(header + "\n"); err != nil {
 		return
 	}

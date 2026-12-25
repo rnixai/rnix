@@ -214,7 +214,7 @@ var ErrStepNotFound = errors.New("step not found")
 //
 // Returns an error wrapping ErrStepNotFound when the step is absent.
 func ReadStep(path string, targetStep int) (*types.StepRecord, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +265,7 @@ func ReadAllSteps(path string, afterStep int) ([]types.StepRecord, int, error) {
 // Blank lines are skipped without counting as parse errors — a trailing
 // newline is a normal artifact of append-mode writing.
 func ReadAllStepsWithErrors(path string, afterStep int) ([]types.StepRecord, int, int, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return nil, 0, 0, err
 	}

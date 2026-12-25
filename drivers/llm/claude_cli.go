@@ -444,7 +444,7 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 			CachedInputTokens:        cached,
 			CacheCreationInputTokens: creation,
 			ReasoningTokens:          cliResp.Usage.OutputTokensDetails.ThinkingTokens,
-			CostUSD:                  cost,
+			CostUSD:                  sessionCost(req.Session, cost),
 			StopReason:               cliResp.StopReason,
 		}, nil
 	}
@@ -652,6 +652,9 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			switch evt.Type {
 			case "system":
 				data := map[string]any{"subtype": evt.Subtype}
+				if evt.Subtype == "init" && evt.SessionID != "" {
+					data["session_id"] = evt.SessionID
+				}
 				if len(evt.Tools) > 0 {
 					data["tools"] = evt.Tools
 				}
@@ -771,7 +774,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					CachedInputTokens:        cached,
 					CacheCreationInputTokens: creation,
 					ReasoningTokens:          evt.Usage.OutputTokensDetails.ThinkingTokens,
-					CostUSD:                  cost,
+					CostUSD:                  sessionCost(req.Session, cost),
 					StopReason:               evt.StopReason,
 				}
 				if isMaxTurnsStreamEvent(evt) {
@@ -900,6 +903,13 @@ func (d *ClaudeCliDriver) buildArgs(req LLMRequest, outputFormat string) ([]stri
 	}
 	args = append(args, "--model", model)
 
+	if req.Session != nil {
+		args = append(args, "--resume", req.Session.ID)
+		if req.Session.Fork {
+			args = append(args, "--fork-session")
+		}
+	}
+
 	if req.MaxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(req.MaxTurns))
 	}
@@ -940,14 +950,14 @@ func (d *ClaudeCliDriver) buildArgs(req LLMRequest, outputFormat string) ([]stri
 
 // buildPrompt constructs the prompt for a CLI Agent invocation.
 // CLI Agents manage their own agent loop internally, so each Call is an
-// independent task — no cross-invocation history serialization needed.
+// independent task, or continues the CLI's own session (LLMRequest.Session).
 //
 // When req.ProjectDir or req.Skills is non-empty, a # Instructions prefix
 // is injected so the model knows its working directory and available skills
 // without an extra tool call. Tools are NOT copied — Claude CLI discovers
 // them via --add-dir and built-in tools.
 func (d *ClaudeCliDriver) buildPrompt(req LLMRequest) string {
-	if req.ProjectDir == "" && len(req.Skills) == 0 {
+	if req.Session != nil || (req.ProjectDir == "" && len(req.Skills) == 0) {
 		return req.Intent
 	}
 	var sb strings.Builder

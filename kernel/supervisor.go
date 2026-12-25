@@ -500,6 +500,22 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 		// through to the normal exit path.
 	}
 
+	if exit.Code == ExitSuspended || exit.Code == ExitContextFull {
+		if childProc := s.suspendedOrResumed(child); childProc != nil {
+			if childProc.GetState() == types.StateRunning || !s.shouldRestart(child.spec, exit) {
+				// Resumed while the event was queued, or never to be replaced:
+				// it has not ended, so keep following it.
+				child.pid = childProc.PID
+				s.watch(idx, childProc)
+				return
+			}
+			// A replacement is about to do the same work. Left suspended, the
+			// old process could be resumed beside it. Its data stays on disk.
+			_ = s.kernel.KillWithOrigin(childProc.PID, types.SIGTERM,
+				KillAttribution{Origin: types.KillOriginSupervisor, Requester: "supervisor:" + child.spec.Name})
+		}
+	}
+
 	child.alive = false
 
 	s.kernel.emitEvent(s.proc, "SupervisorChildExit", map[string]any{
@@ -579,6 +595,21 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 			Err:    err,
 		})
 	}
+}
+
+// suspendedOrResumed returns the child's live process if it is suspended, or
+// running again after a suspension; nil if it has ended.
+func (s *Supervisor) suspendedOrResumed(child *supervisedChild) *Process {
+	proc, ok := s.kernel.GetProcess(child.pid)
+	if !ok {
+		if proc, ok = s.kernel.GetProcessByUUID(child.uuid); !ok {
+			return nil
+		}
+	}
+	if st := proc.GetState(); st != types.StateRunning && st != types.StateSuspended {
+		return nil
+	}
+	return proc
 }
 
 // shouldRestart determines if a child should be restarted based on its restart policy.

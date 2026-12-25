@@ -73,6 +73,7 @@ var (
 	flagFallbackModel    string
 	flagFallbackProvider string
 	flagReasoningEffort  string
+	flagTools            string
 	flagIntent           string
 	flagParentPID        uint64
 
@@ -311,6 +312,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&flagReasoningEffort, "reasoning-effort", "", "Per-spawn reasoning effort override (passthrough: e.g. low/medium/high/xhigh for OpenAI·CLI, low/medium/high/max for Anthropic, HIGH/LOW for Gemini; empty = provider default)")
 	rootCmd.Flags().IntVar(&flagMaxSteps, "max-steps", 0, "Max reasoning steps (0 = infinite, default 0)")
 	rootCmd.Flags().StringVar(&flagAgent, "agent", "", "Agent definition to use (e.g., code-analyst)")
+	rootCmd.Flags().StringVar(&flagTools, "tools", "", "Comma-separated names of the only tools the agent may use (e.g. Read,Grep)")
 	rootCmd.Flags().StringVarP(&flagIntent, "intent", "i", "", "Intent string to spawn an agent")
 	rootCmd.Flags().Uint64Var(&flagParentPID, "parent", 0, "Attach spawned process under this parent PID (defaults to $RNIX_PARENT_PID when set)")
 	rootCmd.Flags().Bool("dashboard", false, "Open dashboard after spawning agent")
@@ -565,7 +567,16 @@ func runRoot(cmd *cobra.Command, args []string) error {
 		intent = env.Expand(intent)
 	}
 
+	var tools []string
+	if cmd.Flags().Changed("tools") {
+		var toolsErr error
+		if tools, toolsErr = agentshell.ParseTools(flagTools); toolsErr != nil {
+			return toolsErr
+		}
+	}
+
 	req := ipc.SpawnRequest{
+		Tools:            tools,
 		Intent:           intent,
 		Agent:            flagAgent,
 		Model:            flagModel,
@@ -736,7 +747,19 @@ func runPipeline(renderer *ui.Renderer, mode ui.OutputMode, progress *ui.Progres
 		RnixEnv:    os.Getenv("RNIX_ENV"),
 	}
 	for i, cmd := range pipeline.Commands {
+		if cmd.Tools == "" {
+			cmd.Tools = flagTools
+		}
+		var tools []string
+		if cmd.Tools != "" {
+			if tools, err = agentshell.ParseTools(cmd.Tools); err != nil {
+				outputError(renderer, mode, "shell/parser", err.Error(), "pipeline syntax parse failed", "name at least one tool, e.g. --tools=Read,Grep")
+				exitCode = 1
+				return
+			}
+		}
 		req.Commands[i] = ipc.SpawnPipelineCommand{
+			Tools:            tools,
 			Intent:           cmd.Intent,
 			Agent:            cmd.Agent,
 			Model:            cmd.Model,
@@ -1692,12 +1715,12 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	if _, err := os.Stat(globalConfigPath); err == nil {
 		data, err := os.ReadFile(globalConfigPath)
 		if err != nil {
-			gcCfg.RawRetentionDays, gcCfg.RawMaxTotalBytes = 0, 0 // the user may have turned them off
+			gcCfg = kernel.GcConfig{} // the user may have turned the defaults off
 			fmt.Fprintf(os.Stderr, "[kernel] warn: failed to read %s: %v\n", globalConfigPath, err)
 		} else if len(data) > 0 {
 			var parsed map[string]any
 			if err := yaml.Unmarshal(data, &parsed); err != nil {
-				gcCfg.RawRetentionDays, gcCfg.RawMaxTotalBytes = 0, 0
+				gcCfg = kernel.GcConfig{}
 				fmt.Fprintf(os.Stderr, "[kernel] warn: failed to parse %s: %v\n", globalConfigPath, err)
 			} else {
 				if immuneRaw, ok := parsed["immune"].(map[string]any); ok {
@@ -1776,6 +1799,14 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 						} else {
 							gcCfg.RawMaxTotalBytes = 0
 							fmt.Fprintf(os.Stderr, "[kernel] warn: gc.raw_max_total_mb invalid (%T %v), limit is off\n", v, v)
+						}
+					}
+					if v, ok := gcRaw["compress_after_days"]; ok {
+						if n, ok := toInt(v); ok {
+							gcCfg.CompressAfterDays = n
+						} else {
+							gcCfg.CompressAfterDays = 0
+							fmt.Fprintf(os.Stderr, "[kernel] warn: gc.compress_after_days invalid (%T %v), compression is off\n", v, v)
 						}
 					}
 				}

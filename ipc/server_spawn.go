@@ -90,6 +90,7 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 		ComposeFile:      req.ComposeFile,
 		SystemPrompt:     req.SystemPrompt,
 		ComposeDeps:      req.ComposeDeps,
+		Tools:            req.Tools,
 		PipelineIndex:    req.PipelineIndex,
 		PipelineTotal:    req.PipelineTotal,
 	}

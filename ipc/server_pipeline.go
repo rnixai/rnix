@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"strings"
 	"os"
 	"path/filepath"
 	"time"
@@ -56,6 +57,7 @@ func (s *Server) handleSpawnPipeline(conn net.Conn, rawPayload json.RawMessage) 
 			FallbackProvider: c.FallbackProvider,
 			FallbackModel:    c.FallbackModel,
 			ReasoningEffort:  c.ReasoningEffort,
+			Tools:            strings.Join(c.Tools, ","),
 		}
 	}
 
@@ -195,6 +197,7 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 		FallbackProvider: req.FallbackProvider,
 		FallbackModel:    req.FallbackModel,
 		ReasoningEffort:  req.ReasoningEffort,
+		Tools:            req.Tools,
 		ProjectConfig:    s.projectConfig,
 		PipelineIndex:    len(s.pids),
 		PipelineTotal:    s.pipelineTotal,

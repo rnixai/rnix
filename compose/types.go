@@ -16,6 +16,8 @@ type ComposeSpec struct {
 	Provider    string                `yaml:"provider,omitempty"`
 	// ReasoningEffort: spec-level reasoning effort default (passthrough, Story 55.2).
 	ReasoningEffort string            `yaml:"reasoning_effort,omitempty"`
+	// Tools: default for agents without their own list.
+	Tools       []string              `yaml:"tools,omitempty"`
 	TokenBudget int                   `yaml:"token_budget,omitempty"`
 	Agents      map[string]*AgentSpec `yaml:"agents"`
 }
@@ -28,6 +30,8 @@ type AgentSpec struct {
 	Provider      string            `yaml:"provider,omitempty"`
 	// ReasoningEffort: agent-level reasoning effort override (passthrough, Story 55.2).
 	ReasoningEffort string          `yaml:"reasoning_effort,omitempty"`
+	// Tools: the only tools the agent may use, on top of what the agent itself allows.
+	Tools         []string          `yaml:"tools,omitempty"`
 	Skills        []string          `yaml:"skills,omitempty"`
 	Priority      string            `yaml:"priority,omitempty"`
 	MaxTokens     int64             `yaml:"max_tokens,omitempty"`
@@ -55,6 +59,7 @@ type ComposeSpawnOpts struct {
 	Model        string
 	Provider     string
 	ReasoningEffort string // per-spawn reasoning effort override (passthrough, Story 55.2)
+	Tools        []string // the only tools it may use; nil = no limit
 	SystemPrompt string
 	ParentPID    types.PID
 	MaxTokens    int64

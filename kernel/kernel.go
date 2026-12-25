@@ -115,6 +115,11 @@ type SpawnOpts struct {
 	DeniedDevices     []string              // device blacklist; checked before AllowedDevices whitelist
 	AllowedTools      []string              // Story 54.1: authoritative tool-name whitelist; nil = derive from AllowedDevices / no constraint
 
+	// Tools limits the process to these tool names, on top of AllowedDevices,
+	// AllowedTools and what the agent declares. Unlike AllowedTools it holds
+	// names a user wrote: an unknown one fails the spawn. nil = no limit.
+	Tools []string
+
 	// Orchestration metadata (Story 34.7)
 	ComposeNode   string   // compose node name (e.g. "summarizer")
 	ComposeFile   string   // absolute path of the compose file

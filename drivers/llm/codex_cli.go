@@ -319,7 +319,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			reasoningTokens   int
 		}
 		var lastAgentMessage string
-		var sawTurnCompleted bool
+		var sawTurnCompleted, usageRebased bool
 		var turnFailure string // turn.failed message; "" = the turn did not fail
 		var lastErrorLine string
 		var scanErr error
@@ -493,6 +493,16 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 				sawTurnCompleted = true
 				turnFailure = ""
 				if evt.Usage != nil {
+					// A continued thread reports totals since it was created.
+					if s := req.Session; s != nil && !usageRebased {
+						usageRebased = true
+						if evt.Usage.InputTokens >= s.InputTokens && evt.Usage.OutputTokens >= s.OutputTokens {
+							evt.Usage.InputTokens -= s.InputTokens
+							evt.Usage.OutputTokens -= s.OutputTokens
+							evt.Usage.CachedInputTokens = max(evt.Usage.CachedInputTokens-s.CachedInputTokens, 0)
+							evt.Usage.ReasoningOutputTokens = max(evt.Usage.ReasoningOutputTokens-s.ReasoningTokens, 0)
+						}
+					}
 					lastUsage.inputTokens += evt.Usage.InputTokens
 					lastUsage.outputTokens += evt.Usage.OutputTokens
 					lastUsage.cachedInputTokens += evt.Usage.CachedInputTokens
@@ -643,6 +653,14 @@ func (d *CodexCliDriver) buildArgs(req LLMRequest, jsonMode bool) []string {
 
 	args = append(args, d.extraArgs...)
 
+	if req.Session != nil {
+		sub := "resume"
+		if req.Session.Fork {
+			sub = "fork"
+		}
+		args = append(args, sub, req.Session.ID)
+	}
+
 	// Prompt must be the last argument per `codex exec [OPTIONS] [PROMPT]`.
 	args = append(args, prompt)
 
@@ -652,9 +670,9 @@ func (d *CodexCliDriver) buildArgs(req LLMRequest, jsonMode bool) []string {
 // buildPrompt constructs the prompt for a CLI Agent invocation.
 // Codex CLI has no --system-prompt flag, so system instructions are prepended to the prompt.
 // CLI Agents manage their own agent loop internally, so each Call is an
-// independent task — no cross-invocation history serialization needed.
+// independent task, or continues the CLI's own session (LLMRequest.Session).
 func (d *CodexCliDriver) buildPrompt(req LLMRequest) string {
-	if req.SystemPrompt != "" {
+	if req.SystemPrompt != "" && req.Session == nil {
 		return fmt.Sprintf("[System Instructions]\n%s\n\n[Task]\n%s", req.SystemPrompt, req.Intent)
 	}
 	return req.Intent

@@ -39,6 +39,12 @@ limits of their own that are active by default. Resuming does not need them:
       raw_retention_days: 30   # delete raw.jsonl older than 30 days; 0 = off
       raw_max_total_mb: 10240  # delete the oldest beyond 10 GB in total; 0 = off
 
+The daemon also compresses the records (*.jsonl becomes *.jsonl.zst) of finished
+processes. All rnix commands read them as before, and resuming restores them:
+
+    gc:
+      compress_after_days: 1   # days without a write before compressing; 0 = off
+
 Running and Suspended processes are NEVER eligible. Use --dry-run to preview
 before deletion. Bulk operations (>100 candidates) prompt for confirmation
 unless --force or --json is provided.`,

@@ -140,7 +140,7 @@ func ReadAllRaw(path string) ([]vfs.RawCapture, error) {
 // to the三路 query consumers instead of being swallowed. A missing file returns
 // (nil, 0, nil).
 func ReadAllRawWithErrors(path string) ([]vfs.RawCapture, int, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, 0, nil

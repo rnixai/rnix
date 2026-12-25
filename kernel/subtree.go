@@ -444,6 +444,7 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	if last := proc.LastCompletedStep.Load(); last > 0 {
 		startStep = max(startStep, int(last)+1)
 	}
+	proc.prepareCLISession(false, false)
 	k.warnCLIRestart(proc)
 	spawnOpts := SpawnOpts{Model: proc.Model, StartStep: startStep}
 	proc.wg.Go(func() {

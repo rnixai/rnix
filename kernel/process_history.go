@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rnixai/rnix/internal/atomicfile"
+	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
@@ -729,7 +730,7 @@ func ListResumable(baseDir string) ([]vfs.ProcInfo, error) {
 		// Require either steps.jsonl OR checkpoint.json — both are valid resume
 		// sources. The kernel.Resume path prefers checkpoint > history, so an
 		// entry is resumable if at least one is present (Epic 42 fix).
-		_, stepsErr := os.Stat(filepath.Join(uuidDir, "steps.jsonl"))
+		_, _, stepsErr := jsonl.Stat(filepath.Join(uuidDir, "steps.jsonl"))
 		_, cpErr := os.Stat(filepath.Join(uuidDir, "checkpoint.json"))
 		if stepsErr != nil && cpErr != nil {
 			continue

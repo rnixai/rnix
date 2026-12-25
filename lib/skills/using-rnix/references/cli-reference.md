@@ -38,6 +38,7 @@ Root-command flags (in addition to the global ones):
 |------|---------|
 | `-i`, `--intent <s>` | The intent to spawn an agent on (required to spawn) |
 | `--agent <name>` | Use a named agent definition (e.g. `code-analyst`) |
+| `--tools <a,b>` | The only tools the agent may use (e.g. `Read,Grep`); not enforced for CLI providers |
 | `--max-steps <n>` | Max reasoning steps; `0` = unlimited (default `0`) |
 | `--dashboard` | Open the dashboard after spawning |
 

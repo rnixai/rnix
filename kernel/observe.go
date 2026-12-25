@@ -797,6 +797,7 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 			if subagentTracker != nil && subagentTracker.route(evt) {
 				return
 			}
+			k.trackCLISession(proc, driverType, evt)
 
 			// Story 66.6: mid-stream usage delta from a CLI driver (claude/codex).
 			// Accumulate into the live per-step counter for real-time ps/proc-info

@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Resuming a process on a CLI provider continues its session** instead of
+  starting the task over. This also applies after a restart of the daemon, when a
+  quota resets and when a failed call is retried. `--fork` works with claude and
+  codex. If the CLI no longer has the session, the task starts over with a warning.
+- **Records are compressed.** A day after a process finished, the daemon turns its
+  `steps.jsonl`, `events.jsonl` and `raw.jsonl` into `.jsonl.zst` files, which are
+  typically 10 to 80 times smaller. All rnix commands read them as before and
+  resuming restores them. `gc.compress_after_days` in `config.yaml` sets the delay
+  (0 = off). **Older versions of rnix cannot read these files**; `zstd -d --rm`
+  turns them back.
+- Tool limits per agent: `tools: [Read, Grep]` for a compose node, and
+  `--tools=Read,Grep` for `rnix`, for `spawn` in scripts and for pipelines. They
+  only narrow what the agent may use otherwise, and do not apply to CLI providers.
+
 ### Changed
 
+- When a supervised process suspends itself (token or cost limit, full context, a
+  loop) and its restart policy starts a new one, the old one is ended instead of
+  staying suspended next to it. `rnix resume <uuid>` still continues it.
 - **`rnix apply` in a terminal shows the sub-tasks and asks before it runs them**,
   as its help always said. With `--yes` or `--json`, or without a terminal, they
   run at once as before.

@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -187,6 +188,45 @@ func (k *KernelImpl) ChildLimits(proc *Process) ChildLimits {
 		childTools = tools
 	}
 	return ChildLimits{AllowedDevices: childDevices, AllowedTools: childTools, DeniedDevices: denied}
+}
+
+// applyToolLimit narrows the limits in opts to opts.Tools.
+func (k *KernelImpl) applyToolLimit(opts *SpawnOpts) error {
+	if opts.Tools == nil {
+		return nil
+	}
+	var tools, devices, unknown []string
+	for _, name := range opts.Tools {
+		t, d := k.normalizeDeclaredAllowedTools([]string{name})
+		if len(t) == 0 && len(d) == 0 {
+			unknown = append(unknown, name)
+		}
+		tools, devices = append(tools, t...), append(devices, d...)
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("spawn: unknown tools %q (use names such as Read, Bash; patterns like Bash(git:*) are not supported)", unknown)
+	}
+	if len(tools) == 0 { // an empty whitelist would mean "unrestricted"
+		return fmt.Errorf("spawn: the list of allowed tools is empty")
+	}
+	slices.Sort(tools)
+	slices.Sort(devices)
+	tools, devices = slices.Compact(tools), slices.Compact(devices)
+	if len(opts.AllowedTools) > 0 {
+		if tools = narrowTools(k.deviceRegistry(), opts.AllowedTools, tools); len(tools) == 0 {
+			return fmt.Errorf("spawn: tools %v have no overlap with parent constraint %v", opts.Tools, opts.AllowedTools)
+		}
+	}
+	if len(opts.AllowedDevices) > 0 && len(devices) > 0 {
+		if devices = intersectDevices(opts.AllowedDevices, devices); len(devices) == 0 {
+			return fmt.Errorf("spawn: tools %v have no overlap with parent constraint %v", opts.Tools, opts.AllowedDevices)
+		}
+	}
+	opts.AllowedTools = tools
+	if len(devices) > 0 {
+		opts.AllowedDevices = devices
+	}
+	return nil
 }
 
 // normalizeDeclaredAllowedTools normalizes a skill/agent's declared allowed-tools

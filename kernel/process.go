@@ -287,6 +287,14 @@ type Process struct {
 	resumed     bool
 	cliFollowUp string
 
+	// Session state of a CLI provider (cli_session.go), mu protected.
+	// cliSessionSeen is announced by the current call but has no output yet.
+	// The session value is replaced, never modified in place.
+	cliSession     *vfs.CLISession
+	cliSessionSeen string
+	cliSessionLost bool   // could not be reopened; kept until a new one has output
+	cliNewInput    string // resume-time input the session has not received
+
 	// A cold resume replaces this instance by a new one with the same UUID.
 	// Waiters follow replacedBy once replacedCh is closed.
 	replacedCh   chan struct{}

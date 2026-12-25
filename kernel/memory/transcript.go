@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -34,7 +33,7 @@ type transcriptMessage struct {
 // any is the whole conversation; its own response comes after them. Steps
 // without messages (written by CLI providers) contribute their summaries.
 func readTranscript(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return "", err
 	}

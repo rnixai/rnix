@@ -81,6 +81,13 @@ Optional per-agent fields include `provider`, `priority` (`high`/`normal`/`low`)
 `max_tokens`, `timeout_ms`, `candidates` (for auto-selection), and `sla`. The
 top-level spec also accepts `model`, `provider`, and `token_budget`.
 
+To limit what an agent may do, list the only tools it may use, for example
+`tools: [Read, Grep, Glob]`. A top-level `tools` applies to agents without their
+own list. In scripts and pipelines write `--tools=Read,Grep` on a `spawn`. The
+limit adds to what the agent definition and the parent allow, and sub-agents
+inherit it. An unknown tool name is an error. CLI providers (claude, codex, ...)
+run their own tools and are not bound by it.
+
 ## Recipe 3 — Decompose a high-level goal with intent
 
 When you have a broad goal and want rnix to break it into sub-tasks itself, use

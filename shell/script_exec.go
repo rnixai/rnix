@@ -437,7 +437,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 		if expandErr != nil {
 			return false, 0, fmt.Errorf("line %d: --model: %w", stmt.Line, expandErr)
 		}
-		expandedProvider, expandedFbProvider, expandedFbModel, expandedEffort, provErr := expandSpawnProviders(e.env, stmt.Spawn, "", stmt.Line)
+		expandedProvider, expandedFbProvider, expandedFbModel, expandedEffort, expandedTools, provErr := expandSpawnProviders(e.env, stmt.Spawn, "", stmt.Line)
 		if provErr != nil {
 			return false, 0, provErr
 		}
@@ -454,6 +454,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 				"model":            expandedModel,
 				"provider":         expandedProvider,
 				"reasoning_effort": expandedEffort,
+				"tools":            expandedTools,
 				"assign":           stmt.Assign,
 			})
 		}
@@ -465,6 +466,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 			FallbackProvider: expandedFbProvider,
 			FallbackModel:    expandedFbModel,
 			ReasoningEffort:  expandedEffort,
+			Tools:            expandedTools,
 		})
 		if spawnErr != nil {
 			return false, 0, fmt.Errorf("spawn: %w", spawnErr)
@@ -500,7 +502,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 			if hExpandErr != nil {
 				return false, 0, fmt.Errorf("line %d: on-error: --model: %w", stmt.Line, hExpandErr)
 			}
-			hProvider, hFbProvider, hFbModel, hEffort, hPErr := expandSpawnProviders(e.env, stmt.OnError, "on-error: ", stmt.Line)
+			hProvider, hFbProvider, hFbModel, hEffort, hTools, hPErr := expandSpawnProviders(e.env, stmt.OnError, "on-error: ", stmt.Line)
 			if hPErr != nil {
 				return false, 0, hPErr
 			}
@@ -516,6 +518,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 					FallbackProvider: hFbProvider,
 					FallbackModel:    hFbModel,
 					ReasoningEffort:  hEffort,
+					Tools:            hTools,
 				})
 			if hErr != nil {
 				return false, 0, fmt.Errorf("on-error: %w", hErr)
@@ -584,7 +587,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 			if hExpandErr != nil {
 				return false, 0, fmt.Errorf("line %d: on-error: --model: %w", stmt.Line, hExpandErr)
 			}
-			hProvider, hFbProvider, hFbModel, hEffort, hPErr := expandSpawnProviders(e.env, stmt.OnError, "on-error: ", stmt.Line)
+			hProvider, hFbProvider, hFbModel, hEffort, hTools, hPErr := expandSpawnProviders(e.env, stmt.OnError, "on-error: ", stmt.Line)
 			if hPErr != nil {
 				return false, 0, hPErr
 			}
@@ -600,6 +603,7 @@ func (e *ScriptExecutor) executeStatement(ctx context.Context, stmt Statement,
 					FallbackProvider: hFbProvider,
 					FallbackModel:    hFbModel,
 					ReasoningEffort:  hEffort,
+					Tools:            hTools,
 				})
 			if hErr != nil {
 				return false, 0, fmt.Errorf("on-error: %w", hErr)
@@ -927,6 +931,7 @@ type parallelTask struct {
 	expandedFbProvider      string
 	expandedFbModel         string
 	expandedEffort          string
+	expandedTools           []string
 	expandedOnError         string
 	expandedOnErrAgent      string
 	expandedOnErrModel      string
@@ -934,6 +939,7 @@ type parallelTask struct {
 	expandedOnErrFbProvider string
 	expandedOnErrFbModel    string
 	expandedOnErrEffort     string
+	expandedOnErrTools      []string
 	expandedPipeline        *Pipeline
 }
 
@@ -969,7 +975,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 			if err != nil {
 				return fmt.Errorf("line %d: --model: %w", s.Line, err)
 			}
-			task.expandedProvider, task.expandedFbProvider, task.expandedFbModel, task.expandedEffort, err = expandSpawnProviders(e.env, s.Spawn, "", s.Line)
+			task.expandedProvider, task.expandedFbProvider, task.expandedFbModel, task.expandedEffort, task.expandedTools, err = expandSpawnProviders(e.env, s.Spawn, "", s.Line)
 			if err != nil {
 				return err
 			}
@@ -987,7 +993,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 				if err != nil {
 					return fmt.Errorf("line %d: on-error: --model: %w", s.Line, err)
 				}
-				task.expandedOnErrProvider, task.expandedOnErrFbProvider, task.expandedOnErrFbModel, task.expandedOnErrEffort, err = expandSpawnProviders(e.env, s.OnError, "on-error: ", s.Line)
+				task.expandedOnErrProvider, task.expandedOnErrFbProvider, task.expandedOnErrFbModel, task.expandedOnErrEffort, task.expandedOnErrTools, err = expandSpawnProviders(e.env, s.OnError, "on-error: ", s.Line)
 				if err != nil {
 					return err
 				}
@@ -1022,6 +1028,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 						"model":            t.expandedModel,
 						"provider":         t.expandedProvider,
 						"reasoning_effort": t.expandedEffort,
+						"tools":            t.expandedTools,
 						"assign":           t.stmt.Assign,
 						"parallel":         true,
 					})
@@ -1034,6 +1041,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 					FallbackProvider: t.expandedFbProvider,
 					FallbackModel:    t.expandedFbModel,
 					ReasoningEffort:  t.expandedEffort,
+					Tools:            t.expandedTools,
 				})
 				if err == nil && t.stmt.Spawn.ResultLastLine {
 					res = extractLastLine(res)
@@ -1046,6 +1054,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 							"model":            t.expandedOnErrModel,
 							"provider":         t.expandedOnErrProvider,
 							"reasoning_effort": t.expandedOnErrEffort,
+							"tools":            t.expandedOnErrTools,
 							"assign":           t.stmt.Assign,
 							"parallel":         true,
 							"on_error":         true,
@@ -1059,6 +1068,7 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 						FallbackProvider: t.expandedOnErrFbProvider,
 						FallbackModel:    t.expandedOnErrFbModel,
 						ReasoningEffort:  t.expandedOnErrEffort,
+						Tools:            t.expandedOnErrTools,
 					})
 					if hErr == nil {
 						if t.stmt.OnError.ResultLastLine {

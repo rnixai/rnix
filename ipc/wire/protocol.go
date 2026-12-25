@@ -69,6 +69,7 @@ type SpawnRequest struct {
 	ComposeDeps      []string `json:"compose_deps,omitempty"`
 	PipelineIndex    int      `json:"pipeline_index"`
 	PipelineTotal    int      `json:"pipeline_total"`
+	Tools            []string `json:"tools,omitempty"`
 }
 
 type SpawnResponse struct {

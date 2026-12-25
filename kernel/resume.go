@@ -541,7 +541,7 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 		if err == nil && data.UUID != uuid {
 			err = fmt.Errorf("checkpoint UUID mismatch: got %s, want %s", data.UUID, uuid)
 		}
-		_, stepsErr := os.Stat(filepath.Join(stepsDir, "steps.jsonl"))
+		_, _, stepsErr := jsonl.Stat(filepath.Join(stepsDir, "steps.jsonl"))
 		switch {
 		case err == nil:
 			cp = data
@@ -563,7 +563,7 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 	// replay steps.jsonl instead; a non-fork resume keeps both files in place, so
 	// rewinding it would leave a checkpoint from the abandoned future behind.
 	if cp != nil && opts.FromStep > 0 && opts.FromStep != cp.LastStep {
-		_, stepsErr := os.Stat(filepath.Join(stepsDir, "steps.jsonl"))
+		_, _, stepsErr := jsonl.Stat(filepath.Join(stepsDir, "steps.jsonl"))
 		if !opts.Fork || !haveInfo || stepsErr != nil {
 			return nil, NewCompactSyscallError("Resume", types.ErrInvalid,
 				fmt.Errorf("ErrInvalid: from_step %d requires history path; checkpoint at step %d (full snapshot, no partial replay); use --fork",
@@ -701,6 +701,7 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 	}
 	proc.FDTable[llmFD] = nil
 	k.setupDriverStreamHandler(proc, llmFD)
+	proc.prepareCLISession(opts.Fork, replayTo > 0 && replayTo < src.totalSteps)
 
 	log.Printf("[resume-trace] resumeFromDisk pre-cleanup uuid=%s newPID=%d oldProc=%v source=%s",
 		uuid, proc.PID, oldProc != nil, src.name())
@@ -878,7 +879,7 @@ func (k *KernelImpl) loadConversation(stepsDir string, cp *CheckpointData, maxSt
 // step number observed across the entire file (independent of maxStep) — callers
 // use it for out-of-range validation in ResumeWithOpts.
 func (k *KernelImpl) parseStepsJSONL(path string, maxStep int) (int, []rnixctx.Message, int, error) {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil, 0, NewSyscallError("Resume", 0, "",

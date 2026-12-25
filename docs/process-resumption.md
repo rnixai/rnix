@@ -61,11 +61,20 @@ intent:
 
 ### CLI provider 的限制
 
-`claude-cli`、`codex-cli`、`cursor-cli`、`qwen-cli` 由外部 CLI 自己管理会话，rnix 目前不能续接。恢复这类进程时会开一个新会话，**从原始任务重新开始，已经做过的步骤可能重复执行**。rnix 会：
+`claude-cli`、`codex-cli`、`cursor-cli`、`qwen-cli` 由外部 CLI 自己管理会话和对话历史。rnix 记下会话 ID，恢复时让 CLI **接着原来的会话继续**：没做完的接着做，已经答完的只发送 `--new-input` 的内容。额度恢复和瞬时错误重试也走同一条路径。
 
-- 打印警告，并记录 `ResumeWarning` 事件；
-- 在任务文本后面注明「这是继续之前的任务」，并附上 `--new-input` 的内容和上一轮的结果；
-- 不对这类进程做自动 compact（它们不会收到 rnix 保存的历史）。
+以下情况无法续接，会开一个新会话，**从原始任务重新开始，已经做过的步骤可能重复执行**。此时 rnix 打印警告、记录 `ResumeWarning` 事件，并在任务文本后面注明「这是继续之前的任务」，附上 `--new-input` 的内容和上一轮的结果：
+
+- 中断时 CLI 还没有任何输出，或进程由不支持续接的旧版 rnix 启动；
+- CLI 已经没有这个会话（例如被它自己清理，或工作目录变了）；
+- 恢复时换了 provider，或之后由 fallback provider 完成了一次调用；
+- 使用 `--from-step`；
+- 对 `cursor-cli`、`qwen-cli` 使用 `--fork`（`claude-cli` 和 `codex-cli` 支持分叉会话，原会话不变）。
+
+其他说明：
+
+- 续接已用真实的 claude 和 codex 验证。`cursor-cli` 和 `qwen-cli` 按官方参数实现，未经实测。
+- 不对这类进程做自动 compact，由 CLI 自己管理上下文。
 
 ### 脚本（`rnix run`）的限制
 
@@ -79,6 +88,7 @@ intent:
 
 - 暂停受监管的子进程不会触发重启，supervisor 会等它恢复。
 - 暂停 supervisor 会连同子进程一起暂停，用 `rnix resume <uuid>` 或 Dashboard 的 `r` 从原处继续；同样不支持 `--fork`、`--from-step` 和 `--new-input`。
+- 子进程因预算、上下文已满或循环检测**自行挂起**时，按重启策略处理：要重启就先结束旧进程，再启动新的，不会两个同时存在；旧进程的数据保留，可以用 `rnix resume <uuid>` 单独继续。策略为 `temporary` 时不重启，supervisor 等它恢复。
 - 重启策略仍按配置执行：例如 `one_for_all` 下别的子进程失败时，已暂停的子进程也会被结束并重新启动。
 - daemon 停止时整棵树都会结束，包括已暂停的；下次启动按 `init.yaml` 重新创建。
 
@@ -95,6 +105,20 @@ gc:
   max_entries: 500     # 保留最多 500 条历史；超出按 dead_at 升序清理；0 = 关闭
   interval_seconds: 3600  # 后台扫描周期，最小 60，默认 3600 (1h)
 ```
+
+### 压缩
+
+已结束的进程一天没有写入后，daemon 在后台把它的 `steps.jsonl`、`events.jsonl`、`raw.jsonl` 压缩为同名的 `.zst` 文件（小于 64 KB 的不压缩），通常只剩原来的 1/10 到 1/80。
+
+```yaml
+gc:
+  compress_after_days: 1   # 多少天没有写入后压缩；0 = 关闭，已压缩的仍可读取
+```
+
+- 所有 rnix 命令照常读取；`rnix resume` 续写前会自动还原，需要相应的磁盘空间。
+- 压缩后先完整读回校验，再删除原文件；运行中和挂起的进程不压缩。
+- 直接看文件用 `zstd -dc steps.jsonl.zst`；还原用 `zstd -d --rm <文件>`。**旧版 rnix 读不了压缩后的文件**，降级前要先还原。
+- 配置值写错，或 `config.yaml` 无法读取、无法解析时，不压缩。
 
 边界：
 - `retention_days` 与 `max_entries` 同时配置时取并集（命中任一即清理）。

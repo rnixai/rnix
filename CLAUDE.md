@@ -81,9 +81,9 @@ cmd/rnix           ← Entry point, Cobra CLI, all commands
 
 **Process** (`kernel/process.go`): The primary compute unit. State machine: Created → Running → Zombie → Dead. Each process runs a `reasonStep` goroutine that loops LLM calls through VFS devices. Stores `Provider` and `Model` fields (immutable after spawn) for display in spawn/exit output. Reaped processes are persisted to `.rnix/data/steps/<uuid>/proc-info.json` and loaded on daemon startup via `LoadHistory()`. Per-process observation data is fully persisted: `steps.jsonl` (reasoning steps), `events.jsonl` (syscall events; spawn 早期 `ConfigResolve`/Mount 等事件自 Story 56.5/CAP-5 起落盘——EventWriter attach 提前到 `ConfigResolve` emit 之前，命中 0→>0), `raw.jsonl` (raw LLM request/response captures from every driver; one NDJSON line per reasonStep; queried 事后 via Story 56.4 三路——`rnix strace <pid> --raw`、dashboard inspector `❻ Raw I/O` lens、IPC `get_raw_capture`,共用单一后端), `ctx-profile.json` (context heatmap snapshot), `process-meta.json` (system prompt + tool defs).
 
-**Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路（两者默认都不设，即永久保留）；Running/Suspended 进程永久豁免。`raw.jsonl` 单独清理：默认删 30 天未写入的，合计超过 10 GB 从最旧的删起（`gc.raw_retention_days` / `gc.raw_max_total_mb`，0 = 关闭），resume 不依赖它。磁盘恢复只有一个入口 `resumeFromDisk`（`kernel/resume.go`）：身份与限制取 `proc-info.json`（启动参数在其 `launch` 字段），system prompt 取 `process-meta.json` 并逐字节沿用，对话取 checkpoint 与 `steps.jsonl` 中较新的一份；daemon 重启后的占位进程走 `LoadSuspendedFromDisk`，两者共用 `restoreProcState` 与 rehydrate。CLI provider 无法续接外部会话，恢复后任务从头开始（发 `ResumeWarning`）。详见 [docs/process-resumption.md](docs/process-resumption.md)。
+**Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路（两者默认都不设，即永久保留）；Running/Suspended 进程永久豁免。`raw.jsonl` 单独清理：默认删 30 天未写入的，合计超过 10 GB 从最旧的删起（`gc.raw_retention_days` / `gc.raw_max_total_mb`，0 = 关闭），resume 不依赖它。磁盘恢复只有一个入口 `resumeFromDisk`（`kernel/resume.go`）：身份与限制取 `proc-info.json`（启动参数在其 `launch` 字段），system prompt 取 `process-meta.json` 并逐字节沿用，对话取 checkpoint 与 `steps.jsonl` 中较新的一份；daemon 重启后的占位进程走 `LoadSuspendedFromDisk`，两者共用 `restoreProcState` 与 rehydrate。CLI provider 的对话历史在外部 CLI 手里：`kernel/cli_session.go` 记下会话 ID（落在 `launch.cli_session`，CLI 有了第一个输出才算可用），恢复、额度重置和瞬时重试都用它续接；无法续接（会话丢失、换 provider、`--from-step`、cursor / qwen 的 `--fork`）才从头开始并发 `ResumeWarning`。🔴 续接失败看行为不看文案：打开会话之前就失败且不是已知错误类别 → `ErrSessionUnavailable`，用完整任务重发一次；旧会话保留到新会话有输出为止，否则 key 失效之类的问题会永久丢掉会话。详见 [docs/process-resumption.md](docs/process-resumption.md)。
 
-**Supervisor** (`kernel/supervisor.go`): 用户暂停不是退出，`watch` 会跳过它并跟到恢复后的新实例；预算、额度等自行挂起仍会上报。supervisor 被暂停时 `monitor` 直接返回，恢复时由 `resumeOneForSubtree` 重新启动。停机时必须先由 `stopSupervisors` 结束整棵树，不能当成普通进程挂起，否则下一个 daemon 会自动恢复旧子进程，又按 `init.yaml` 再启动一套。
+**Supervisor** (`kernel/supervisor.go`): 用户暂停不是退出，`watch` 会跳过它并跟到恢复后的新实例；预算、上下文已满、循环检测等自行挂起仍会上报：策略要重启时先结束旧进程再启动新的，策略不重启时继续 `watch`。supervisor 被暂停时 `monitor` 直接返回，恢复时由 `resumeOneForSubtree` 重新启动。停机时必须先由 `stopSupervisors` 结束整棵树，不能当成普通进程挂起，否则下一个 daemon 会自动恢复旧子进程，又按 `init.yaml` 再启动一套。
 
 **VFS** (`vfs/`): All resources (LLM, filesystem, shell, MCP) are accessed as files via Open/Read/Write/Close. Devices register path prefixes. Each process has an FD table.
 
@@ -142,7 +142,7 @@ NDJSON over Unix socket. Request: `{"method": "spawn|kill|list_procs|...", "payl
 - Agents: `lib/agents/{name}/agent.yaml` (manifest with model, skills, MCP) + `instructions.md` (system prompt)
 - Skills: `lib/skills/{name}/SKILL.md` (YAML frontmatter with allowed_tools + markdown body)
 - System prompt = agent instructions + concatenated skill bodies
-- `AllowedDevices` = union of all skill `allowed_tools`, intersected with the parent's limits. If tools are declared but none is recognised, spawn fails (an empty whitelist means unrestricted)
+- `AllowedDevices` = union of all skill `allowed_tools`, intersected with the parent's limits. If tools are declared but none is recognised, spawn fails (an empty whitelist means unrestricted). `SpawnOpts.Tools` (`--tools`, compose `tools:`) narrows it further; CLI providers ignore it
 - The default agent (`stem`) picks skills by keyword: at most 3, 40 KB of bodies in total (`kernel/stem_terms.go`). These picks never restrict its tools; only the parent's limits apply
 
 ### Configuration Files
@@ -170,6 +170,7 @@ Two-tier configuration: global (`~/.config/rnix/`) + project (`.rnix/`). Run `rn
 - 全局 key 的去向：`llm.CheckKeyScope` 拒绝项目配置把全局 `providers.yaml` 用过的 key 变量发往全局没有配置过的地址（项目 `.env` 自带的 key 不受限）
 - agent 启动的程序（Bash、MCP 服务器）一律用 `internal/childenv.Environ()`，不要直接用 `os.Environ()`：它去掉了 rnix 自己用的 API key。MCP 需要 key 时在 `mcp.yaml` 的 `env` 里写 `${NAME}`
 - 运行数据的文件 0600、目录 0700；steps / events / raw 的 jsonl 用 `internal/jsonl.Appender` 追加（启动时截掉半行，写失败后可继续）
+- 🔴 读这三种文件一律用 `jsonl.Open` / `OpenAt` / `Stat` / `Exists`，不要用 `os.Open` / `os.Stat`：后台 gc（`kernel/gc_compress.go`，`gc.compress_after_days` 默认 1）会把已结束进程的压缩成 `.zst`，直接读会当成文件不存在。大小、修改时间和字节偏移都以未压缩内容为准，`steps.idx` 与 recall 指纹靠它保持有效；`OpenAppend` 会自动还原
 - `WebFetch` 默认拒绝本机和内网地址（`web.allow_private_network`，只认全局 `config.yaml`），在建立连接时检查真实 IP；`198.18.0.0/15` 必须放行（fake-IP 代理）。搜索后端用另一个 client，不受限
 - `[CONFIRM_PLAN]` 前缀（`rnix apply` 在终端里、不带 `--yes`）：由 `/dev/intent` 驱动在确认和执行前询问用户，不依赖 LLM 照做
 - `Bash` 的危险命令检查（`drivers/shell/danger.go`）只防误操作，不是安全边界

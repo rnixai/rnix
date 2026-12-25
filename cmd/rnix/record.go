@@ -284,7 +284,7 @@ func printStepSessions(w interface{ Write([]byte) (int, error) }) {
 // not checked. The return semantic is unchanged (best-effort count); a read
 // failure now reports to stderr instead of passing silently.
 func countJSONLLines(path string) int {
-	f, err := os.Open(path)
+	f, err := jsonl.Open(path)
 	if err != nil {
 		return 0
 	}
@@ -341,7 +341,7 @@ func scanStepSessions(baseDir string) ([]StepSessionEntry, error) {
 		}
 		name := e.Name()
 		stepsPath := filepath.Join(stepsDir, name, "steps.jsonl")
-		if _, err := os.Stat(stepsPath); err != nil {
+		if !jsonl.Exists(stepsPath) {
 			continue
 		}
 
@@ -385,7 +385,7 @@ func matchStepUUIDPrefix(baseDir, prefix string) (string, error) {
 			continue
 		}
 		stepsPath := filepath.Join(stepsDir, name, "steps.jsonl")
-		if _, err := os.Stat(stepsPath); err != nil {
+		if !jsonl.Exists(stepsPath) {
 			continue
 		}
 		if matched != "" {

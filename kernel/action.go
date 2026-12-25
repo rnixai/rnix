@@ -50,6 +50,8 @@ type llmRequest struct {
 	// os-reconcile attribution (Story 66.5). JSON tag MUST match (caller_uuid)
 	// or the field is silently dropped across the VFS boundary.
 	CallerUUID string `json:"caller_uuid,omitempty"`
+	// Session mirrors drivers/llm.LLMRequest.Session (JSON tag MUST match).
+	Session *vfs.CLISession `json:"session,omitempty"`
 }
 
 // llmToolCall represents a tool invocation in an LLM response.

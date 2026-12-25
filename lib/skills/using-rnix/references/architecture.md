@@ -109,7 +109,8 @@ action per step (tool call, plan, spawn a child, complete, etc.).
 Rnix departs from the Unix default that Dead is terminal. A finished or crashed
 agent keeps its complete history on disk under
 `.rnix/data/steps/<uuid>/` — `steps.jsonl`, `events.jsonl`, `ctx-profile.json`,
-`process-meta.json`, and a periodic `checkpoint.json`. Until garbage collection
+`process-meta.json`, and a periodic `checkpoint.json`. The `.jsonl` files of a
+finished process are compressed to `.jsonl.zst` after a day. Until garbage collection
 removes that directory, the process can be revived.
 
 | Mode | Command | UUID behavior |

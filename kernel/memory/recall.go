@@ -362,7 +362,7 @@ func (ri *RecallIndex) IndexProcess(uuid string, stepsDir string) error {
 // indexProcessDir reads steps.jsonl from processDir and indexes all steps.
 func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
 	stepsPath := filepath.Join(processDir, "steps.jsonl")
-	f, err := os.Open(stepsPath)
+	f, err := jsonl.Open(stepsPath)
 	if err != nil {
 		return // no steps.jsonl — skip silently
 	}
@@ -377,20 +377,10 @@ func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
 	ri.mu.RUnlock()
 
 	// Use file mod time as the base timestamp for this process
-	info, err := f.Stat()
-	var baseTime time.Time
-	// Story 72.4: capture the fingerprint from this same pre-parse Stat. haveFp
-	// stays false when Stat fails, so the UUID is treated as stale on the next
-	// startup rather than being trusted on a fabricated fingerprint.
-	var fp indexFingerprint
-	haveFp := false
-	if err == nil {
-		baseTime = info.ModTime()
-		fp = indexFingerprint{Size: info.Size(), MTimeMs: info.ModTime().UnixMilli()}
-		haveFp = true
-	} else {
-		baseTime = time.Now()
-	}
+	baseTime := f.ModTime
+	// Story 72.4: the fingerprint describes the file as it was before parsing.
+	// Compressing the file later does not change it.
+	fp := indexFingerprint{Size: f.Size, MTimeMs: f.ModTime.UnixMilli()}
 
 	// Collect all entries and postings without holding the lock
 	var entries []docEntry
@@ -449,9 +439,7 @@ func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
 		return
 	}
 	ri.indexed[uuid] = true
-	if haveFp {
-		ri.fprints[uuid] = fp
-	}
+	ri.fprints[uuid] = fp
 
 	for tok, posts := range localPostings {
 		ri.index[tok] = append(ri.index[tok], posts...)
@@ -560,12 +548,12 @@ func (ri *RecallIndex) InvalidateStale(stepsDirs []string) int {
 			stale = append(stale, uuid) // ghost: gc removed it, or a manual rm
 			continue
 		}
-		info, err := os.Stat(filepath.Join(root, uuid, "steps.jsonl"))
+		size, modTime, err := jsonl.Stat(filepath.Join(root, uuid, "steps.jsonl"))
 		if err != nil {
 			stale = append(stale, uuid)
 			continue
 		}
-		cur := indexFingerprint{Size: info.Size(), MTimeMs: info.ModTime().UnixMilli()}
+		cur := indexFingerprint{Size: size, MTimeMs: modTime.UnixMilli()}
 		if cur != fp {
 			stale = append(stale, uuid) // the process kept writing after the snapshot
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/rnixai/rnix/agents"
 	rnixctx "github.com/rnixai/rnix/context"
 	"github.com/rnixai/rnix/internal/config"
+	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/xsync"
 	"github.com/rnixai/rnix/kernel"
@@ -696,7 +697,7 @@ func (s *Server) resolveStepsPath(pid types.PID, uuid string) string {
 		base := kernel.FindBaseDirByUUID(s.kern.GetDataDir(), uuid)
 		if base != "" {
 			p := filepath.Join(base, "steps", uuid, "steps.jsonl")
-			if _, err := os.Stat(p); err == nil {
+			if jsonl.Exists(p) {
 				return p
 			}
 		}

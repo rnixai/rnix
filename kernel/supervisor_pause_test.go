@@ -220,3 +220,46 @@ func TestSupervisor_EndsItsChildrenWhilePaused(t *testing.T) {
 		}
 	}
 }
+
+// A child that suspended itself is not left beside its replacement, and one
+// that is never replaced is waited for.
+func TestSupervisor_SelfSuspendedChild(t *testing.T) {
+	reasons := map[string]int{"budget_exhausted": ExitSuspended, "loop_detected": ExitSuspended, "context_full": ExitContextFull}
+	for reason, code := range reasons {
+		for _, restart := range []ChildRestart{RestartPermanent, RestartTransient, RestartTemporary} {
+			t.Run(reason+"/"+string(restart), func(t *testing.T) {
+				k, sup, finish := supervised(t, SupervisorSpec{Children: []ChildSpec{{Name: "a", Intent: "work", Restart: restart}}})
+				uuid := childrenIn(k, sup.PID, types.StateRunning)[0]
+				child, _ := k.GetProcessByUUID(uuid)
+				if err := k.selfSuspend(child, reason, code); err != nil {
+					t.Fatal(err)
+				}
+				child.cancel() // the real caller is the loop itself, which returns now
+				if restart != RestartTemporary {
+					awaitCond(t, "a replacement", func() bool {
+						got := childrenIn(k, sup.PID, types.StateRunning)
+						return len(got) == 1 && got[0] != uuid
+					})
+					if s := child.GetState(); s != types.StateDead {
+						t.Errorf("replaced child is %s, want dead", s)
+					}
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+				if s := sup.GetState(); s != types.StateRunning {
+					t.Fatalf("supervisor is %s while its child is suspended", s)
+				}
+				if s := child.GetState(); s != types.StateSuspended {
+					t.Fatalf("child is %s, want suspended", s)
+				}
+				finish.Store(true)
+				if _, err := k.Resume(uuid); err != nil {
+					t.Fatal(err)
+				}
+				if exit := waitExit(t, k, sup.PID); exit.Reason != "all children completed" {
+					t.Errorf("supervisor exit = %+v", exit)
+				}
+			})
+		}
+	}
+}

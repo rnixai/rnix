@@ -42,7 +42,13 @@ func validate(spec *ComposeSpec) error {
 	if len(spec.Agents) == 0 {
 		return fmt.Errorf("compose validation: agents must not be empty")
 	}
+	if spec.Tools != nil && len(spec.Tools) == 0 {
+		return fmt.Errorf("compose validation: tools must name at least one tool")
+	}
 	for name, agent := range spec.Agents {
+		if agent.Tools != nil && len(agent.Tools) == 0 {
+			return fmt.Errorf("compose validation: agent %q: tools must name at least one tool", name)
+		}
 		if agent.Intent == "" {
 			return fmt.Errorf("compose validation: agent %q must have an intent", name)
 		}

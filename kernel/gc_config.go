@@ -21,12 +21,18 @@ package kernel
 //     0 disables the rule.
 //   - RawMaxTotalBytes: when all raw.jsonl files together exceed this, the
 //     oldest are deleted until they fit. 0 disables the rule.
+//
+// CompressAfterDays: steps.jsonl, events.jsonl and raw.jsonl of a finished
+// process are compressed once they have not been written to for this many days.
+// 0 disables it; files compressed earlier stay readable.
 type GcConfig struct {
 	RetentionDays    int
 	MaxEntries       int
 	IntervalSeconds  int
 	RawRetentionDays int
 	RawMaxTotalBytes int64
+
+	CompressAfterDays int
 }
 
 // retainsProcesses reports whether a rule for whole process directories is on.
@@ -45,6 +51,8 @@ const (
 
 	defaultRawRetentionDays = 30
 	defaultRawMaxTotalBytes = 10 << 30
+
+	defaultCompressAfterDays = 1
 )
 
 // DefaultGcConfig returns the policy default: process data is kept, raw
@@ -59,6 +67,8 @@ func DefaultGcConfig() GcConfig {
 		IntervalSeconds:  defaultGcIntervalSeconds,
 		RawRetentionDays: defaultRawRetentionDays,
 		RawMaxTotalBytes: defaultRawMaxTotalBytes,
+
+		CompressAfterDays: defaultCompressAfterDays,
 	}
 }
 
@@ -80,6 +90,7 @@ func normalizeGcConfig(cfg GcConfig) GcConfig {
 	}
 	cfg.RawRetentionDays = min(max(cfg.RawRetentionDays, 0), maxGcRetentionDays)
 	cfg.RawMaxTotalBytes = max(cfg.RawMaxTotalBytes, 0)
+	cfg.CompressAfterDays = min(max(cfg.CompressAfterDays, 0), maxGcRetentionDays)
 	if cfg.IntervalSeconds == 0 {
 		cfg.IntervalSeconds = defaultGcIntervalSeconds
 	} else if cfg.IntervalSeconds < minGcIntervalSeconds {

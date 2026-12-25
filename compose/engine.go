@@ -167,8 +167,12 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 		ReasoningEffort: effort,
 		MaxTokens:       agentSpec.MaxTokens,
 		TimeoutMs:       agentSpec.TimeoutMs,
+		Tools:           agentSpec.Tools,
 		TraceID:         traceID,
 		ComposeNode:     name,
+	}
+	if opts.Tools == nil {
+		opts.Tools = e.spec.Tools
 	}
 	if node != nil {
 		opts.ComposeDeps = append([]string(nil), node.DependsOn...)

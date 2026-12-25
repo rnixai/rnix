@@ -153,6 +153,13 @@ func expandPipelineCommandsStrict(env *Environment, p *Pipeline) (*Pipeline, err
 		if err != nil {
 			return nil, fmt.Errorf("stage %d: --effort: %w", i+1, err)
 		}
+		tools, err := env.ExpandStrict(cmd.Tools)
+		if err != nil {
+			return nil, fmt.Errorf("stage %d: --tools: %w", i+1, err)
+		}
+		if cmd.Tools != "" && tools == "" {
+			return nil, fmt.Errorf("stage %d: --tools: no tool named", i+1)
+		}
 		expanded.Commands[i] = Command{
 			Type:             cmd.Type,
 			Intent:           intent,
@@ -162,6 +169,7 @@ func expandPipelineCommandsStrict(env *Environment, p *Pipeline) (*Pipeline, err
 			FallbackProvider: fbProvider,
 			FallbackModel:    fbModel,
 			ReasoningEffort:  effort,
+			Tools:            tools,
 			ResultLastLine:   cmd.ResultLastLine,
 		}
 	}
@@ -169,27 +177,36 @@ func expandPipelineCommandsStrict(env *Environment, p *Pipeline) (*Pipeline, err
 }
 
 // expandSpawnProviders strict-expands the provider-routing flags of a
-// spawn Command (--provider / --fallback-provider / --fallback-model / --effort).
+// spawn Command (--provider / --fallback-provider / --fallback-model / --effort) and --tools.
 // prefix is prepended to the flag name in error messages (e.g. "on-error: ") so the
 // failing site is identifiable; line is the 1-based source line number.
-func expandSpawnProviders(env *Environment, cmd *Command, prefix string, line int) (provider, fbProvider, fbModel, effort string, err error) {
+func expandSpawnProviders(env *Environment, cmd *Command, prefix string, line int) (provider, fbProvider, fbModel, effort string, tools []string, err error) {
 	provider, err = env.ExpandStrict(cmd.Provider)
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("line %d: %s--provider: %w", line, prefix, err)
+		return "", "", "", "", nil, fmt.Errorf("line %d: %s--provider: %w", line, prefix, err)
 	}
 	fbProvider, err = env.ExpandStrict(cmd.FallbackProvider)
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("line %d: %s--fallback-provider: %w", line, prefix, err)
+		return "", "", "", "", nil, fmt.Errorf("line %d: %s--fallback-provider: %w", line, prefix, err)
 	}
 	fbModel, err = env.ExpandStrict(cmd.FallbackModel)
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("line %d: %s--fallback-model: %w", line, prefix, err)
+		return "", "", "", "", nil, fmt.Errorf("line %d: %s--fallback-model: %w", line, prefix, err)
 	}
 	effort, err = env.ExpandStrict(cmd.ReasoningEffort)
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("line %d: %s--effort: %w", line, prefix, err)
+		return "", "", "", "", nil, fmt.Errorf("line %d: %s--effort: %w", line, prefix, err)
 	}
-	return provider, fbProvider, fbModel, effort, nil
+	if cmd.Tools != "" {
+		list, err := env.ExpandStrict(cmd.Tools)
+		if err == nil {
+			tools, err = ParseTools(list)
+		}
+		if err != nil {
+			return "", "", "", "", nil, fmt.Errorf("line %d: %s--tools: %w", line, prefix, err)
+		}
+	}
+	return provider, fbProvider, fbModel, effort, tools, nil
 }
 
 func sortStrings(s []string) {

@@ -22,6 +22,7 @@ type SpawnRequest struct {
 	FallbackProvider string // --fallback-provider override; "" = same-provider fallback
 	FallbackModel    string // --fallback-model override; "" = use agent manifest fallback
 	ReasoningEffort  string // --effort override; "" = inherit driver/provider default (passthrough, Story 55.2)
+	Tools            []string // --tools: the only tools it may use; nil = no limit
 }
 
 // KernelSpawner abstracts the kernel's spawn-and-wait operation for pipeline execution.
@@ -29,6 +30,14 @@ type SpawnRequest struct {
 type KernelSpawner interface {
 	SpawnAndWait(ctx context.Context, req SpawnRequest) (result string, exitCode int, tokensUsed int, err error)
 	Wait(ctx context.Context, pid int) (exitCode int, err error)
+}
+
+// toolList returns the tools named by --tools, nil without the flag.
+func (c Command) toolList() ([]string, error) {
+	if c.Tools == "" {
+		return nil, nil
+	}
+	return ParseTools(c.Tools)
 }
 
 // StageCallback is invoked when a pipeline stage begins execution.
@@ -87,6 +96,11 @@ func (e *PipelineExecutor) Execute(ctx context.Context, pipeline *Pipeline) (*Pi
 			intent = fmt.Sprintf("[PIPE_INPUT]\n%s\n[/PIPE_INPUT]\n\n%s", prevResult, cmd.Intent)
 		}
 
+		tools, err := cmd.toolList()
+		if err != nil {
+			return nil, fmt.Errorf("stage %d: %w", i+1, err)
+		}
+
 		stageStart := time.Now()
 		res, exitCode, tokens, err := e.spawner.SpawnAndWait(ctx, SpawnRequest{
 			Intent:           intent,
@@ -96,6 +110,7 @@ func (e *PipelineExecutor) Execute(ctx context.Context, pipeline *Pipeline) (*Pi
 			FallbackProvider: cmd.FallbackProvider,
 			FallbackModel:    cmd.FallbackModel,
 			ReasoningEffort:  cmd.ReasoningEffort,
+			Tools:            tools,
 		})
 		stageElapsed := time.Since(stageStart)
 

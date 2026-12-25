@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 )
 
@@ -156,13 +157,15 @@ func (k *KernelImpl) pruneRawCaptures(baseDirs []string, cfg GcConfig, dryRun bo
 			continue
 		}
 		for _, entry := range entries {
-			path := filepath.Join(stepsDir, entry.Name(), "raw.jsonl")
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
+			for _, name := range []string{"raw.jsonl", "raw.jsonl" + jsonl.CompressedSuffix} {
+				path := filepath.Join(stepsDir, entry.Name(), name)
+				info, err := os.Lstat(path)
+				if err != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				files = append(files, rawFile{entry.Name(), path, info.Size(), info.ModTime()})
+				total += info.Size()
 			}
-			files = append(files, rawFile{entry.Name(), path, info.Size(), info.ModTime()})
-			total += info.Size()
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].modified.Before(files[j].modified) })
@@ -255,8 +258,15 @@ func (k *KernelImpl) collectProcessDirs(baseDirs []string, cfg GcConfig, dryRun 
 	}
 }
 
-// runGcLogged is one background run.
-func (k *KernelImpl) runGcLogged(kind string) {
+// runGcLogged is one background run. It compresses first: raw captures that then
+// fit into the size limit need not be deleted.
+func (k *KernelImpl) runGcLogged(ctx context.Context, kind string) {
+	if files, saved := k.compressRecords(ctx, k.GcCfg()); files > 0 {
+		log.Printf("[gc] compressed %d record files, saving %d bytes", files, saved)
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	result, err := k.RunGc(false, true)
 	if err != nil {
 		log.Printf("[gc] warn: %s run: %v", kind, err)
@@ -279,17 +289,17 @@ func (k *KernelImpl) runGcLogged(kind string) {
 // first reap.
 func (k *KernelImpl) StartGcDaemon(ctx context.Context) {
 	cfg := k.GcCfg()
-	if !cfg.retainsProcesses() && !cfg.prunesRaw() {
+	if !cfg.retainsProcesses() && !cfg.prunesRaw() && cfg.CompressAfterDays == 0 {
 		log.Printf("[gc] disabled (no retention policy configured)")
 		return
 	}
 
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
-	log.Printf("[gc] enabled: retention_days=%d max_entries=%d raw_retention_days=%d raw_max_total_bytes=%d interval=%s",
-		cfg.RetentionDays, cfg.MaxEntries, cfg.RawRetentionDays, cfg.RawMaxTotalBytes, interval)
+	log.Printf("[gc] enabled: retention_days=%d max_entries=%d raw_retention_days=%d raw_max_total_bytes=%d compress_after_days=%d interval=%s",
+		cfg.RetentionDays, cfg.MaxEntries, cfg.RawRetentionDays, cfg.RawMaxTotalBytes, cfg.CompressAfterDays, interval)
 
 	// First run immediately (skip the warm-up wait for AC#7's "first-immediate-run").
-	k.runGcLogged("initial")
+	k.runGcLogged(ctx, "initial")
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -299,7 +309,7 @@ func (k *KernelImpl) StartGcDaemon(ctx context.Context) {
 			log.Printf("[gc] daemon stopped")
 			return
 		case <-ticker.C:
-			k.runGcLogged("periodic")
+			k.runGcLogged(ctx, "periodic")
 		}
 	}
 }

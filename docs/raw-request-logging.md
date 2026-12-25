@@ -107,6 +107,7 @@ gc:
 - 进程表里的进程（运行中、挂起）不删，但计入总体积。
 - 这两项的值写错，或 `config.yaml` 无法读取、无法解析时，不删除任何 `raw.jsonl`。
 - `rnix gc --dry-run` 会显示将被删除的数量和体积。
+- 进程结束一天后，`raw.jsonl` 会被压缩为 `raw.jsonl.zst`，总体积按压缩后的大小计算；读取方式不变，见 [process-resumption.md](process-resumption.md#压缩)。
 - 整个进程目录的清理（`retention_days` / `max_entries`）仍默认关闭，见 [process-resumption.md](process-resumption.md)。
 
 ## 故障容忍

@@ -17,6 +17,9 @@ var (
 	ErrTransient        = errors.New("llm: transient error")
 	ErrStreamIncomplete = errors.New("llm: stream ended without result")
 	ErrMaxTurns         = errors.New("llm: agent loop exhausted max turns")
+	// ErrSessionUnavailable: the CLI could not reopen the conversation named by
+	// LLMRequest.Session and did no work. The kernel starts the task over.
+	ErrSessionUnavailable = errors.New("llm: cli session unavailable")
 	// ErrThinkingBindingMismatch: a Claude 5.x thinking block failed the
 	// prefix check ("The block is bound to a different conversation") —
 	// system/tools/an earlier message changed after the block was produced.
