@@ -156,6 +156,7 @@ type CronFile struct {
 	devicePath string
 	projectDir string
 	buf        []byte
+	requested  bool // a request was handled; its result is or was in buf
 	closed     bool
 }
 
@@ -197,12 +198,20 @@ func (f *CronFile) Write(_ context.Context, data []byte) error {
 	}
 
 	f.buf, _ = json.Marshal(result)
+	f.requested = true
 	return nil
 }
 
 func (f *CronFile) Read(_ int) ([]byte, error) {
 	if f.closed {
 		return nil, &types.DriverError{Op: "read", Device: f.devicePath, Err: fmt.Errorf("file closed"), Code: types.ErrInvalid}
+	}
+	if f.buf == nil && !f.requested {
+		// A tool call without arguments reaches the device as a bare read:
+		// that is CronList.
+		if err := f.Write(context.Background(), []byte("{}")); err != nil {
+			return nil, err
+		}
 	}
 	if f.buf == nil {
 		return nil, &types.DriverError{Op: "read", Device: f.devicePath, Err: fmt.Errorf("no data available"), Code: types.ErrInvalid}
@@ -271,7 +280,11 @@ func (f *CronFile) opCreate(raw map[string]any) (*CronJob, error) {
 }
 
 func (f *CronFile) opList() ([]*CronJob, error) {
-	return f.driver.store.List(), nil
+	jobs := f.driver.store.List()
+	if jobs == nil {
+		jobs = []*CronJob{} // "[]", not "null", for the model
+	}
+	return jobs, nil
 }
 
 func (f *CronFile) opDelete(raw map[string]any) (map[string]any, error) {

@@ -971,6 +971,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 
 		// Set up stream handler for driver events (tool_call, thinking, system, etc.)
 		k.setupDriverStreamHandler(proc, llmFD)
+		k.warnUnenforcedTools(proc)
 
 		// Auto-mount MCP servers referenced in agent.yaml (Story 9.2)
 		if agent != nil && len(agent.MCPConfigs) > 0 {

@@ -124,10 +124,9 @@ func lookupProjectProviderConcurrencyLimit(pc *config.ProjectConfig, provider st
 
 // resolveProviderConcurrencyLimit resolves the per-provider concurrency limit
 // via the three-level chain (Story 73.5 / D1): project-level providers.yaml →
-// injected global closure → defaultMaxConcurrency. The result is always
-// positive — a 0 limit would deadlock the gate forever (the entry's channel
-// would never have a free slot), so unset/zero at every level lands on the
-// default (AC3's "zero-value config → default 4" pin).
+// injected global closure → defaultMaxConcurrency. Unset/zero at
+// every level lands on the default (AC3's "zero-value config → default 4" pin),
+// except for CLI providers: 0, meaning no gate (see defaultMaxConcurrency).
 //
 // The provider argument is the gate key itself (D8) — the fallback call gates
 // on the FALLBACK provider's bucket, and its limit must be resolved from the
@@ -145,7 +144,19 @@ func (k *KernelImpl) resolveProviderConcurrencyLimit(proc *Process, provider str
 		}
 	}
 	// ③ Kernel-side default (D1 — the three reasons live in provider_gate.go).
+	if k.isCLIProvider(proc, provider) {
+		return 0
+	}
 	return defaultMaxConcurrency
+}
+
+// isCLIProvider reports whether proc's primary or fallback provider is served
+// by a CLI driver, which runs a whole agent session per request.
+func (k *KernelImpl) isCLIProvider(proc *Process, provider string) bool {
+	if provider == proc.Provider {
+		return proc.usesCLIDriver()
+	}
+	return llm.IsCLIDriver(proc.getFallbackDriverType())
 }
 
 // resolveCompactTimeout fills proc.CompactTimeout with the derived value

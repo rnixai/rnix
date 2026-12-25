@@ -1058,7 +1058,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		}
 		// The slot is held exactly for the Write's lifetime (the driver's
 		// Write covers the whole compact request).
-		writeErr := k.gatedWrite(compactCtx, proc.PID, fd, reqJSON, proc.Provider)
+		writeErr := k.gatedWrite(compactCtx, proc, fd, reqJSON, proc.Provider)
 		// Story 79.3: a prefix-check mismatch latches the process to
 		// drop_block and resends ONCE (same gate discipline). Without this a
 		// Fable 5.2 process with thinking in its history fails every compact
@@ -1072,7 +1072,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			if gateErr := k.acquireProviderGate(compactCtx, proc, proc.Provider); gateErr != nil {
 				return "", fmt.Errorf("compact: provider gate: %w", gateErr)
 			}
-			writeErr = k.gatedWrite(compactCtx, proc.PID, fd, reqJSON, proc.Provider)
+			writeErr = k.gatedWrite(compactCtx, proc, fd, reqJSON, proc.Provider)
 		}
 		if writeErr != nil {
 			if compactCtx.Err() != nil {
@@ -1120,7 +1120,8 @@ func (k *KernelImpl) extractActivePlan(cid types.CtxID) string {
 	// Scan messages in reverse to find the most recent plan
 	for i := range slices.Backward(prompt.Messages) {
 		msg := prompt.Messages[i]
-		if msg.Role == rnixctx.RoleAssistant && strings.HasPrefix(msg.Content, "[Plan]") {
+		// Tool results since plans moved there; assistant messages in older sessions.
+		if (msg.Role == rnixctx.RoleTool || msg.Role == rnixctx.RoleAssistant) && strings.HasPrefix(msg.Content, rnixctx.PlanMarker) {
 			return msg.Content
 		}
 	}

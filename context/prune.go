@@ -2,6 +2,7 @@ package context
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/rnixai/rnix/internal/types"
 )
@@ -63,17 +64,21 @@ func ColdZoneEnd(n int) int {
 // as leaked context. The caller is responsible for restricting the check to the
 // cold zone (see ColdZoneEnd) — this predicate deliberately does not know the
 // message's position.
+//
+// Plans are exempt: the tool result is their only copy, and compaction restores
+// the active plan from it.
 func IsLeakedToolResult(msg Message) bool {
-	return msg.Role == RoleTool && len(msg.Content) > LeakedThreshold
+	return msg.Role == RoleTool && len(msg.Content) > LeakedThreshold && !strings.HasPrefix(msg.Content, PlanMarker)
 }
+
+// PlanMarker is the first line of the EnterPlanMode tool result.
+const PlanMarker = "[Plan]"
 
 // --- Mechanical reclamation primitives (Story 69.3 AC1 / AC2) ---
 
 // DefaultPrunePlaceholder replaces the content of a pruned tool result. It is
-// deliberately NOT the same string as drivers/llm's toolResultUnavailableStub:
-// that one is a driver-side protocol repair for results that were already
-// lost, this one records a context-side reclamation. Keeping them distinct
-// means an incident investigator can tell WHO cleared the content.
+// deliberately specific to context-side reclamation, so an incident investigator
+// can tell that the content was cleared here and not lost elsewhere.
 //
 // The wording matches the promise the `frc` system-prompt section already
 // makes to the LLM ("Old device results may be automatically cleared from

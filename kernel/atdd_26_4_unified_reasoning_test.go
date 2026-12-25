@@ -117,9 +117,9 @@ func TestUnified_ToolCall_ExecutesAndInjectsResult(t *testing.T) {
 	}
 }
 
-// --- Scenario 2: plan with planning=true writes RoleAssistant ---
+// --- Scenario 2: plan with planning=true is stored as the tool result ---
 
-func TestUnified_Plan_PlanningEnabled_WritesAssistant(t *testing.T) {
+func TestUnified_Plan_PlanningEnabled_WritesToolResult(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	seqFile := &sequenceLLMFile{
 		responses: [][]byte{
@@ -157,13 +157,16 @@ func TestUnified_Plan_PlanningEnabled_WritesAssistant(t *testing.T) {
 	}
 	var planFound bool
 	for _, m := range prompt.Messages {
-		if m.Role == rnixctx.RoleAssistant && strings.Contains(m.Content, "[Plan]") {
-			planFound = true
-			break
+		if !strings.Contains(m.Content, "[Plan]") {
+			continue
 		}
+		if m.Role != rnixctx.RoleTool {
+			t.Errorf("plan stored with role %s; only the tool result may follow the call", m.Role)
+		}
+		planFound = true
 	}
 	if !planFound {
-		t.Fatal("plan not written as RoleAssistant in context")
+		t.Fatal("plan not in context")
 	}
 
 	if proc.Result != "planned-done" {

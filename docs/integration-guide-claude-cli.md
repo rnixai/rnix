@@ -12,11 +12,11 @@ Claude CLI driver 通过以下顺序查找可用的 Claude CLI 二进制：
    - `$NVM_DIR/versions/node/*/bin/` — 取最新版本目录（按版本号降序排列）
    - `~/.bun/bin/` — Bun 包管理器安装路径
 
-首个匹配的可执行文件将被缓存为 `resolvedBin`（绝对路径），后续所有 CLI 调用使用此路径。
+首个匹配的可执行文件将被缓存为 `resolvedBin`（绝对路径），后续所有 CLI 调用使用此路径。查找失败不会缓存：装好 CLI 后直接重试即可，不用重启 daemon。
 
 ## Capability 探测行为
 
-Driver 在首次 `Call()` 或 `Stream()` 调用时，通过 `sync.Once` 懒执行探测：
+Driver 在首次 `Call()` 或 `Stream()` 调用时懒执行探测，成功的结果会一直缓存：
 
 ```
 claude -p --help   # 5 秒超时
@@ -30,7 +30,7 @@ claude -p --help   # 5 秒超时
 | `--add-dir` | `addDir` | 注入外部目录（skill bundle） |
 | `--permission-mode` | `permissionMode` | 设置权限模式 |
 
-**探测失败行为**：超时、二进制缺失、非零退出码、输出过大（>4MB）均静默降级为 "全部不支持"（保守模式）。仅打印一次警告日志。
+**探测失败行为**：超时、二进制缺失、非零退出码、输出过大（>4MB）均静默降级为 "全部不支持"（保守模式），仅打印一次警告日志。30 秒后的下一次调用会重新探测。
 
 ## Permission Mode 使用
 
@@ -40,9 +40,9 @@ claude -p --help   # 5 秒超时
 
 ```yaml
 providers:
-  claude:
+  - name: claude
     driver: claude-cli
-    model: sonnet
+    default_model: sonnet
     permission_mode: bypassPermissions  # 默认值
 ```
 
@@ -57,10 +57,19 @@ providers:
 
 ### 安全语义
 
-`bypassPermissions` 是 Rnix daemon 的默认值。这是安全的，因为：
-- Rnix 进程运行在 daemon 管理下，没有 TTY 交互能力
-- 权限控制由 Rnix VFS 设备白名单（`allowed_tools`）实现
-- CLI 的权限弹窗在无 TTY 环境下会阻塞进程
+`bypassPermissions` 是 Rnix daemon 的默认值，因为 daemon 没有 TTY，CLI 的权限弹窗会阻塞进程。在这个模式下，CLI 可以不经确认地读写文件和执行命令。
+
+⚠️ agent 或 skill 声明的工具限制（`tools`、`allowed_tools`、禁用设备）只约束 Rnix 自己的设备，**对 CLI provider 不起作用**：CLI 使用的是自带工具。codex、cursor、qwen 的 CLI 驱动也一样。遇到这种组合，Rnix 会在 daemon 日志中警告，并发出 `ToolRestrictionNotEnforced` 事件。
+
+需要限制时，用 CLI 自己的机制：
+- 设置更严格的 `permission_mode`
+- 通过 `extra_args` 传入 CLI 的工具限制参数，例如 `--disallowedTools`（以 `claude --help` 为准）
+- 或者让该 agent 使用 API provider，由 Rnix 执行工具限制
+
+## 并发与超时
+
+- **`max_concurrency`**：限制同一 provider 同时进行的请求数。API provider 默认 4；CLI provider 的一次请求就是整个 agent 会话，因此默认不限。设为正数即可限制，超出的会话最多排队 60 秒，之后失败。
+- **`timeout_sec`**：CLI 连续多久没有输出就中止会话，默认 300 秒。CLI 执行长时间无输出的命令（例如构建）时，请调大。
 
 ## 故障排查
 
@@ -99,7 +108,7 @@ providers:
 4. 可通过 `providers.yaml` 自定义二进制名称：
    ```yaml
    providers:
-     claude:
+     - name: claude
        driver: claude-cli
        command: /custom/path/claude  # 指定完整路径
    ```

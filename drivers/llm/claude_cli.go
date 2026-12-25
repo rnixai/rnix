@@ -36,6 +36,9 @@ const (
 	// claudeCapabilityProbeTimeout caps the help-probe subprocess at 5s so an
 	// uninstalled or stuck CLI cannot block the first Call/Stream invocation.
 	claudeCapabilityProbeTimeout = 5 * time.Second
+	// claudeCapabilityRetryInterval spaces out probes after a failed one, so a
+	// permanently broken CLI does not add the probe timeout to every call.
+	claudeCapabilityRetryInterval = 30 * time.Second
 )
 
 // validPermissionModes is the whitelist of accepted --permission-mode values.
@@ -76,14 +79,16 @@ type ClaudeCliDriver struct {
 	permissionMode string
 	effort         string
 
-	capsOnce            sync.Once
+	// probeMu guards the lazily determined fields below. Only successes are
+	// kept: a CLI installed or repaired later works without a daemon restart.
+	probeMu             sync.Mutex
+	capsKnown           bool
+	capsRetryAt         time.Time // no new probe before this after a failed one
 	caps                claudeCapabilities
-	capsProbeDurationMs int64 // capability probe wall-clock duration (ms); set inside capsOnce
+	capsProbeDurationMs int64 // capability probe wall-clock duration (ms)
 	capsWarnedOnce      sync.Once
+	resolvedBin         string
 
-	resolvedBin       string
-	resolvedBinOnce   sync.Once
-	resolvedBinErr    error
 	fallbackBins      []string
 	extendedBinDirsFn func() []string // injectable seam for extended bin dirs (test isolation); defaults to extendedBinDirs
 	skipBinResolve    bool
@@ -253,6 +258,40 @@ type claudeCliResponse struct {
 	SessionID    string  `json:"session_id"`
 	InputTokens  int     `json:"input_tokens"`
 	OutputTokens int     `json:"output_tokens"`
+
+	RateLimitInfo *claudeRateLimitInfo `json:"rate_limit_info,omitempty"` // rate_limit_event
+}
+
+// claudeRateLimitInfo is the payload of the CLI's rate_limit_event
+// (SDKRateLimitInfo). Reset instants are Unix seconds.
+type claudeRateLimitInfo struct {
+	Status          string  `json:"status"` // allowed | allowed_warning | rejected
+	ResetsAt        float64 `json:"resetsAt"`
+	OverageStatus   string  `json:"overageStatus"`
+	OverageResetsAt float64 `json:"overageResetsAt"`
+}
+
+// claudeFailure classifies an error result. limit is the last rate_limit_event
+// of the session, if any: it is the only source of the reset time, which lets
+// the kernel wake the process by itself. It returns nil when nothing matches.
+func claudeFailure(msg string, limit *claudeRateLimitInfo) error {
+	code, sentinel := classifyCliError(msg)
+	kind, limited := RateLimitKindOf(sentinel)
+	rejected := limit != nil && limit.Status == "rejected" && limit.OverageStatus != "allowed" && limit.OverageStatus != "allowed_warning"
+	if rejected && (sentinel == nil || limited && kind == KindQuota) {
+		resetsAt := limit.ResetsAt
+		if o := limit.OverageResetsAt; o > 0 && (resetsAt <= 0 || o < resetsAt) {
+			resetsAt = o // either window reopening lets requests through
+		}
+		if resetsAt > 0 {
+			return NewLLMError("claude", 429, NewRateLimitErrorWithWait(KindQuota, "", 0, time.Unix(int64(resetsAt), 0), "cli_event"))
+		}
+		return NewLLMError("claude", 429, NewRateLimitError(KindQuota, ""))
+	}
+	if sentinel != nil {
+		return NewLLMError("claude", code, sentinel)
+	}
+	return nil
 }
 
 // claudeOutputTokenDetail is Anthropic wire usage.output_tokens_details
@@ -293,12 +332,12 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	if err := d.resolveBinaryIfNeeded(); err != nil {
+		return nil, NewLLMError("claude", 0, err)
+	}
 	args, sysPromptFile, err := d.buildArgs(req, "json")
 	if err != nil {
 		return nil, NewLLMError("claude", 0, err)
-	}
-	if d.resolvedBinErr != nil {
-		return nil, NewLLMError("claude", 0, d.resolvedBinErr)
 	}
 	if sysPromptFile != "" {
 		defer func() { _ = os.Remove(sysPromptFile) }()
@@ -344,6 +383,7 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 
 	// Try parsing stdout JSON even when exit code is non-zero.
 	var cliResp claudeCliResponse
+	var limit *claudeRateLimitInfo
 	parseErr := json.Unmarshal(stdout.Bytes(), &cliResp)
 	if parseErr != nil {
 		// Claude Code ≥2.1.x emits `--output-format json` as an event ARRAY
@@ -352,6 +392,11 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 		// trailing {type:"result"} event as the response object.
 		var events []claudeCliResponse
 		if arrErr := json.Unmarshal(stdout.Bytes(), &events); arrErr == nil {
+			for _, ev := range events {
+				if ev.RateLimitInfo != nil {
+					limit = ev.RateLimitInfo
+				}
+			}
 			for _, ev := range slices.Backward(events) {
 				if ev.Type == "result" {
 					cliResp = ev
@@ -379,9 +424,8 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 				}
 				return nil, e
 			}
-			code, sentinel := classifyCliError(errMsg)
-			if sentinel != nil {
-				return nil, NewLLMError("claude", code, sentinel)
+			if failure := claudeFailure(errMsg, limit); failure != nil {
+				return nil, failure
 			}
 			if err != nil {
 				return nil, NewLLMError("claude", 0, fmt.Errorf("cli error (exit %d): %s", cmd.ProcessState.ExitCode(), errMsg))
@@ -458,6 +502,8 @@ type claudeStreamEvent struct {
 	NumTurns     int     `json:"num_turns,omitempty"`
 	InputTokens  int     `json:"input_tokens,omitempty"`
 	OutputTokens int     `json:"output_tokens,omitempty"`
+
+	RateLimitInfo *claudeRateLimitInfo `json:"rate_limit_info,omitempty"` // rate_limit_event
 }
 
 // claudeContentBlock represents a content block in an assistant/user message.
@@ -502,14 +548,14 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 	parent := ctx
 	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
+	if err := d.resolveBinaryIfNeeded(); err != nil {
+		cancel()
+		return nil, NewLLMError("claude", 0, err)
+	}
 	args, sysPromptFile, err := d.buildArgs(req, "stream-json")
 	if err != nil {
 		cancel()
 		return nil, NewLLMError("claude", 0, err)
-	}
-	if d.resolvedBinErr != nil {
-		cancel()
-		return nil, NewLLMError("claude", 0, d.resolvedBinErr)
 	}
 	cmd := d.cmdBuilder(ctx, d.effectiveBinary(), args...)
 	configureCommandGrace(cmd, d.graceSec)
@@ -584,6 +630,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 			defer func() { _ = os.Remove(sysPromptFile) }()
 		}
 
+		var limit *claudeRateLimitInfo
 		scanner := newStreamScanner(scannerSrc)
 		for scanner.Scan() {
 			idle.Reset()
@@ -616,6 +663,10 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 				case ch <- se:
 				case <-ctx.Done():
 					return
+				}
+			case "rate_limit_event":
+				if evt.RateLimitInfo != nil {
+					limit = evt.RateLimitInfo
 				}
 			case "user":
 				// User message (includes tool_result for tool execution results)
@@ -740,11 +791,8 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 						}
 						se.Err = e
 					} else {
-						code, sentinel := classifyCliError(errMsg)
-						if sentinel != nil {
-							se.Err = NewLLMError("claude", code, sentinel)
-						} else {
-							se.Err = NewLLMError("claude", 0, fmt.Errorf("%s", errMsg))
+						if se.Err = claudeFailure(errMsg, limit); se.Err == nil {
+							se.Err = NewLLMError("claude", 0, errors.New(errMsg))
 						}
 					}
 				} else if evt.Result == "" {
@@ -1073,12 +1121,19 @@ func detectLoginRequired(result, stderr string) (bool, string) {
 // share the same probe via sync.Once. The probe runs through cmdBuilder so
 // tests can mock its output.
 func (d *ClaudeCliDriver) ensureCapabilities() claudeCapabilities {
-	d.capsOnce.Do(func() {
-		_ = d.resolveBinaryIfNeeded()
-		start := time.Now()
-		d.caps = d.probeCapabilities()
-		d.capsProbeDurationMs = time.Since(start).Milliseconds()
-	})
+	_ = d.resolveBinaryIfNeeded()
+	bin := d.effectiveBinary()
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
+	if d.capsKnown || time.Now().Before(d.capsRetryAt) {
+		return d.caps
+	}
+	start := time.Now()
+	d.caps, d.capsKnown = d.probeCapabilities(bin)
+	d.capsProbeDurationMs = time.Since(start).Milliseconds()
+	if !d.capsKnown {
+		d.capsRetryAt = time.Now().Add(claudeCapabilityRetryInterval)
+	}
 	return d.caps
 }
 
@@ -1086,22 +1141,29 @@ func (d *ClaudeCliDriver) ensureCapabilities() claudeCapabilities {
 // scans stdout for known flag names. Any failure (timeout, missing binary,
 // non-zero exit, parse error) collapses to a zero-value claudeCapabilities so
 // downstream buildArgs falls back to the most conservative argv shape.
-func (d *ClaudeCliDriver) probeCapabilities() claudeCapabilities {
+// ok reports whether the probe itself succeeded.
+func (d *ClaudeCliDriver) probeCapabilities(bin string) (caps claudeCapabilities, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), claudeCapabilityProbeTimeout)
 	defer cancel()
 
-	cmd := d.cmdBuilder(ctx, d.effectiveBinary(), "-p", "--help")
+	cmd := d.cmdBuilder(ctx, bin, "-p", "--help")
+	// Own process group and a bounded wait: a wrapper script whose child keeps
+	// the pipes open must not hold up the spawn past the probe timeout.
+	configureCommandGrace(cmd, 1)
+	defer reapCommandGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
+	// ErrWaitDelay: the CLI itself exited fine, only a leftover child kept the
+	// pipes open; its help text is complete.
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		d.warnCapabilityProbeFailure(fmt.Sprintf("probe exec failed: %v (stderr=%q)", err, strings.TrimSpace(stderr.String())))
-		return claudeCapabilities{}
+		return claudeCapabilities{}, false
 	}
 	if stdout.Len() > scannerMaxSize {
 		d.warnCapabilityProbeFailure(fmt.Sprintf("probe output exceeds %d bytes (got %d)", scannerMaxSize, stdout.Len()))
-		return claudeCapabilities{}
+		return claudeCapabilities{}, false
 	}
 
 	out := stdout.String()
@@ -1109,7 +1171,7 @@ func (d *ClaudeCliDriver) probeCapabilities() claudeCapabilities {
 		partialMessages: strings.Contains(out, "--include-partial-messages"),
 		addDir:          strings.Contains(out, "--add-dir"),
 		permissionMode:  strings.Contains(out, "--permission-mode"),
-	}
+	}, true
 }
 
 // warnCapabilityProbeFailure logs a single warning per driver instance when
@@ -1159,16 +1221,20 @@ func (d *ClaudeCliDriver) resolveClaudeBinary() (string, error) {
 	return "", fmt.Errorf("no claude-compatible CLI found in PATH: tried %v", tried)
 }
 
-// resolveBinaryIfNeeded runs resolveClaudeBinary exactly once (via sync.Once)
-// and caches the result. Returns the cached error (nil on success).
+// resolveBinaryIfNeeded runs resolveClaudeBinary until it succeeds once and
+// caches the path. Failures are not cached.
 func (d *ClaudeCliDriver) resolveBinaryIfNeeded() error {
 	if d.skipBinResolve {
 		return nil
 	}
-	d.resolvedBinOnce.Do(func() {
-		d.resolvedBin, d.resolvedBinErr = d.resolveClaudeBinary()
-	})
-	return d.resolvedBinErr
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
+	if d.resolvedBin != "" {
+		return nil
+	}
+	bin, err := d.resolveClaudeBinary()
+	d.resolvedBin = bin
+	return err
 }
 
 // extendedBinDirs returns non-standard directories where CLI tools like
@@ -1219,6 +1285,8 @@ func writeStdinSafe(w io.WriteCloser, prompt string) func() {
 // effectiveBinary returns the binary name to use for exec: the resolved
 // absolute path if available, otherwise the original cliCommand.
 func (d *ClaudeCliDriver) effectiveBinary() string {
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
 	if d.resolvedBin != "" {
 		return d.resolvedBin
 	}
@@ -1232,6 +1300,8 @@ func (d *ClaudeCliDriver) effectiveBinary() string {
 func (d *ClaudeCliDriver) DriverMeta() map[string]string {
 	_ = d.resolveBinaryIfNeeded()
 	caps := d.ensureCapabilities()
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
 	return map[string]string{
 		"resolved_bin":         d.resolvedBin,
 		"permission_mode":      d.permissionMode,

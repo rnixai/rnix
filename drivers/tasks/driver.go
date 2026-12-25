@@ -346,7 +346,11 @@ func (f *TasksFile) Read(length int) ([]byte, error) {
 		return nil, &types.DriverError{Op: "Read", Device: f.devicePath, Err: fmt.Errorf("tasks file closed"), Code: types.ErrDriver}
 	}
 	if f.response == nil {
-		return nil, &types.DriverError{Op: "Read", Device: f.devicePath, Err: fmt.Errorf("no data available: write a request first"), Code: types.ErrDriver}
+		// A tool call without arguments reaches the device as a bare read:
+		// that is TaskList with no filter.
+		if err := f.Write(context.Background(), []byte("{}")); err != nil {
+			return nil, err
+		}
 	}
 
 	remaining := f.response[f.offset:]

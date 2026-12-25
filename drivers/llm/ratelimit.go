@@ -175,6 +175,19 @@ var rateLimitQuotaMarkers = []string{
 	"quota has been exhausted",
 	"quota will reset",
 	"usage limit reached",
+	// Claude Code subscription limits (rateLimitMessages.ts: "You've hit your
+	// <name> limit") and Codex plan limits (codex-rs protocol/src/error.rs).
+	// "hit your usage limit" cannot match "(not your usage limit)".
+	"hit your session limit",
+	"hit your weekly limit",
+	"hit your opus limit",
+	"hit your sonnet limit",
+	"hit your usage limit",
+	"hit your limit",
+	"out of extra usage",
+	"quota exceeded. check your plan",
+	"workspace is out of credits",
+	"hit your spend cap",
 }
 
 // rateLimitThrottleMarkers are retryable-throttle evidence. Shared by the

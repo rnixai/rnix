@@ -223,11 +223,8 @@ func TestATDD_79_5b_FallbackNoLeak(t *testing.T) {
 	ap, _ := NewAnthropicDriver("a").buildParamsFor(req, nil, true)
 	check("anthropic", ap)
 	check("gemini", NewGeminiDriver("g").buildContents(req))
-	op, reasoning := NewOpenAIDriver("o").buildParams(req, nil)
+	op := NewOpenAIDriver("o").buildParams(req, nil)
 	check("openai", op)
-	if len(reasoning) != 0 {
-		t.Errorf("openai chat must not inject reasoning from openai_item blocks: %v", reasoning)
-	}
 }
 
 // inputNoModel converts history without a requested model (no cross-model check).

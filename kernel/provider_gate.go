@@ -39,6 +39,10 @@ const (
 	//   c) 典型编排中每个 agent 同一时刻至多 1 个 reasonStep 请求，4 允许
 	//      4 个 agent 并行同 provider，超过即排队——「防惊群」而非
 	//      「限吞吐」的正确刻度。
+	//
+	// 只适用于按请求计的 API provider。CLI provider 的一次 Write 是整个 agent
+	// 会话（几分钟到几十分钟，期间还可能等待同 provider 的子任务），占满名额后
+	// 其余会话必然等满 60s 失败，所以默认不限；显式配置 max_concurrency 仍生效。
 	defaultMaxConcurrency = 4
 
 	// gateAcquireTimeout bounds a single gate wait (D4). 复用既有常量
@@ -162,9 +166,11 @@ func (k *KernelImpl) gate() *providerGate {
 // gatedWrite performs one LLM write under an already acquired provider slot and
 // releases the slot on every path, including a driver panic (which the process
 // goroutine recovers from — a slot leaked there would starve the provider).
-func (k *KernelImpl) gatedWrite(ctx gocontext.Context, pid types.PID, fd types.FD, data []byte, provider string) error {
-	defer k.gate().release(provider)
-	return k.vfs.Write(ctx, pid, fd, data)
+func (k *KernelImpl) gatedWrite(ctx gocontext.Context, proc *Process, fd types.FD, data []byte, provider string) error {
+	if k.resolveProviderConcurrencyLimit(proc, provider) > 0 {
+		defer k.gate().release(provider)
+	}
+	return k.vfs.Write(ctx, proc.PID, fd, data)
 }
 
 // acquireProviderGate waits for a per-provider slot before an LLM write
@@ -196,7 +202,7 @@ func (k *KernelImpl) acquireProviderGate(ctx gocontext.Context, proc *Process, p
 	}
 	limit := k.resolveProviderConcurrencyLimit(proc, provider)
 	if limit <= 0 {
-		limit = defaultMaxConcurrency
+		return nil // no gate for this provider
 	}
 	entry := k.gate().entry(provider, limit)
 

@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pausing a process no longer ends the command that waits for it: `rnix -i` and `compose` keep waiting and continue when it is resumed. A process that suspends itself (budget, quota, loop detection) still ends the wait with exit code 2.
 - Leaving `rnix gdb`, or losing its connection, removes the breakpoints and lets the process run on.
 - An unknown supervisor `strategy` is rejected; without one, `one_for_one` applies.
+- CLI providers are no longer limited to 4 concurrent sessions by default; set `max_concurrency` to limit them. API providers keep the default of 4.
+- A final answer that exceeds the context, token or cost limit completes the process with a warning; the limits still suspend a process that wants to continue.
+- The Anthropic driver asks for up to 32000 output tokens when streaming without an explicit `max_tokens` (8192 on third-party endpoints, unchanged for Claude 3 models), instead of 4096.
+- Sub-tasks of `rnix apply` may run for 30 minutes instead of 5.
+- Starting an agent with tool restrictions on a CLI provider logs a warning and emits `ToolRestrictionNotEnforced`: those restrictions apply to rnix's own tools, not to the CLI's.
 
 ### Fixed
 
@@ -42,6 +47,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A process stopped at a breakpoint can be killed or paused.
 - The immune system's enforce mode suspends the offending process instead of blocking it forever.
 - `rnix wait` returns only after the final process record has been saved.
+- OpenAI-compatible endpoints: tool calls without arguments and plans created with `EnterPlanMode` no longer produce requests that strict endpoints reject with HTTP 400.
+- `TaskList` and `CronList` work when called without arguments.
+- Errors sent inside a streaming response (rate limit, overload, exhausted quota) are recognised for OpenAI and Anthropic, so the process waits, retries or suspends as it does for HTTP errors.
+- Anthropic tool calls cut off by the output limit are reported to the model instead of running with empty arguments.
+- The context limit counts cached prompt tokens for Anthropic, and is no longer compared with the session-wide token total of CLI providers.
+- Gemini: thought signatures of tool calls are kept across turns, results of parallel calls are sent together and matched to the right call, and server errors are retried.
+- Codex: a session that recovers from a dropped connection is no longer reported as failed and run again; failure messages are kept.
+- Claude and Codex subscription limits are recognised and suspend the process; for Claude it resumes when the limit resets.
+- Claude CLI: installing or repairing the CLI takes effect without restarting the daemon, and a hanging capability check no longer blocks a start.
 
 - A streamed answer cut off mid-way (timeout, dropped connection, CLI exiting without a result) is now reported as an error instead of being accepted as the complete answer, for all HTTP and CLI drivers.
 - Compaction rejects a truncated, refused or empty summary and keeps the history, falling back to mechanical reclamation; it also asks for more output room so long summaries fit.

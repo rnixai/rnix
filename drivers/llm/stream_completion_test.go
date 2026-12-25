@@ -234,7 +234,7 @@ func TestAnthropic_MinOutputTokens(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ANTHROPIC_BASE_URL", "")
 			d := NewAnthropicDriver("a", append([]AnthropicOption{WithAnthropicKey("k"), WithAnthropicModel("claude-opus-5-6")}, tc.opts...)...)
-			params, _ := d.buildParamsFor(tc.req, nil, true)
+			params, _ := d.buildParamsFor(tc.req, nil, false)
 			if params.MaxTokens != tc.want {
 				t.Errorf("max_tokens = %d, want %d", params.MaxTokens, tc.want)
 			}

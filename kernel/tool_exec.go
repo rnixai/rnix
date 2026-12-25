@@ -1385,19 +1385,18 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		}
 
 		var planContent strings.Builder
-		fmt.Fprintf(&planContent, "[Plan]\n")
+		planContent.WriteString(rnixctx.PlanMarker + "\n")
 		for i, s := range steps {
 			fmt.Fprintf(&planContent, "  %d. %s\n", i+1, s)
 		}
 		planStr := planContent.String()
-		appendStart := time.Now()
-		if err := k.ctxMgr.AppendMessage(proc.CtxID, rnixctx.RoleAssistant, planStr); err != nil {
-			k.emitEvent(proc, "CtxWrite", map[string]any{"cid": proc.CtxID, "op": "AppendMessage", "role": string(rnixctx.RoleAssistant)}, nil, err, time.Since(appendStart))
+		// The plan lives in the tool result only: any message between a tool call
+		// and its result breaks the pairing OpenAI-compatible endpoints require
+		// (400, and the bad order would stay in the history).
+		if err := k.appendToolResult(proc, step, tc.ID, tc.Name, planStr); err != nil {
 			k.finishProcess(proc, ExitStatus{Code: 1, Reason: "append plan failed", Err: err})
 			return false
 		}
-		k.emitEvent(proc, "CtxWrite", map[string]any{"cid": proc.CtxID, "op": "AppendMessage", "role": string(rnixctx.RoleAssistant)}, nil, nil, time.Since(appendStart))
-		_ = k.appendToolResult(proc, step, tc.ID, tc.Name, planStr)
 		k.emitLog(proc, step, types.LogOutput, planStr, "")
 		k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "plan"}, planStr, nil, time.Since(stepStart))
 		stepDur := time.Since(stepStart)

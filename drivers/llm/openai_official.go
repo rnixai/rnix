@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,12 +10,12 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
 	openai "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 )
@@ -207,45 +208,35 @@ func (d *OpenAIDriver) HealthCheck(ctx context.Context) error {
 
 // --- Message / param conversion ---
 
-func (d *OpenAIDriver) buildSDKMessages(req LLMRequest) ([]openai.ChatCompletionMessageParamUnion, map[int]string) {
+func (d *OpenAIDriver) buildSDKMessages(req LLMRequest) []openai.ChatCompletionMessageParamUnion {
 	var msgs []openai.ChatCompletionMessageParamUnion
 
 	if len(req.Messages) > 0 {
 		for _, m := range req.Messages {
-			msgs = append(msgs, convertMessageToSDK(m))
+			msg := convertMessageToSDK(m)
+			if m.Role == "assistant" && m.Reasoning != "" && msg.OfAssistant != nil {
+				// Story 75.1 AC3: round-trip reasoning in both spellings —
+				// reasoning_content (DeepSeek) and reasoning (OpenRouter/GLM);
+				// endpoints ignore the one they do not know. Set on the message
+				// itself: option.WithJSONSet re-parses the whole body per field.
+				msg.OfAssistant.SetExtraFields(map[string]any{
+					"reasoning_content": m.Reasoning,
+					"reasoning":         m.Reasoning,
+				})
+			}
+			msgs = append(msgs, msg)
 		}
 	} else if req.Intent != "" {
 		msgs = append(msgs, openai.UserMessage(req.Intent))
 	}
 
-	// Determine whether system prepend will happen
-	systemPrepended := false
 	if req.SystemPrompt != "" && (len(msgs) == 0 || msgs[0].OfSystem == nil) {
 		msgs = append([]openai.ChatCompletionMessageParamUnion{
 			openai.SystemMessage(req.SystemPrompt),
 		}, msgs...)
-		systemPrepended = true
 	}
 
-	// Story 75.1 AC3: build reasoning injection map using final SDK message indices
-	// (after system prepend), so callInternal/streamInternal can inject via WithJSONSet
-	// with correct alignment. Dual-spelling superset: both reasoning_content (DeepSeek)
-	// and reasoning (OpenRouter/GLM) so each provider takes what it needs.
-	reasoningByIdx := make(map[int]string)
-	if len(req.Messages) > 0 {
-		for i, m := range req.Messages {
-			if m.Role == "assistant" && m.Reasoning != "" {
-				// Calculate final index: if system was prepended, all req.Messages indices shift +1
-				finalIdx := i
-				if systemPrepended {
-					finalIdx = i + 1
-				}
-				reasoningByIdx[finalIdx] = m.Reasoning
-			}
-		}
-	}
-
-	return msgs, reasoningByIdx
+	return msgs
 }
 
 func convertMessageToSDK(m Message) openai.ChatCompletionMessageParamUnion {
@@ -272,13 +263,14 @@ func buildAssistantToolCallMsg(m Message) openai.ChatCompletionMessageParamUnion
 		asst.Content.OfString = openai.String(m.Content)
 	}
 	for _, tc := range m.ToolCalls {
-		args, _ := json.Marshal(tc.Input)
 		asst.ToolCalls = append(asst.ToolCalls, openai.ChatCompletionMessageToolCallUnionParam{
 			OfFunction: &openai.ChatCompletionMessageFunctionToolCallParam{
 				ID: tc.ID,
 				Function: openai.ChatCompletionMessageFunctionToolCallFunctionParam{
-					Name:      tc.Name,
-					Arguments: string(args),
+					Name: tc.Name,
+					// "{}" for a call without arguments: "null" is not an object
+					// and strict endpoints (Qwen) answer 400.
+					Arguments: responsesArguments(tc),
 				},
 			},
 		})
@@ -314,13 +306,13 @@ func (d *OpenAIDriver) resolveEffort(req LLMRequest) string {
 	return d.reasoningEffort
 }
 
-func (d *OpenAIDriver) buildParams(req LLMRequest, tools []ToolDef) (openai.ChatCompletionNewParams, map[int]string) {
+func (d *OpenAIDriver) buildParams(req LLMRequest, tools []ToolDef) openai.ChatCompletionNewParams {
 	model := req.Model
 	if model == "" {
 		model = d.defaultModel
 	}
 
-	msgs, reasoningByIdx := d.buildSDKMessages(req)
+	msgs := d.buildSDKMessages(req)
 	params := openai.ChatCompletionNewParams{
 		Messages: msgs,
 		Model:    shared.ChatModel(model),
@@ -348,37 +340,7 @@ func (d *OpenAIDriver) buildParams(req LLMRequest, tools []ToolDef) (openai.Chat
 	if sdkTools := convertToolDefsToSDK(tools); len(sdkTools) > 0 {
 		params.Tools = sdkTools
 	}
-	return params, reasoningByIdx
-}
-
-// reasoningRequestOptions turns the SDK-index → reasoning map produced by
-// buildSDKMessages into WithJSONSet options. Story 75.1 AC3: the dual-spelling
-// superset (reasoning_content for DeepSeek, reasoning for OpenRouter/GLM) is
-// written on every assistant message that carries reasoning; endpoints ignore
-// the spelling they do not recognise. Indices are final SDK message indices, so
-// this is safe regardless of whether a system prompt was prepended.
-//
-// Shared by callInternal and streamInternal so both transports round-trip
-// reasoning identically — stream is the default mode (see config.go validModes).
-func reasoningRequestOptions(reasoningByIdx map[int]string) []option.RequestOption {
-	if len(reasoningByIdx) == 0 {
-		return nil
-	}
-	// Sort indices for deterministic option ordering (sjson applies sequentially).
-	idxs := make([]int, 0, len(reasoningByIdx))
-	for i := range reasoningByIdx {
-		idxs = append(idxs, i)
-	}
-	sort.Ints(idxs)
-
-	opts := make([]option.RequestOption, 0, len(idxs)*2)
-	for _, i := range idxs {
-		opts = append(opts,
-			option.WithJSONSet(fmt.Sprintf("messages.%d.reasoning_content", i), reasoningByIdx[i]),
-			option.WithJSONSet(fmt.Sprintf("messages.%d.reasoning", i), reasoningByIdx[i]),
-		)
-	}
-	return opts
+	return params
 }
 
 // --- Call / CallWithTools ---
@@ -394,10 +356,7 @@ func (d *OpenAIDriver) callInternal(ctx context.Context, req LLMRequest, tools [
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	params, reasoningByIdx := d.buildParams(req, tools)
-
-	completion, err := d.client.Chat.Completions.New(ctx, params,
-		reasoningRequestOptions(reasoningByIdx)...)
+	completion, err := d.client.Chat.Completions.New(ctx, d.buildParams(req, tools))
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, NewLLMError(d.name, 0, ErrTimeout)
@@ -495,17 +454,14 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 	parent := ctx
 	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
-	params, reasoningByIdx := d.buildParams(req, tools)
+	params := d.buildParams(req, tools)
 	if d.streamUsage {
 		params.StreamOptions = openai.ChatCompletionStreamOptionsParam{
 			IncludeUsage: openai.Bool(true),
 		}
 	}
 
-	// Story 75.1 AC3: stream is the default mode, so reasoning round-trip must be
-	// injected here too — not only in callInternal.
-	stream := d.client.Chat.Completions.NewStreaming(ctx, params,
-		reasoningRequestOptions(reasoningByIdx)...)
+	stream := d.client.Chat.Completions.NewStreaming(ctx, params)
 
 	ch := make(chan StreamEvent, streamChanBuffer)
 
@@ -665,6 +621,9 @@ func openaiErrorBodyShim(req *http.Request, next option.MiddlewareNext) (*http.R
 }
 
 func (d *OpenAIDriver) classifyError(err error) error {
+	if se, ok := errors.AsType[*ssestream.StreamError](err); ok {
+		return classifyOpenAIStreamError(d.name, se)
+	}
 	return classifyOpenAISDKError(d.name, err)
 }
 
@@ -745,6 +704,63 @@ func classifyOpenAISDKError(name string, err error) error {
 	}
 
 	return fmt.Errorf("openai [%s]: %w", name, err)
+}
+
+// classifyOpenAIStreamError maps an error object sent inside an HTTP 200 stream
+// ({"error":{"message","type","code"}}). There is no HTTP status to go by, so
+// the structured code / type decides, shared with the Responses driver; numeric
+// codes (OpenRouter and other proxies) are the upstream HTTP status. Unknown
+// shapes stay plain errors and keep the kernel's text-based retry rule.
+func classifyOpenAIStreamError(name string, se *ssestream.StreamError) error {
+	var top struct {
+		Error struct {
+			Message string          `json:"message"`
+			Type    string          `json:"type"`
+			Code    json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	msg := se.Message
+	if json.Unmarshal(se.Event.Data, &top) == nil && top.Error.Message != "" {
+		msg = top.Error.Message
+	}
+	code := strings.Trim(string(top.Error.Code), `"`)
+	if code == "null" {
+		code = ""
+	}
+	detail := msg
+	if id := cmp.Or(code, top.Error.Type); id != "" {
+		detail = fmt.Sprintf("%s (code=%s)", msg, id)
+	}
+	switch code {
+	case "401":
+		return NewLLMError(name, 401, fmt.Errorf("%s: %w", detail, ErrAuth))
+	case "402":
+		return NewLLMError(name, 402, NewRateLimitError(KindQuota, detail))
+	case "429":
+		return NewLLMError(name, 429, NewRateLimitError(classifyRateLimitBody(msg, top.Error.Type), detail))
+	case "500", "502", "503", "504", "529":
+		return NewLLMError(name, 503, NewRateLimitError(KindOverload, detail))
+	}
+	for _, id := range []string{code, top.Error.Type} {
+		switch id {
+		case "":
+			continue
+		case "rate_limit_error", "tokens", "requests":
+			id = "rate_limit_exceeded"
+		case "overloaded_error", "service_unavailable":
+			id = "server_is_overloaded"
+		}
+		if err := responsesStreamFailure(name, id, msg); !errors.Is(err, ErrStreamFailed) {
+			return err
+		}
+	}
+	if err := responsesStreamFailure(name, "", msg); !errors.Is(err, ErrStreamFailed) {
+		return err
+	}
+	if top.Error.Type == "invalid_request_error" {
+		return NewLLMError(name, 0, fmt.Errorf("%s: %w", detail, ErrStreamFailed))
+	}
+	return NewLLMError(name, 0, errors.New(detail))
 }
 
 // extractSDKStatusCode uses reflection to read the StatusCode field from the

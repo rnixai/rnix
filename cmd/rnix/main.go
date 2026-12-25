@@ -2244,7 +2244,11 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 				kernel.KillAttribution{Origin: types.KillOriginWatchdog, Requester: "intent-reconciler"})
 		},
 	}
-	intentMgr := intent.NewManager(intentDecomposer, intentSpawner, intent.DefaultReconcilerConfig())
+	reconcilerCfg := intent.DefaultReconcilerConfig()
+	// A CLI provider works through a whole sub-task in one session, which often
+	// takes more than the package default of 5 minutes.
+	reconcilerCfg.DefaultTimeout = 30 * time.Minute
+	intentMgr := intent.NewManager(intentDecomposer, intentSpawner, reconcilerCfg)
 	srv.SetIntentManager(ipc.NewIntentManagerAdapter(intentMgr))
 
 	// /dev/intent VFS device (Story 37.1)

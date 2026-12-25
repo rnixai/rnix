@@ -110,7 +110,8 @@ type ProviderConfig struct {
 	GraceSec        int      `yaml:"grace_sec"`        // CLI grace period between SIGTERM and SIGKILL; 0 = driver default (20s)
 	// MaxConcurrency caps concurrent in-flight LLM requests to THIS provider
 	// across all processes (Story 73.5 / FR7 — the per-provider concurrency
-	// gate). 0 = unset → kernel default defaultMaxConcurrency (4); negative
+	// gate). 0 = unset → kernel default defaultMaxConcurrency (4), or no cap
+	// for CLI drivers, whose requests are whole agent sessions; negative
 	// values are rejected by Validate (a negative cap is meaningless).
 	MaxConcurrency int    `yaml:"max_concurrency,omitempty"`
 	PermissionMode string `yaml:"permission_mode"` // claude-cli only: --permission-mode value (bypassPermissions/acceptEdits/plan/default); empty = driver default (bypassPermissions)

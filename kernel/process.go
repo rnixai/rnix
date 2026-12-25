@@ -85,7 +85,9 @@ type Process struct {
 	Result          string      // final output from reasoning
 	ResultPartial   bool        // true when Result contains incomplete stream content (signal kill)
 	TokensUsed      int         // cumulative token consumption
-	LastInputTokens int         // most recent LLM call's prompt input tokens (for context_budget check)
+	// LastInputTokens is the size of the most recent prompt, cached tokens
+	// included (see promptTokens); 0 when the driver does not report it.
+	LastInputTokens int
 	// Story 66.6 — mid-stream usage ledger (all mu protected). A single CLI
 	// ReasonStep is an entire CLI session (hundreds of API round-trips inside
 	// the CLI process), so TokensUsed stays 0 until `done`. StreamTokensUsed
@@ -102,6 +104,9 @@ type Process struct {
 	StreamInputTokens int
 	UsageProvenance   string
 	DriverType        string
+	// fallbackDriverType is the driver type behind FallbackDevice, known once
+	// the fallback was opened for the first time.
+	fallbackDriverType string
 	// Story 74.2 — process-level four-way cumulative token spend. Accumulated
 	// ONLY at the authoritative step boundary in reason.go (where resp is
 	// authoritative); mid-stream AddStreamUsage deltas NEVER touch them (NFR4:

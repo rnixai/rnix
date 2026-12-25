@@ -60,6 +60,9 @@ const (
 	anthropicThinkingMaxTokensStream = 32000
 	anthropicThinkingMaxTokensCall   = 16000
 	anthropicBaseMaxTokens           = 4096
+	// anthropicMaxTokensStream is the streaming default without thinking; see
+	// minOutputTokens for the models and endpoints that get less.
+	anthropicMaxTokensStream = 32000
 	// anthropicCompatMaxOutput bounds a raised default on non-Anthropic hosts.
 	anthropicCompatMaxOutput = 8192
 	// anthropicDefaultThinkingDisplay (Story 79.1 D2): some models default
@@ -516,6 +519,11 @@ func (d *AnthropicDriver) buildParamsFor(req LLMRequest, tools []ToolDef, stream
 			if limit, ok := constant.ModelNonStreamingTokens[string(d.resolveModel(req))]; ok && int64(limit) < maxTokens {
 				maxTokens = int64(limit)
 			}
+		case streaming:
+			// 4096 cuts off ordinary file writes mid-arguments. Streaming has no
+			// client-side size guard, so ask for more wherever it is accepted.
+			req.MinOutputTokens = max(req.MinOutputTokens, anthropicMaxTokensStream)
+			maxTokens = max(int64(d.defaultMaxTokens), int64(d.minOutputTokens(req)))
 		default:
 			maxTokens = max(int64(d.defaultMaxTokens), int64(d.minOutputTokens(req)))
 		}
@@ -743,6 +751,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 
 		acc := anthropic.Message{}
 		var thinkingDropped int
+		toolArgs := map[int64]*strings.Builder{} // raw tool input JSON by block index
 
 		for stream.Next() {
 			idle.Reset()
@@ -767,6 +776,11 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 							return
 						}
 					}
+				case anthropic.InputJSONDelta:
+					if toolArgs[variant.Index] == nil {
+						toolArgs[variant.Index] = &strings.Builder{}
+					}
+					toolArgs[variant.Index].WriteString(delta.PartialJSON)
 				case anthropic.ThinkingDelta:
 					if delta.Thinking != "" {
 						select {
@@ -808,6 +822,7 @@ func (d *AnthropicDriver) streamInternal(ctx context.Context, req LLMRequest, to
 		// (vfsfile.go's done branch resets the streamed accumulator with
 		// the cleaned version when evt.Content != "").
 		populateDoneEventFromAcc(&acc, &evt)
+		markCutOffToolCalls(&acc, toolArgs, &evt)
 
 		sendFinal(parent, ch, evt)
 	}()
@@ -849,8 +864,15 @@ func (d *AnthropicDriver) classifyError(err error) error {
 		} else {
 			msg = fmt.Sprintf("status %d", apiErr.StatusCode)
 		}
+		status := apiErr.StatusCode
+		if status > 0 && status < 400 {
+			// An error event inside an HTTP 200 stream: only its type tells what
+			// went wrong, and the response headers predate it.
+			hdr = nil
+			status = anthropicStreamErrorStatus(string(apiErr.Type()))
+		}
 		retryAfter, resetAt, source, _ := resolveRateLimitWait(hdr, msg, time.Now())
-		switch apiErr.StatusCode {
+		switch status {
 		case 401:
 			return NewLLMError(d.name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
 		case 429:
@@ -861,7 +883,7 @@ func (d *AnthropicDriver) classifyError(err error) error {
 		case 529, 503:
 			// Story 73.1 / AC3: server overload is its own class — not a rate
 			// limit — so 73.3's quota suspension never swallows a service blip.
-			return NewLLMError(d.name, apiErr.StatusCode, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
+			return NewLLMError(d.name, status, NewRateLimitErrorWithWait(KindOverload, msg, retryAfter, resetAt, source))
 		case 402:
 			// DeepSeek "Insufficient Balance" (api-docs.deepseek.com/quick_start/error_codes),
 			// served on both its OpenAI-format and /anthropic endpoints. Terminal:
@@ -884,12 +906,38 @@ func (d *AnthropicDriver) classifyError(err error) error {
 			return NewLLMError(d.name, 400, fmt.Errorf("%s", msg))
 		default:
 			if apiErr.StatusCode > 0 {
-				return NewLLMError(d.name, apiErr.StatusCode, fmt.Errorf("%s", msg))
+				return NewLLMError(d.name, status, fmt.Errorf("%s", msg))
 			}
 		}
 	}
 	log.Printf("[llm] anthropic [%s]: unclassified error type %T: %v", d.name, err, err)
 	return fmt.Errorf("anthropic [%s]: %w", d.name, err)
+}
+
+// anthropicStreamErrorStatus gives the HTTP status a mid-stream error type would
+// have had. Server-side failures map to 503: the SDK cannot retry once the
+// stream has started, so the kernel's backoff has to. 0 = unknown type.
+func anthropicStreamErrorStatus(errType string) int {
+	switch errType {
+	case "rate_limit_error":
+		return 429
+	case "overloaded_error":
+		return 529
+	case "api_error", "timeout_error":
+		return 503
+	case "billing_error":
+		return 402
+	case "authentication_error":
+		return 401
+	case "permission_error":
+		return 403
+	case "not_found_error":
+		return 404
+	case "invalid_request_error", "request_too_large":
+		return 400
+	default:
+		return 0
+	}
 }
 
 // --- DeepSeek thinking-block textual leak handling ---
@@ -954,6 +1002,36 @@ func populateDoneEventFromAcc(acc *anthropic.Message, evt *StreamEvent) {
 	}
 	if anyTextLeaked {
 		evt.Content = strings.Join(cleanedTextParts, "")
+	}
+}
+
+// markCutOffToolCalls flags tool calls whose arguments never became complete
+// JSON. The SDK accumulator replaces such input with {}, so without this the
+// tool would run with no arguments instead of reporting the truncation.
+func markCutOffToolCalls(acc *anthropic.Message, rawArgs map[int64]*strings.Builder, evt *StreamEvent) {
+	n := 0
+	for i, block := range acc.Content {
+		if block.Type != "tool_use" || n >= len(evt.ToolCalls) {
+			continue
+		}
+		tc := &evt.ToolCalls[n]
+		n++
+		raw := ""
+		if b := rawArgs[int64(i)]; b != nil {
+			raw = b.String()
+		}
+		atLimit := acc.StopReason == anthropic.StopReasonMaxTokens
+		// No fragments at all is a call without arguments — unless the output
+		// limit was hit right after this, the last block, was opened.
+		if json.Valid([]byte(raw)) || (raw == "" && (!atLimit || i != len(acc.Content)-1)) {
+			continue
+		}
+		tc.Input = nil
+		if atLimit {
+			tc.ParseError = fmt.Sprintf("arguments were cut off by the output token limit (max_tokens) after %d bytes; the tool did not run. Split the work into smaller calls", len(raw))
+		} else {
+			tc.ParseError = fmt.Sprintf("incomplete arguments JSON: %.200s", raw)
+		}
 	}
 }
 

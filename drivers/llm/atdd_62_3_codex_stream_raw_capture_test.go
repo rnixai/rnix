@@ -50,7 +50,7 @@ func TestATDD_62_3_AC1_IdleTimeoutAfterAgentMessage_RawCapturePreserved(t *testi
 
 	d := NewCodexCliDriver(
 		CodexWithCommandBuilder(codexMockCmdBuilder("codex_stream_idle_timeout")),
-		CodexWithTimeout(100*time.Millisecond),
+		CodexWithTimeout(time.Second), // the helper process alone can take over 100ms to start under -race,
 	)
 	f := openLLMFile(t, d, ModeStream)
 	defer f.Close()

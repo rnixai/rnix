@@ -450,6 +450,12 @@ func (p *Process) driverType() string {
 	return p.DriverType
 }
 
+func (p *Process) getFallbackDriverType() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fallbackDriverType
+}
+
 func (p *Process) usesCLIDriver() bool { return llm.IsCLIDriver(p.driverType()) }
 
 // intentFor returns the request intent for a provider of the given driver type.

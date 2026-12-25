@@ -2,8 +2,10 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -159,6 +161,17 @@ type codexStreamEvent struct {
 		ReasoningOutputTokens int `json:"reasoning_output_tokens,omitempty"`
 	} `json:"usage,omitempty"`
 	Message string `json:"message,omitempty"` // error event message
+	Error   *struct {
+		Message string `json:"message,omitempty"`
+	} `json:"error,omitempty"` // turn.failed
+}
+
+// codexFailure classifies a failure message reported by codex.
+func codexFailure(msg string) error {
+	if code, sentinel := classifyCliError(msg); sentinel != nil {
+		return NewLLMError("codex", code, sentinel)
+	}
+	return NewLLMError("codex", 0, errors.New(msg))
 }
 
 // Call executes a synchronous LLM request via the Codex CLI.
@@ -307,6 +320,8 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 		}
 		var lastAgentMessage string
 		var sawTurnCompleted bool
+		var turnFailure string // turn.failed message; "" = the turn did not fail
+		var lastErrorLine string
 		var scanErr error
 
 		scanner := newStreamScanner(scannerSrc)
@@ -476,6 +491,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 
 			case "turn.completed":
 				sawTurnCompleted = true
+				turnFailure = ""
 				if evt.Usage != nil {
 					lastUsage.inputTokens += evt.Usage.InputTokens
 					lastUsage.outputTokens += evt.Usage.OutputTokens
@@ -506,30 +522,20 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 				}
 
 			case "turn.failed":
-				errMsg := "turn failed"
-				if evt.Message != "" {
-					errMsg = evt.Message
-				}
-				select {
-				case ch <- StreamEvent{Type: "error", Err: NewLLMError("codex", 0, fmt.Errorf("%s", errMsg))}:
-				case <-ctx.Done():
+				turnFailure = cmp.Or(evt.Message, lastErrorLine, "turn failed")
+				if evt.Error != nil && evt.Error.Message != "" {
+					turnFailure = evt.Error.Message
 				}
 
 			case "error":
-				errMsg := "unknown error"
-				if evt.Message != "" {
-					errMsg = evt.Message
-				}
-				code, sentinel := classifyCliError(errMsg)
-				var llmErr error
-				if sentinel != nil {
-					llmErr = NewLLMError("codex", code, sentinel)
-				} else {
-					llmErr = NewLLMError("codex", 0, fmt.Errorf("%s", errMsg))
-				}
+				// Not terminal: codex also reports recoverable trouble this way
+				// ("Reconnecting... 2/5") and carries on with the turn. Only
+				// turn.completed / turn.failed / a missing end decide the outcome.
+				lastErrorLine = cmp.Or(evt.Message, "unknown error")
 				select {
-				case ch <- StreamEvent{Type: "error", Err: llmErr}:
+				case ch <- StreamEvent{Type: "item", Content: "error", Data: map[string]any{"item_type": "error", "message": lastErrorLine}}:
 				case <-ctx.Done():
+					return
 				}
 			}
 		}
@@ -558,6 +564,14 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 			se.Type = "error"
 			se.Err = NewLLMError("codex", 0, fmt.Errorf("stream read error: %w%s",
 				scanErr, cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))
+		} else if turnFailure != "" {
+			_ = cmd.Wait()
+			se.Type = "error"
+			se.Err = codexFailure(turnFailure)
+		} else if !sawTurnCompleted && lastErrorLine != "" {
+			_ = cmd.Wait()
+			se.Type = "error"
+			se.Err = codexFailure(lastErrorLine)
 		} else if lastAgentMessage == "" {
 			// 56.7 (G5): Wait BEFORE composing the error — the scanner loop is
 			// done so stdout is drained and Wait is safe (claude no-result 路径

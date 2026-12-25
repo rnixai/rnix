@@ -286,6 +286,9 @@ type KernelImpl struct {
 	// sync.Once is the documented double-checked-locking replacement).
 	providerGateOnce sync.Once
 	providerGate     *providerGate
+	// unenforcedToolsLogged de-duplicates the warnUnenforcedTools log lines.
+	unenforcedToolsOnce   sync.Once
+	unenforcedToolsLogged *xsync.SyncMap[string, struct{}]
 	defaultProvider   string // injected default provider name; "" = fall back to "claude"
 
 	// projectConfigLoader rebuilds a full ProjectConfig (LLMFileOpener,

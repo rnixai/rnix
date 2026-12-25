@@ -2,10 +2,16 @@ package llm
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	mathrand "math/rand/v2"
 	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,6 +125,7 @@ func (d *GeminiDriver) newClient(ctx context.Context) (*genai.Client, error) {
 	// sink 经 req.Context() 取，无 sink 时 RoundTrip fallback 到 base 转发。
 	// nil-safe：d.httpClient 未注入也走 default transport（生产场景）。
 	httpClient := wrapHTTPClientWithCapture(d.httpClient)
+	httpClient.Transport = &geminiRetryTransport{base: httpClient.Transport}
 	cfg := &genai.ClientConfig{
 		APIKey:     d.apiKey,
 		Backend:    genai.BackendGeminiAPI,
@@ -259,12 +266,99 @@ func (d *GeminiDriver) buildContents(req LLMRequest) []*genai.Content {
 		}
 	}
 
-	for _, m := range req.Messages {
-		if c := convertMsgToGenai(m, nameByID); c != nil {
-			contents = append(contents, c)
+	for i, m := range req.Messages {
+		c := convertMsgToGenai(m, nameByID)
+		if c == nil {
+			continue
 		}
+		// The results of one round of calls belong in a single turn: Gemini
+		// wants as many function responses there as there were calls.
+		if m.Role == "tool" && i > 0 && req.Messages[i-1].Role == "tool" && len(contents) > 0 {
+			last := contents[len(contents)-1]
+			last.Parts = append(last.Parts, c.Parts...)
+			continue
+		}
+		contents = append(contents, c)
+	}
+	if geminiRequiresSignatures(d.resolveModel(req)) {
+		signForeignCalls(contents)
 	}
 	return contents
+}
+
+// geminiCallSignature is the ReasoningBlock type that archives the
+// thoughtSignature of a functionCall part: Data holds the call ID. No other
+// driver reads this type.
+const geminiCallSignature = "thought_call"
+
+// geminiLocalCallID prefixes IDs this driver made up for calls the API returned
+// without one. They pair results with calls inside rnix and never go back on
+// the wire, so replayed parts stay as the model produced them.
+const geminiLocalCallID = "rnix-gemini-"
+
+// convertGeminiCall turns a functionCall part into a ToolCall plus the block
+// archiving its signature, if it has one.
+func convertGeminiCall(part *genai.Part) (ToolCall, []ReasoningBlock) {
+	fc := part.FunctionCall
+	id := fc.ID
+	if id == "" {
+		id = geminiLocalCallID + rand.Text()
+	}
+	tc := ToolCall{ID: id, Name: fc.Name, Input: fc.Args}
+	if len(part.ThoughtSignature) == 0 {
+		return tc, nil
+	}
+	return tc, []ReasoningBlock{{Type: geminiCallSignature, Data: id, ThoughtSignature: part.ThoughtSignature}}
+}
+
+func geminiWireCallID(id string) string {
+	if strings.HasPrefix(id, geminiLocalCallID) {
+		return ""
+	}
+	return id
+}
+
+var geminiMajorRe = regexp.MustCompile(`gemini-(\d+)`)
+
+// geminiRequiresSignatures reports whether the model rejects unsigned function
+// calls with a 400 (Gemini 3 and later).
+func geminiRequiresSignatures(model string) bool {
+	m := geminiMajorRe.FindStringSubmatch(model)
+	if m == nil {
+		return false
+	}
+	major, err := strconv.Atoi(m[1])
+	return err == nil && major >= 3
+}
+
+// geminiSkipSignature is Google's documented stand-in for calls that Gemini did
+// not produce. The REST value is the literal text "skip_thought_signature_validator"
+// in a base64 field, so the bytes are its decoding (gemini-cli sends the same).
+var geminiSkipSignature = func() []byte {
+	b, err := base64.URLEncoding.DecodeString("skip_thought_signature_validator")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}()
+
+// signForeignCalls marks unsigned calls from another provider (fallback, model
+// switch) or from sessions saved before signatures were kept. Only the first
+// call of each step in the current turn is validated by the API.
+func signForeignCalls(contents []*genai.Content) {
+	for _, c := range slices.Backward(contents) {
+		for _, p := range c.Parts {
+			if c.Role == "user" && p.FunctionResponse == nil {
+				return // start of the current turn
+			}
+			if p.FunctionCall != nil {
+				if len(p.ThoughtSignature) == 0 {
+					p.ThoughtSignature = geminiSkipSignature
+				}
+				break
+			}
+		}
+	}
 }
 
 func convertMsgToGenai(m Message, nameByID map[string]string) *genai.Content {
@@ -297,10 +391,17 @@ func convertMsgToGenai(m Message, nameByID map[string]string) *genai.Content {
 			if m.Content != "" {
 				parts = append(parts, &genai.Part{Text: m.Content})
 			}
+			signatures := make(map[string][]byte)
+			for _, rb := range m.ReasoningBlocks {
+				if rb.Type == geminiCallSignature {
+					signatures[rb.Data] = rb.ThoughtSignature
+				}
+			}
 			for _, tc := range m.ToolCalls {
 				parts = append(parts, &genai.Part{
+					ThoughtSignature: signatures[tc.ID],
 					FunctionCall: &genai.FunctionCall{
-						ID:   tc.ID,
+						ID:   geminiWireCallID(tc.ID),
 						Name: tc.Name,
 						Args: tc.Input,
 					},
@@ -324,7 +425,7 @@ func convertMsgToGenai(m Message, nameByID map[string]string) *genai.Content {
 			Role: "user",
 			Parts: []*genai.Part{{
 				FunctionResponse: &genai.FunctionResponse{
-					ID:       m.ToolCallID,
+					ID:       geminiWireCallID(m.ToolCallID),
 					Name:     name,
 					Response: map[string]any{"result": m.Content},
 				},
@@ -366,11 +467,9 @@ func extractResponse(resp *genai.GenerateContentResponse) *LLMResponse {
 	for _, part := range resp.Candidates[0].Content.Parts {
 		switch {
 		case part.FunctionCall != nil:
-			out.ToolCalls = append(out.ToolCalls, ToolCall{
-				ID:    part.FunctionCall.ID,
-				Name:  part.FunctionCall.Name,
-				Input: part.FunctionCall.Args,
-			})
+			tc, sig := convertGeminiCall(part)
+			out.ToolCalls = append(out.ToolCalls, tc)
+			out.ReasoningBlocks = append(out.ReasoningBlocks, sig...)
 		case part.Thought:
 			thoughtParts = append(thoughtParts, part.Text)
 			// Persist the thought block verbatim including its opaque
@@ -505,11 +604,9 @@ func (d *GeminiDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 			for _, part := range resp.Candidates[0].Content.Parts {
 				switch {
 				case part.FunctionCall != nil:
-					toolCalls = append(toolCalls, ToolCall{
-						ID:    part.FunctionCall.ID,
-						Name:  part.FunctionCall.Name,
-						Input: part.FunctionCall.Args,
-					})
+					tc, sig := convertGeminiCall(part)
+					toolCalls = append(toolCalls, tc)
+					reasoningBlocks = append(reasoningBlocks, sig...)
 				case part.Thought && part.Text != "":
 					// Buffer the thought block (text + opaque signature)
 					// so the done event can carry it for round-trip — the
@@ -575,6 +672,61 @@ func (d *GeminiDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Strea
 
 func (d *GeminiDriver) StreamWithTools(ctx context.Context, req LLMRequest, tools []ToolDef) (<-chan StreamEvent, error) {
 	return d.streamInternal(ctx, req, tools)
+}
+
+// --- Retries ---
+
+const geminiMaxRetries = 2
+
+// geminiRetryDelay is the wait before retry n (0-based): 0.5s, 1s, with up to
+// 25% taken off, like the OpenAI and Anthropic SDKs. A variable for tests.
+var geminiRetryDelay = func(n int) time.Duration {
+	d := 500 * time.Millisecond << n
+	return d - time.Duration(mathrand.Int64N(int64(d/4)))
+}
+
+// geminiRetryTransport retries 5xx responses and transport errors: the genai SDK
+// has no retries of its own, and callers outside the kernel's reasoning loop
+// (compact, intent) have no other protection. 429 and 503 go to the kernel at
+// once, as with the other HTTP drivers.
+type geminiRetryTransport struct{ base http.RoundTripper }
+
+func (t *geminiRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	for n := 0; ; n++ {
+		attempt := req
+		if n > 0 {
+			attempt = req.Clone(req.Context())
+			if req.GetBody != nil {
+				body, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				attempt.Body = body
+			}
+		}
+		resp, err := t.base.RoundTrip(attempt)
+		retry := err != nil
+		if err == nil {
+			switch resp.StatusCode {
+			case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+				retry = true
+			}
+		}
+		replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+		if !retry || !replayable || n >= geminiMaxRetries || req.Context().Err() != nil {
+			return resp, err
+		}
+		timer := time.NewTimer(geminiRetryDelay(n))
+		select {
+		case <-timer.C:
+		case <-req.Context().Done():
+			timer.Stop()
+			return resp, err
+		}
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+	}
 }
 
 // --- Error classification ---

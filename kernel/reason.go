@@ -485,6 +485,9 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	if dtp, ok := k.vfs.GetFile(proc.PID, fbFD).(vfs.DriverTypeProvider); ok {
 		fbType = dtp.DriverType()
 	}
+	proc.mu.Lock()
+	proc.fallbackDriverType = fbType
+	proc.mu.Unlock()
 	req.Intent = proc.intentFor(fbType, step > 1)
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
@@ -517,7 +520,7 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 		return nil, fmt.Errorf("primary %s: %v; fallback %s: %w", primaryDevice, primaryErr, proc.FallbackDevice, gateErr)
 	}
 	// The slot is held exactly for the Write's lifetime.
-	writeErr := k.gatedWrite(proc.ctx, proc.PID, fbFD, reqJSON, fbProvider)
+	writeErr := k.gatedWrite(proc.ctx, proc, fbFD, reqJSON, fbProvider)
 	if writeErr != nil {
 		k.emitEvent(proc, "ReasonStep", map[string]any{
 			"step":            step,
@@ -827,8 +830,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		// drivers) — and released immediately after, on every path.
 		writeStart := time.Now()
 		var respData []byte
+		answeredBy := proc.driverType()
 		if gateErr := k.acquireProviderGate(stepCtx, proc, proc.Provider); gateErr == nil {
-			err = k.gatedWrite(stepCtx, proc.PID, llmFD, reqJSON, proc.Provider)
+			err = k.gatedWrite(stepCtx, proc, llmFD, reqJSON, proc.Provider)
 		} else {
 			// Story 73.5 / D5: a gate error is kernel-local — the write never
 			// reached the driver, so it must NOT enter the transient / LLM
@@ -1128,6 +1132,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 				return
 			}
 			respData = fbData
+			answeredBy = proc.getFallbackDriverType()
 		} else {
 			proc.SetStepCancel(nil)
 			stepCancel()
@@ -1272,7 +1277,8 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		}
 		proc.UsageProvenance = mergeProvenance(proc.UsageProvenance, stepProvenance)
 		proc.TokensUsed += resp.TokensUsed
-		proc.LastInputTokens = resp.InputTokens
+		inputTokens := promptTokens(answeredBy, &resp)
+		proc.LastInputTokens = inputTokens
 		// Story 74.2 — four-way cumulative accumulation at the SAME
 		// authoritative point (same lock, same step boundary). NFR4: the
 		// cumulatives never touch mid-stream deltas; a kill folds
@@ -1284,7 +1290,6 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		proc.CumOutputTokens += resp.OutputTokens
 		budget := proc.ContextBudget
 		tokens := proc.TokensUsed
-		inputTokens := resp.InputTokens
 		hasTrace := proc.TraceID != ""
 		proc.mu.Unlock()
 
@@ -1296,7 +1301,17 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 
 		k.checkBudgetWarning(proc, step, inputTokens, budget)
 
-		if budget > 0 && inputTokens >= budget {
+		// A response without tool calls is the final answer. Suspending on it
+		// would throw the finished work away, so limits only warn then.
+		final := len(resp.ToolCalls) == 0
+		overLimit := func(kind string, fields map[string]any) {
+			k.emitLog(proc, step, types.LogWarning, fmt.Sprintf("Limit exceeded by the final answer: %s", kind), "")
+			fields["step"], fields["action"], fields["limit"], fields["alert_level"] = step, "budget_warning", kind, "critical"
+			k.emitEvent(proc, "ReasonStep", fields, nil, nil, 0)
+		}
+		if final && budget > 0 && inputTokens >= budget {
+			overLimit("context_budget", map[string]any{"input_tokens": inputTokens, "budget": budget})
+		} else if budget > 0 && inputTokens >= budget {
 			k.emitLog(proc, step, types.LogOutput, fmt.Sprintf("Context budget exceeded: %d/%d input tokens", inputTokens, budget), "")
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "context_full", "input_tokens": inputTokens, "budget": budget}, nil, nil, time.Since(stepStart))
 			k.writeStepRecord(proc, step, promptResult, rawResponseStr, &resp,
@@ -1345,8 +1360,14 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		}
 		budgetCheck := proc.Budget
 		proc.mu.Unlock()
-		if (budgetCheck.MaxTokens > 0 && int64(tokens) >= budgetCheck.MaxTokens) ||
-			(budgetCheck.MaxCost > 0 && budgetCheck.UsedCost >= budgetCheck.MaxCost) {
+		exhausted := (budgetCheck.MaxTokens > 0 && int64(tokens) >= budgetCheck.MaxTokens) ||
+			(budgetCheck.MaxCost > 0 && budgetCheck.UsedCost >= budgetCheck.MaxCost)
+		if final && exhausted {
+			overLimit("process_budget", map[string]any{
+				"used_tokens": tokens, "max_tokens": budgetCheck.MaxTokens,
+				"used_cost": budgetCheck.UsedCost, "max_cost": budgetCheck.MaxCost,
+			})
+		} else if exhausted {
 			k.emitEvent(proc, "ReasonStep", map[string]any{
 				"step": step, "action": "budget_exhausted",
 				"used_tokens": tokens, "max_tokens": budgetCheck.MaxTokens,
@@ -1505,6 +1526,21 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 	}
 
 	k.finishProcess(proc, ExitStatus{Code: 1, Reason: "max steps exceeded"})
+}
+
+// promptTokens returns the size of the prompt behind resp, for comparison with
+// the context limits. The drivers' input_tokens differ: Anthropic leaves cached
+// tokens out, OpenAI-style APIs include them, and CLI drivers report the sum
+// over a whole session of requests, which says nothing about one prompt (0).
+func promptTokens(driverType string, resp *llmResponse) int {
+	switch {
+	case llm.IsCLIDriver(driverType):
+		return 0
+	case driverType == llm.DriverAnthropic:
+		return resp.InputTokens + resp.CachedInputTokens + resp.CacheCreationInputTokens
+	default:
+		return resp.InputTokens
+	}
 }
 
 const partialResultPrefix = "[partial] "

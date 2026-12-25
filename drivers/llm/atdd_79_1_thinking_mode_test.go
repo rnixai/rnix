@@ -161,8 +161,8 @@ func TestATDD_79_1_DisabledHasNoDisplay(t *testing.T) {
 	if _, has := th["display"]; has {
 		t.Errorf("display must not be sent with disabled")
 	}
-	if got := maxTokensOf(body); got != 4096 {
-		t.Errorf("max_tokens = %d, want 4096 (disabled does not raise the default)", got)
+	if got := maxTokensOf(body); got != anthropicCompatMaxOutput {
+		t.Errorf("max_tokens = %d, want %d (streaming default on a compatible host)", got, anthropicCompatMaxOutput)
 	}
 }
 
@@ -182,7 +182,7 @@ func TestATDD_79_1_ExplicitMaxTokensWins(t *testing.T) {
 	}
 }
 
-// AC6 ⑧: nothing configured → no thinking, 4096.
+// AC6 ⑧: nothing configured → no thinking, streaming default max_tokens.
 func TestATDD_79_1_NothingConfigured_NoThinking(t *testing.T) {
 	body := captureAnthropicBody(t, true)
 	if _, has := body["thinking"]; has {
@@ -191,8 +191,8 @@ func TestATDD_79_1_NothingConfigured_NoThinking(t *testing.T) {
 	if _, has := body["output_config"]; has {
 		t.Errorf("output_config must be omitted when effort is unset")
 	}
-	if got := maxTokensOf(body); got != 4096 {
-		t.Errorf("max_tokens = %d, want 4096", got)
+	if got := maxTokensOf(body); got != anthropicCompatMaxOutput {
+		t.Errorf("max_tokens = %d, want %d", got, anthropicCompatMaxOutput)
 	}
 }
 
@@ -292,7 +292,7 @@ func TestATDD_79_1_OmitRestoresEffortOnlyShape(t *testing.T) {
 	if effortOf(body) != "high" {
 		t.Errorf("output_config.effort = %q, want high", effortOf(body))
 	}
-	if got := maxTokensOf(body); got != 4096 {
-		t.Errorf("max_tokens = %d, want 4096 (no thinking sent)", got)
+	if got := maxTokensOf(body); got != anthropicCompatMaxOutput {
+		t.Errorf("max_tokens = %d, want %d (streaming default, no thinking sent)", got, anthropicCompatMaxOutput)
 	}
 }

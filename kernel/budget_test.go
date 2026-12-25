@@ -44,7 +44,7 @@ func makeToolCallResponseWithInput(toolName string, toolInput map[string]any, to
 func TestBudgetEnforcement_TerminatesAtBudget(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	_ = reg.Register("/dev/llm/claude", func(_ string, _ vfs.OpenFlag, _ string) (vfs.VFSFile, error) {
-		return &mockLLMFile{readData: makeLLMResponseWithInput("big prompt", 3500, 3000)}, nil
+		return &mockLLMFile{readData: makeToolCallResponseWithInput("Read", map[string]any{"path": "x"}, 3500, 3000)}, nil
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
@@ -200,7 +200,7 @@ func TestBudgetPriority_AgentManifestWhenOptsZero(t *testing.T) {
 func TestBudgetExceeded_ExitCode2(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	_ = reg.Register("/dev/llm/claude", func(_ string, _ vfs.OpenFlag, _ string) (vfs.VFSFile, error) {
-		return &mockLLMFile{readData: makeLLMResponseWithInput("big response", 5500, 5000)}, nil
+		return &mockLLMFile{readData: makeToolCallResponseWithInput("Read", map[string]any{"path": "x"}, 5500, 5000)}, nil
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
@@ -231,7 +231,7 @@ func TestBudgetExceeded_ExitCode2(t *testing.T) {
 func TestBudgetExceeded_EmitsLog(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	_ = reg.Register("/dev/llm/claude", func(_ string, _ vfs.OpenFlag, _ string) (vfs.VFSFile, error) {
-		return &mockLLMFile{readData: makeLLMResponseWithInput("response", 3500, 3000)}, nil
+		return &mockLLMFile{readData: makeToolCallResponseWithInput("Read", map[string]any{"path": "x"}, 3500, 3000)}, nil
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
@@ -272,7 +272,7 @@ drained:
 func TestBudgetExceeded_EmitsEvent(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	_ = reg.Register("/dev/llm/claude", func(_ string, _ vfs.OpenFlag, _ string) (vfs.VFSFile, error) {
-		return &mockLLMFile{readData: makeLLMResponseWithInput("response", 3500, 3000)}, nil
+		return &mockLLMFile{readData: makeToolCallResponseWithInput("Read", map[string]any{"path": "x"}, 3500, 3000)}, nil
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
@@ -316,7 +316,7 @@ func TestBudgetExceeded_EmitsEvent(t *testing.T) {
 func TestBudgetEnforcement_ExactBoundary(t *testing.T) {
 	reg := vfs.NewDeviceRegistry()
 	_ = reg.Register("/dev/llm/claude", func(_ string, _ vfs.OpenFlag, _ string) (vfs.VFSFile, error) {
-		return &mockLLMFile{readData: makeLLMResponseWithInput("exact hit", 600, 500)}, nil
+		return &mockLLMFile{readData: makeToolCallResponseWithInput("Read", map[string]any{"path": "x"}, 600, 500)}, nil
 	})
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
