@@ -10,6 +10,9 @@ type MergeResult struct {
 	AddedNodes     []string // New node IDs added to the tree
 	ModifiedNodes  []string // Existing node IDs whose intent changed (reset to pending)
 	UnchangedNodes []string // Existing node IDs unchanged by the merge
+
+	// stale holds the processes of modified nodes that had not ended.
+	stale map[string]string // node ID → process UUID
 }
 
 // MergeIncremental merges newNodes into an existing IntentTree.
@@ -53,6 +56,12 @@ func MergeIncremental(existing *IntentTree, newNodes []*IntentNode) (*MergeResul
 			existingNode.DependsOn = newNode.DependsOn
 			if existingNode.DependsOn == nil {
 				existingNode.DependsOn = []string{}
+			}
+			if existingNode.State == IntentExecuting && existingNode.ProcUUID != "" {
+				if result.stale == nil {
+					result.stale = make(map[string]string)
+				}
+				result.stale[newNode.ID] = existingNode.ProcUUID
 			}
 			existing.ResetNode(newNode.ID)
 			result.ModifiedNodes = append(result.ModifiedNodes, newNode.ID)

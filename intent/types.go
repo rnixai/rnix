@@ -24,6 +24,9 @@ const (
 	IntentCompleted    IntentState = "completed"
 	IntentFailed       IntentState = "failed"
 	IntentRetrying     IntentState = "retrying"
+	// IntentInterrupted marks a tree whose execution was cut off (its process was
+	// paused or killed, or the daemon stopped). Execute continues it.
+	IntentInterrupted IntentState = "interrupted"
 )
 
 // IntentNode represents a single sub-intent within an IntentTree.
@@ -44,6 +47,10 @@ type IntentNode struct {
 	MaxRetries   int           `json:"max_retries" yaml:"max_retries"`
 	Timeout      time.Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
 	LastFailedAt *time.Time    `json:"last_failed_at,omitempty" yaml:"last_failed_at,omitempty"`
+
+	// ProcUUID identifies the process of the current attempt. Unlike PID it stays
+	// valid when the process is resumed. Stored on disk, not shown to agents.
+	ProcUUID string `json:"-" yaml:"-"`
 }
 
 // CanRetry returns true if the node has remaining retry attempts.
@@ -87,6 +94,12 @@ type IntentTree struct {
 	CreatedAt    time.Time              `json:"created_at" yaml:"created_at"`
 	CompletedAt  *time.Time             `json:"completed_at,omitempty" yaml:"completed_at,omitempty"`
 
+	// OwnerUUID is the process that asked for the intent. Stored on disk, not
+	// shown to agents.
+	OwnerUUID string `json:"-" yaml:"-"`
+
+	save func(*IntentTree) // set by a Manager that has a store
+
 	// mu guards everything above once the tree is stored in a Manager. The
 	// reconciler, incremental updates and readers all use this one lock.
 	mu sync.Mutex
@@ -105,6 +118,7 @@ func (t *IntentTree) Snapshot() *IntentTree {
 		Drifts:       slices.Clone(t.Drifts),
 		CreatedAt:    t.CreatedAt,
 		CompletedAt:  t.CompletedAt,
+		OwnerUUID:    t.OwnerUUID,
 	}
 	if t.Nodes != nil {
 		cp.Nodes = make(map[string]*IntentNode, len(t.Nodes))
@@ -113,6 +127,14 @@ func (t *IntentTree) Snapshot() *IntentTree {
 		cp.Nodes[id] = node.clone()
 	}
 	return cp
+}
+
+// persist writes the tree to the store, if there is one. Caller holds mu, so
+// that an older state never replaces a newer one.
+func (t *IntentTree) persist() {
+	if t.save != nil {
+		t.save(t)
+	}
 }
 
 func (n *IntentNode) clone() *IntentNode {
@@ -244,6 +266,7 @@ func (t *IntentTree) ResetNode(nodeID string) {
 	node.State = IntentPending
 	node.Error = ""
 	node.PID = 0
+	node.ProcUUID = ""
 	node.Result = ""
 	node.RetryCount = 0
 	// Preserve MaxRetries and Timeout configuration

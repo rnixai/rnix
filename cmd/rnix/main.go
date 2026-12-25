@@ -2264,18 +2264,40 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			pid, err := k.Spawn(spawnIntent, agentInfo, opts)
 			return pid, err
 		},
-		WaitFunc: func(pid types.PID) (intent.ExitStatus, error) {
-			es, err := k.Wait(pid)
-			if err != nil {
-				return intent.ExitStatus{Code: 1, Reason: err.Error()}, err
+		UUIDFunc: func(pid types.PID) string {
+			if p, ok := k.GetProcess(pid); ok {
+				return p.UUID
+			}
+			return ""
+		},
+		FindFunc: func(uuid string) (types.PID, bool) {
+			p, ok := k.GetProcessByUUID(uuid)
+			if !ok {
+				return 0, false
+			}
+			state := p.GetState()
+			return p.PID, state != types.StateZombie && state != types.StateDead
+		},
+		AwaitFunc: func(ctx context.Context, uuid string) (intent.ExitStatus, bool) {
+			p, es, found := k.WaitUUID(ctx, uuid)
+			if !found {
+				return intent.ExitStatus{}, false
 			}
 			// A task that suspended itself counts as failed. End it: nothing would
 			// use its result if it were resumed.
-			if p, ok := k.GetProcess(pid); ok && p.GetState() == types.StateSuspended {
-				_ = k.KillWithOrigin(pid, types.SIGKILL,
+			if p != nil && p.GetState() == types.StateSuspended {
+				_ = k.KillWithOrigin(p.PID, types.SIGKILL,
 					kernel.KillAttribution{Origin: types.KillOriginWatchdog, Requester: "intent-reconciler"})
 			}
-			return intent.ExitStatus{Code: es.Code, Reason: es.Reason, Result: es.Result, Err: es.Err, Permanent: exitIsPermanent(es)}, nil
+			return intent.ExitStatus{Code: es.Code, Reason: es.Reason, Result: es.Result, Err: es.Err, Permanent: exitIsPermanent(es)}, true
+		},
+		KeepOnCancelFunc: func(ctx context.Context) bool {
+			caller, ok := intentdriver.CallerProcessInfoFromContext(ctx)
+			if !ok {
+				return false
+			}
+			p, ok := k.GetProcess(caller.PID)
+			return ok && p.IsSuspendRequested()
 		},
 		KillFunc: func(pid types.PID) error {
 			return k.KillWithOrigin(pid, types.SIGKILL,
@@ -2286,10 +2308,14 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	reconcilerCfg.DefaultTimeout = intentCfg.Timeout
 	reconcilerCfg.DefaultMaxRetries = intentCfg.MaxAttempts
 	intentMgr := intent.NewManager(intentDecomposer, intentSpawner, reconcilerCfg)
+	if err := intentMgr.OpenStore(filepath.Join(dataDir, "intents"), intentCfg.HistoryMax); err != nil {
+		fmt.Fprintf(os.Stderr, "[kernel] warn: intents are not saved: %v\n", err)
+	}
 	srv.SetIntentManager(ipc.NewIntentManagerAdapter(intentMgr))
 
 	// /dev/intent VFS device (Story 37.1)
 	intentDrv := intentdriver.NewDriver(intentMgr)
+	intentDrv.CallerUUID = intentSpawner.UUIDFunc
 	if err := devReg.RegisterWithDriver("/dev/intent", intentdriver.FileFactory(intentDrv), intentDrv); err != nil {
 		return fmt.Errorf("register /dev/intent: %w", err)
 	}

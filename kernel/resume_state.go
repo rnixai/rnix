@@ -24,7 +24,8 @@ const (
 		"It may not have run at all. Check the current state before calling it again."
 	lostChildResult = "[interrupted] The process was suspended while waiting for this child process and its result is not available. " +
 		"Part of its work may already be done. Check the current state before spawning it again."
-	cliResumeNote = "Note: this task was started earlier and is now being continued in a fresh session. " +
+	cancelledInIntent = "cancelled while executing an intent"
+	cliResumeNote     = "Note: this task was started earlier and is now being continued in a fresh session. " +
 		"The earlier conversation is not available here and part of the work may already be done. " +
 		"Check the current state before repeating any step that has side effects."
 )
@@ -296,6 +297,9 @@ func (k *KernelImpl) settlePendingChild(proc *Process, step int) bool {
 	if pending == nil {
 		return true
 	}
+	if pending.IntentID != "" {
+		return k.settlePendingIntent(proc, step, pending)
+	}
 	start := time.Now()
 	result, exit, found := "", ExitStatus{}, false
 	if child, ok := k.GetProcessByUUID(pending.ChildUUID); ok {
@@ -323,7 +327,33 @@ func (k *KernelImpl) settlePendingChild(proc *Process, step int) bool {
 	return true
 }
 
-// answerPendingChild closes the open spawn call and releases held-back input.
+// settlePendingIntent continues the intent a suspend interrupted and answers the
+// open tool call with its outcome. Returns false when the caller must leave the loop.
+func (k *KernelImpl) settlePendingIntent(proc *Process, step int, pending *vfs.PendingChild) bool {
+	start := time.Now()
+	result, err := k.executeVFSTool(proc, llmToolCall{
+		ID: pending.ToolCallID, Name: pending.ToolName,
+		Input: map[string]any{"intent_id": pending.IntentID, "resume_intent_id": pending.IntentID},
+	}, toolMapping{Type: "vfs", VFSPath: pending.Path})
+	if err != nil {
+		if proc.ctx.Err() != nil {
+			if !proc.IsSuspendRequested() {
+				k.finishProcess(proc, ExitStatus{Code: 1, Reason: cancelledInIntent, Err: proc.ctx.Err()})
+			}
+			return false // still pending; the next resume continues again
+		}
+		// Whatever went wrong, the intent did not complete.
+		proc.MarkFailedChild()
+		result = fmt.Sprintf("Tool error (%s): %v", pending.ToolName, err)
+	}
+	k.answerPendingChild(proc, step, pending, result)
+	k.emitEvent(proc, "ReasonStep", map[string]any{
+		"step": step, "action": "native_tool_call", "tool": pending.ToolName, "intent_id": pending.IntentID, "resumed_wait": true,
+	}, nil, err, time.Since(start))
+	return true
+}
+
+// answerPendingChild closes the open call and releases held-back input.
 func (k *KernelImpl) answerPendingChild(proc *Process, step int, pending *vfs.PendingChild, result string) {
 	_ = k.appendToolResult(proc, step, pending.ToolCallID, pending.ToolName, result)
 	proc.mu.Lock()

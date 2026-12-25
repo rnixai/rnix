@@ -56,6 +56,10 @@ type reconcileEvent struct {
 	result string
 	errMsg string
 	final  bool // do not try again
+
+	// The process of a node whose wait was cut off; it may still be running.
+	pid  types.PID
+	uuid string
 }
 
 // Reconciler is an event-driven failure-retry orchestrator for an IntentTree.
@@ -68,6 +72,7 @@ type reconcileEvent struct {
 type Reconciler struct {
 	tree      *IntentTree
 	spawner   KernelSpawner
+	tracker   ProcessTracker // nil if the spawner cannot find its processes again
 	config    ReconcilerConfig
 	mu        *sync.Mutex // the tree's lock
 	callbacks ReconcilerCallbacks
@@ -87,8 +92,8 @@ type nodeRun struct {
 
 var errSuperseded = errors.New("node was redefined")
 
-// supersededStopWait bounds the wait for the process of a redefined node to end.
-const supersededStopWait = 10 * time.Second
+// processStopWait bounds the wait for a killed process to end.
+const processStopWait = 10 * time.Second
 
 // NewReconciler creates a Reconciler for the given IntentTree.
 func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerConfig, callbacks ReconcilerCallbacks) (*Reconciler, error) {
@@ -97,9 +102,11 @@ func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerCon
 		return nil, fmt.Errorf("reconciler: %w", err)
 	}
 	_ = dag
+	tracker, _ := spawner.(ProcessTracker)
 	return &Reconciler{
 		tree:      tree,
 		spawner:   spawner,
+		tracker:   tracker,
 		config:    config,
 		mu:        &tree.mu,
 		callbacks: callbacks,
@@ -111,7 +118,8 @@ func NewReconciler(tree *IntentTree, spawner KernelSpawner, config ReconcilerCon
 // Execute drives the intent tree to a terminal state by reacting to node
 // completed/failed/timeout events (retry, timeout, cascade-failure). It blocks
 // until every node is terminal or the context is cancelled; it does not poll or
-// periodically reconcile against a desired state.
+// periodically reconcile against a desired state. A cancelled tree is left as
+// IntentInterrupted and can be executed again.
 func (r *Reconciler) Execute(ctx context.Context) error {
 	r.mu.Lock()
 	r.tree.State = IntentExecuting
@@ -123,11 +131,19 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 		if node.MaxRetries == 0 {
 			node.MaxRetries = r.config.DefaultMaxRetries
 		}
+		if node.State != IntentExecuting {
+			continue
+		}
+		// Left over from an interrupted execution.
+		if node.ProcUUID != "" && r.tracker != nil {
+			r.startNode(ctx, node)
+			r.active++
+		} else {
+			node.State = IntentPending
+		}
 	}
-	r.mu.Unlock()
-
-	r.mu.Lock()
 	r.active += r.spawnRunnable(ctx)
+	r.tree.persist()
 	if r.active == 0 {
 		r.finalizeTreeState() // a tree that failed before stays failed
 		r.mu.Unlock()
@@ -138,13 +154,12 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			r.mu.Lock()
-			r.tree.State = IntentFailed
-			r.execCtx = nil
-			r.mu.Unlock()
-			return ctx.Err()
+			return r.interrupt(ctx, nil)
 
 		case ev := <-r.eventCh:
+			if ctx.Err() != nil {
+				return r.interrupt(ctx, &ev)
+			}
 			r.mu.Lock()
 			r.active--
 			run := r.runs[ev.nodeID]
@@ -218,6 +233,7 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 					node.State = IntentRetrying
 					node.Error = ""
 					node.PID = 0
+					node.ProcUUID = ""
 					node.Result = ""
 					r.tree.ClearDrift(ev.nodeID)
 					r.active += r.spawnRunnable(ctx)
@@ -246,9 +262,95 @@ func (r *Reconciler) Execute(ctx context.Context) error {
 				r.mu.Unlock()
 				return nil
 			}
+			r.tree.persist()
 			r.mu.Unlock()
 		}
 	}
+}
+
+// interrupt ends a cancelled execution so that a later one can continue it. If
+// the parent process is only suspended, the processes of unfinished nodes stay
+// and are suspended with it; otherwise they are ended. first is an event that was
+// already received. Being interrupted counts neither as failure nor as attempt.
+func (r *Reconciler) interrupt(ctx context.Context, first *reconcileEvent) error {
+	keep := r.tracker != nil && r.tracker.KeepOnCancel(ctx)
+	r.mu.Lock()
+	r.execCtx = nil // incremental updates start nothing any more
+	var stop []reconcileEvent
+	for r.active > 0 {
+		var ev reconcileEvent
+		if first != nil {
+			ev, first = *first, nil
+		} else {
+			r.mu.Unlock()
+			ev = <-r.eventCh
+			r.mu.Lock()
+		}
+		r.active--
+		run := r.runs[ev.nodeID]
+		delete(r.runs, ev.nodeID)
+		superseded := run != nil && run.superseded
+		if run != nil {
+			run.cancel(nil)
+		}
+		if (superseded || !keep) && (ev.pid != 0 || ev.uuid != "") {
+			stop = append(stop, ev)
+		}
+		node := r.tree.Nodes[ev.nodeID]
+		if superseded || node == nil {
+			continue
+		}
+		switch {
+		case ev.evType == evNodeCompleted:
+			r.tree.MarkCompleted(ev.nodeID, ev.result)
+			r.tree.ClearDrift(ev.nodeID)
+			if r.callbacks.OnNodeComplete != nil {
+				r.callbacks.OnNodeComplete(ev.nodeID, ev.result)
+			}
+		case !keep || node.ProcUUID == "":
+			node.State = IntentPending
+			node.PID = 0
+			node.ProcUUID = ""
+		}
+	}
+	r.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, ev := range stop {
+		wg.Go(func() { stopProcess(r.spawner, ev.pid, ev.uuid) })
+	}
+	wg.Wait()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tree.IsTerminal() {
+		r.finalizeTreeState()
+		return nil
+	}
+	r.tree.State = IntentInterrupted
+	r.tree.persist()
+	return ctx.Err()
+}
+
+// stopProcess kills a node's process and waits until it has ended, so that a new
+// attempt never works next to it. With a uuid the PID is looked up: it changes
+// when a process is resumed.
+func stopProcess(spawner KernelSpawner, pid types.PID, uuid string) {
+	tracker, _ := spawner.(ProcessTracker)
+	if uuid == "" || tracker == nil {
+		if pid != 0 {
+			_ = spawner.Kill(pid)
+		}
+		return
+	}
+	pid, alive := tracker.FindProcess(uuid)
+	if !alive {
+		return
+	}
+	_ = spawner.Kill(pid)
+	ctx, cancel := context.WithTimeout(context.Background(), processStopWait)
+	defer cancel()
+	tracker.AwaitProcess(ctx, uuid)
 }
 
 // spawnRunnable launches goroutines for all currently runnable nodes. Must be called with r.mu held.
@@ -258,22 +360,27 @@ func (r *Reconciler) spawnRunnable(ctx context.Context) int {
 	runnable = slices.DeleteFunc(runnable, func(n *IntentNode) bool { return r.runs[n.ID] != nil })
 	for _, node := range runnable {
 		node.State = IntentExecuting
-		// F4: inject completed upstream dependency results into the node's
-		// context, so strongly-coupled sequential sub-tasks (e.g. list → call →
-		// write-the-result) can see prior output. Without this, decompose spawns
-		// each child with an isolated context (rnix-eval mcp/hello-mcp: the
-		// write-result child had no result to write).
-		r.injectUpstreamContext(node)
+		node.ProcUUID = ""
 	}
-	count := len(runnable)
 	for _, node := range runnable {
-		// A copy: an incremental update may rewrite the node while it runs.
-		runCtx, cancel := context.WithCancelCause(ctx)
-		run := &nodeRun{cancel: cancel}
-		r.runs[node.ID] = run
-		go r.executeNodeWithTimeout(runCtx, run, node.clone())
+		r.startNode(ctx, node)
 	}
-	return count
+	return len(runnable)
+}
+
+// startNode launches the goroutine of one node. Must be called with r.mu held.
+func (r *Reconciler) startNode(ctx context.Context, node *IntentNode) {
+	// F4: inject completed upstream dependency results into the node's
+	// context, so strongly-coupled sequential sub-tasks (e.g. list → call →
+	// write-the-result) can see prior output. Without this, decompose spawns
+	// each child with an isolated context (rnix-eval mcp/hello-mcp: the
+	// write-result child had no result to write).
+	r.injectUpstreamContext(node)
+	// A copy: an incremental update may rewrite the node while it runs.
+	runCtx, cancel := context.WithCancelCause(ctx)
+	run := &nodeRun{cancel: cancel}
+	r.runs[node.ID] = run
+	go r.executeNodeWithTimeout(runCtx, run, node.clone())
 }
 
 // injectUpstreamContext populates node.Context with the results of the node's
@@ -303,7 +410,8 @@ func (r *Reconciler) injectUpstreamContext(node *IntentNode) {
 	node.Context = b.String()
 }
 
-// executeNodeWithTimeout runs a single node with timeout and reports events.
+// executeNodeWithTimeout runs a single node with timeout and reports events. A
+// node that already has a process waits for that one; the timeout starts anew.
 func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, run *nodeRun, node *IntentNode) {
 	timeout := node.Timeout
 	if timeout == 0 {
@@ -312,6 +420,20 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, run *nodeRun, n
 
 	nodeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if node.ProcUUID != "" {
+		pid, _ := r.tracker.FindProcess(node.ProcUUID)
+		ev, found := r.awaitNode(ctx, nodeCtx, run, node, pid, node.ProcUUID, timeout)
+		if found {
+			r.eventCh <- ev
+			return
+		}
+		// It ended without a final status, for example with a killed daemon.
+	}
+	if ctx.Err() != nil {
+		r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: "context cancelled"}
+		return
+	}
 
 	pid, err := r.spawner.SpawnIntent(nodeCtx, node)
 	if err != nil {
@@ -322,52 +444,78 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, run *nodeRun, n
 		}
 		return
 	}
+	uuid := ""
+	if r.tracker != nil {
+		uuid = r.tracker.ProcessUUID(pid)
+	}
+	ev, found := r.awaitNode(ctx, nodeCtx, run, node, pid, uuid, timeout)
+	if !found {
+		ev = reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: "the process ended without an exit status"}
+	}
+	r.eventCh <- ev
+}
 
+// awaitNode records the node's process and waits for its outcome. found is false
+// if the process is gone and its outcome is not known.
+func (r *Reconciler) awaitNode(ctx, nodeCtx context.Context, run *nodeRun, node *IntentNode, pid types.PID, uuid string, timeout time.Duration) (ev reconcileEvent, found bool) {
 	r.mu.Lock()
 	superseded := run.superseded
 	if live, ok := r.tree.Nodes[node.ID]; ok && !superseded {
 		live.PID = pid
+		live.ProcUUID = uuid
+		r.tree.persist() // a killed daemon must leave behind who works on the node
 	}
 	r.mu.Unlock()
 
-	if r.callbacks.OnNodeStart != nil && !superseded {
+	if r.callbacks.OnNodeStart != nil && !superseded && pid != 0 {
 		r.callbacks.OnNodeStart(node.ID, pid)
 	}
 
 	type waitResult struct {
 		status ExitStatus
 		err    error
+		found  bool
 	}
 	waitCh := make(chan waitResult, 1)
+	waitCtx, stopWaiting := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopWaiting()
 	go func() {
+		if uuid != "" {
+			status, ok := r.tracker.AwaitProcess(waitCtx, uuid)
+			waitCh <- waitResult{status: status, found: ok}
+			return
+		}
 		status, waitErr := r.spawner.Wait(pid)
-		waitCh <- waitResult{status: status, err: waitErr}
+		waitCh <- waitResult{status: status, err: waitErr, found: true}
 	}()
 
 	select {
 	case <-nodeCtx.Done():
-		_ = r.spawner.Kill(pid)
-		if context.Cause(ctx) == errSuperseded {
+		switch {
+		case ctx.Err() == nil:
+			stopProcess(r.spawner, pid, uuid)
+			return reconcileEvent{nodeID: node.ID, evType: evNodeTimeout, errMsg: fmt.Sprintf("node timeout after %v", timeout), final: true}, true
+		case context.Cause(ctx) == errSuperseded:
 			// The new attempt must not work next to this one.
+			stopProcess(r.spawner, pid, uuid)
 			select {
 			case <-waitCh:
-			case <-time.After(supersededStopWait):
+			case <-time.After(processStopWait):
 			}
+			return reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: errSuperseded.Error()}, true
+		default:
+			return reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: "context cancelled", pid: pid, uuid: uuid}, true
 		}
-		if ctx.Err() == nil {
-			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeTimeout, errMsg: fmt.Sprintf("node timeout after %v", timeout), final: true}
-		} else {
-			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: "context cancelled"}
-		}
-		return
 	case wr := <-waitCh:
+		if !wr.found {
+			return reconcileEvent{}, false
+		}
 		if wr.err != nil || wr.status.Code != 0 {
 			errMsg := wr.status.Reason
 			if wr.err != nil {
 				errMsg = wr.err.Error()
 			}
-			r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: errMsg, final: wr.status.Permanent}
-			return
+			return reconcileEvent{nodeID: node.ID, evType: evNodeFailed, errMsg: errMsg, final: wr.status.Permanent}, true
 		}
 		// F4: prefer the child's real output (Result) over the exit reason, so a
 		// dependent node's injected context shows actual upstream product. Fall
@@ -376,7 +524,7 @@ func (r *Reconciler) executeNodeWithTimeout(ctx context.Context, run *nodeRun, n
 		if result == "" {
 			result = wr.status.Reason
 		}
-		r.eventCh <- reconcileEvent{nodeID: node.ID, evType: evNodeCompleted, result: result}
+		return reconcileEvent{nodeID: node.ID, evType: evNodeCompleted, result: result}, true
 	}
 }
 
@@ -389,13 +537,16 @@ func (r *Reconciler) finalizeTreeState() {
 			break
 		}
 	}
-	now := time.Now()
-	r.tree.CompletedAt = &now
+	if r.tree.CompletedAt == nil {
+		now := time.Now()
+		r.tree.CompletedAt = &now
+	}
 	if hasFailed {
 		r.tree.State = IntentFailed
 	} else {
 		r.tree.State = IntentCompleted
 	}
+	r.tree.persist()
 }
 
 // MergeAndInject atomically merges new nodes into the tree and schedules runnable nodes.
@@ -415,6 +566,9 @@ func (r *Reconciler) MergeAndInject(newNodes []*IntentNode) (*MergeResult, error
 		if run := r.runs[id]; run != nil {
 			run.superseded = true
 			run.cancel(errSuperseded)
+		} else if uuid := result.stale[id]; uuid != "" {
+			// The execution is being interrupted and has let go of the process.
+			go stopProcess(r.spawner, 0, uuid)
 		}
 	}
 
@@ -429,6 +583,7 @@ func (r *Reconciler) MergeAndInject(newNodes []*IntentNode) (*MergeResult, error
 	if r.execCtx != nil {
 		r.active += r.spawnRunnable(r.execCtx)
 	}
+	r.tree.persist()
 
 	return result, nil
 }

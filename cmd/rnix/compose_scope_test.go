@@ -72,13 +72,13 @@ func TestBuildHistoricalUpstream_OtherBranch(t *testing.T) {
 }
 
 func TestParseIntentLimits(t *testing.T) {
-	got, warnings := parseIntentLimits(map[string]any{"timeout": "2h", "max_steps": 0, "max_tokens": 7, "max_attempts": 1})
+	got, warnings := parseIntentLimits(map[string]any{"timeout": "2h", "max_steps": 0, "max_tokens": 7, "history_max": 0, "max_attempts": 1})
 	if want := (intentLimits{Timeout: 2 * time.Hour, MaxTokens: 7, MaxAttempts: 1}); got != want || len(warnings) != 0 {
 		t.Errorf("limits = %+v, warnings %v, want %+v", got, warnings, want)
 	}
-	got, warnings = parseIntentLimits(map[string]any{"timeout": 5, "max_steps": -1, "max_tokens": "x", "max_attempts": 0})
-	if got != defaultIntentLimits() || len(warnings) != 4 {
-		t.Errorf("limits = %+v, warnings %v, want the defaults and 4 warnings", got, warnings)
+	got, warnings = parseIntentLimits(map[string]any{"timeout": 5, "max_steps": -1, "max_tokens": "x", "history_max": -1, "max_attempts": 0})
+	if got != defaultIntentLimits() || len(warnings) != 5 {
+		t.Errorf("limits = %+v, warnings %v, want the defaults and 5 warnings", got, warnings)
 	}
 }
 

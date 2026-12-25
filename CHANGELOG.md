@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Intents are saved and survive a restart of the daemon. One that was cut off is
+  shown as `interrupted`; `rnix intent resume <id>` continues it. The 200 most
+  recently finished intents are kept (`intent.history_max` in `config.yaml`,
+  0 = all).
+
 ### Changed
+
+- An intent whose process was paused or killed is `interrupted`, not `failed`.
+- `rnix intent list --json` shortens sub-task results to 500 characters;
+  `rnix intent status <id> --json` has the full text.
+- After a restart of the daemon, `rnix apply` waits for as long as its process
+  exists instead of 10 minutes.
 
 - A final turn that was refused or cut off before any answer text now fails the
   process with `no answer: <stop reason>` instead of completing with an empty
@@ -30,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are read completely; a stray output line of a CLI provider no longer discards a
   successful session; tool calls survive OpenAI-compatible endpoints that change
   the chunk id; failed Claude subagents are no longer recorded as successful.
+- **Interrupted intents** go on where they stopped. Pausing `rnix apply` or
+  restarting the daemon used to kill the running sub-tasks and lose the intent, and
+  the command could still report success. Now finished sub-tasks are not run
+  again, running ones are suspended and resumed with their process, and a failure
+  is reported.
 - **Intent updates** that are rejected leave the tree exactly as it was.
 - **Supervisor**: when a child cannot be restarted, the other children are
   stopped with the supervisor instead of being left unattended.

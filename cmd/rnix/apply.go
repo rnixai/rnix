@@ -191,7 +191,7 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInte
 	const reconnectTimeout = 30 * time.Second
 	const reconnectInterval = 2 * time.Second
 	const pollInterval = 500 * time.Millisecond
-	const pollTimeout = 10 * time.Minute
+	const lostTimeout = 30 * time.Second // without any news of the process
 
 	var newClient *ipc.Client
 	deadline := time.Now().Add(reconnectTimeout)
@@ -206,7 +206,7 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInte
 	if newClient == nil {
 		return nil
 	}
-	defer newClient.Close()
+	defer func() { newClient.Close() }()
 
 	progress.KernelMessage("reconnected to daemon, polling process %s...", uuid[:min(12, len(uuid))])
 
@@ -219,12 +219,16 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInte
 		}
 	}
 
-	deadline = time.Now().Add(pollTimeout)
-	for time.Now().Before(deadline) {
+	// As long as the process is there, wait for it, however long it takes.
+	for lastSeen := time.Now(); time.Since(lastSeen) < lostTimeout; {
 		time.Sleep(pollInterval)
 
 		procs, perr := newClient.ListAllProcs()
 		if perr != nil {
+			if c, derr := ipc.Dial(ipc.SocketPath()); derr == nil { // restarted again
+				newClient.Close()
+				newClient = c
+			}
 			continue
 		}
 
@@ -232,6 +236,7 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInte
 			if p.UUID != uuid {
 				continue
 			}
+			lastSeen = time.Now()
 			interrupter.Track(p.PID) // it has a new PID in the new daemon
 			if p.State == types.StateDead || p.State == types.StateZombie {
 				if p.ExitCode == 0 && p.ExitReason == "interrupted" {

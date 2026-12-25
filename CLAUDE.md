@@ -124,7 +124,10 @@ compact **只由 token 轴触发**（Story 71.1 AC3）。`SlotUsed` 仍是真实
 
 **Kernel** (`kernel/kernel.go`): Composed of sub-interfaces — ProcessManager, MountManager, IPCManager, SignalManager. Holds SyncMap-based process table.
 
-**Intent System** (`intent/`): LLM-based decomposition of high-level intent into a DAG of sub-tasks. Reconciler executes with retry, timeout, and cascade-failure handling. States: pending → decomposing → await_confirm → executing → completed/failed.
+**Intent System** (`intent/`): LLM-based decomposition of high-level intent into a DAG of sub-tasks. Reconciler executes with retry, timeout, and cascade-failure handling. States: pending → decomposing → await_confirm → executing → completed/failed, plus `interrupted`. 每棵树落盘到 `<dataDir>/intents/<id>.json`（`intent/store.go`，持有 `tree.mu` 时写）。
+- 执行随调用进程中断时树为 `interrupted`，**不是失败**，不计重试。调用进程被挂起（`IsSuspendRequested`）时子进程保留并一起挂起，被 kill 时子进程一起结束。
+- 驱动用 `DriverError.InterruptedIntent` 告诉内核这次调用没有结果；内核记入 `pendingChild`（`IntentID` 非空），恢复后由 `settlePendingIntent` 继续执行并填回真实结果。不要把它改成普通工具错误，否则 LLM 会误报成功。
+- 找回子进程一律用 UUID（`intent.ProcessTracker`、`kernel.WaitUUID`），PID 在恢复后会变。同一节点不能有两个进程同时运行：换新进程前先用 `stopProcess` 等旧进程结束。
 
 **Unified Reasoning Loop**: Single `reasonStep` loop where LLM autonomously selects action type per step: tool_call, plan, spawn, complete, specialize, replan, text. Planning is a configurable capability (`planning: true/false`, default true), not a separate mode.
 

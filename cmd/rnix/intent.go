@@ -13,7 +13,7 @@ import (
 var intentCmd = &cobra.Command{
 	Use:   "intent",
 	Short: "Manage declarative intents",
-	Long:  "Commands for managing declarative intent trees: status, list.",
+	Long:  "Commands for managing declarative intent trees: status, list, resume.",
 }
 
 var intentStatusCmd = &cobra.Command{
@@ -36,7 +36,18 @@ var intentListCmd = &cobra.Command{
 	RunE: runIntentList,
 }
 
+var intentResumeCmd = &cobra.Command{
+	Use:   "resume <intent-id>",
+	Short: "Continue an interrupted intent",
+	Long: "Resume the process that asked for the intent, so that it goes on with it. " +
+		"Finished sub-tasks are not run again.",
+	Example: `  rnix intent resume intent-1`,
+	Args:    cobra.ExactArgs(1),
+	RunE:    runIntentResume,
+}
+
 func init() {
+	intentCmd.AddCommand(intentResumeCmd)
 	intentCmd.AddCommand(intentStatusCmd)
 	intentCmd.AddCommand(intentListCmd)
 }
@@ -85,6 +96,60 @@ func runIntentStatus(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stdout)
 	}
 
+	return nil
+}
+
+func runIntentResume(cmd *cobra.Command, args []string) error {
+	id := args[0]
+	renderer := ui.NewRenderer(os.Stdout, resolveOutputMode())
+	fail := func(reason, hint string) error {
+		ui.RenderError(renderer, id, reason, fmt.Sprintf("intent resume %s failed: %s", id, reason), hint)
+		exitCode = 1
+		return nil
+	}
+
+	client, err := ipc.EnsureDaemon()
+	if err != nil {
+		return fmt.Errorf("intent resume: cannot connect to daemon: %w", err)
+	}
+	defer client.Close()
+
+	resp, err := client.IntentStatus(id)
+	if err != nil {
+		return fail(err.Error(), "rnix intent list  to see all intents")
+	}
+	if len(resp.Intents) == 0 {
+		return fail("not found", "rnix intent list  to see all intents")
+	}
+	tree := resp.Intents[0]
+	if tree.State != "interrupted" {
+		return fail(fmt.Sprintf("it is %s, not interrupted", tree.State), fmt.Sprintf("rnix intent status %s  to see its sub-tasks", id))
+	}
+	if tree.OwnerUUID == "" {
+		return fail("it was not started by a process that could be resumed", "rnix apply  to start it again")
+	}
+
+	req := ipc.ResumeRequest{UUID: tree.OwnerUUID, RnixEnv: os.Getenv("RNIX_ENV")}
+	owner, err := client.GetProcDetail(0, tree.OwnerUUID)
+	if err != nil {
+		return fail(fmt.Sprintf("the data of process %s, which started it, is gone", tree.OwnerUUID), "rnix apply  to start it again")
+	}
+	switch owner.State {
+	case "running", "created":
+		return fail(fmt.Sprintf("process %s, which started it, is running", tree.OwnerUUID), "rnix ps  to see running processes")
+	case "suspended": // goes on where it stopped
+	default:
+		// A process that ended decides anew what to do.
+		req.NewInput = fmt.Sprintf("The execution of %s was interrupted. Continue it now: call IntentExecute with intent_id %q, then report the outcome.", id, id)
+	}
+	resumed, err := client.ResumeWithRequest(req)
+	if err != nil {
+		return fail(err.Error(), "rnix ps --uuid  to see process states")
+	}
+	fmt.Fprintf(os.Stdout, "Intent %s: resumed by PID %d (UUID %s)\n", id, resumed.PID, resumed.UUID)
+	if resumed.Warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", resumed.Warning)
+	}
 	return nil
 }
 

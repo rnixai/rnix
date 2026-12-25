@@ -252,19 +252,58 @@ func (k *KernelImpl) handleOrphanChildren(parent *Process) {
 // returns with ExitSuspended and leaves it Suspended. See AwaitExit.
 // Returns *SyscallError with ErrNotFound if the PID does not exist.
 func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
-	start := time.Now()
-
 	proc, ok := k.GetProcess(pid)
 	if !ok {
 		return ExitStatus{}, NewSyscallError("Wait", pid, "", fmt.Errorf("process not found"), types.ErrNotFound)
 	}
+	_, exit, err := k.waitProcess(gocontext.Background(), proc)
+	return exit, err
+}
+
+// vanishedGrace is how long WaitUUID looks for a process that is neither in the
+// process table nor finished: a resume removes the old instance before it adds
+// the new one.
+const vanishedGrace = 2 * time.Second
+
+// WaitUUID is Wait for a process that may have been resumed under a new PID or
+// have left the process table. The returned process is nil if only its record on
+// disk was found. found is false if there is neither, if the record has no exit
+// status, or if ctx ended first.
+func (k *KernelImpl) WaitUUID(ctx gocontext.Context, uuid string) (proc *Process, exit ExitStatus, found bool) {
+	for deadline := time.Now().Add(vanishedGrace); ; {
+		if proc, ok := k.GetProcessByUUID(uuid); ok {
+			proc, exit, err := k.waitProcess(ctx, proc)
+			return proc, exit, err == nil
+		}
+		if result, exit, ok := k.finishedChildFromDisk(uuid); ok {
+			exit.Result = result
+			return nil, exit, true
+		}
+		if time.Now().After(deadline) {
+			return nil, ExitStatus{}, false
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ExitStatus{}, false
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// waitProcess waits for proc or the instance that replaces it, and reaps it.
+func (k *KernelImpl) waitProcess(ctx gocontext.Context, proc *Process) (*Process, ExitStatus, error) {
+	start := time.Now()
+	pid := proc.PID
 
 	// Emit entry event
 	k.emitEvent(proc, "Wait", map[string]any{
 		"pid": pid,
 	}, nil, nil, 0)
 
-	proc, exit, _ := AwaitExit(gocontext.Background(), proc, true)
+	proc, exit, err := AwaitExit(ctx, proc, true)
+	if err != nil {
+		return proc, exit, err
+	}
 
 	// Emit exit event BEFORE reapProcess closes DebugChan
 	k.emitEvent(proc, "Wait", map[string]any{
@@ -278,7 +317,7 @@ func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
 		k.reapProcess(proc)
 	}
 
-	return exit, nil
+	return proc, exit, nil
 }
 
 // WaitChildInReason is the cancellable + heartbeat-aware variant of Wait used

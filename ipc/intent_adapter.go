@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/rnixai/rnix/intent"
 	"github.com/rnixai/rnix/internal/types"
 )
+
+// listResultMaxRunes caps the sub-task results in the list of all intents.
+const listResultMaxRunes = 500
 
 // IntentManagerAdapter wraps intent.Manager to implement the intentManager interface.
 type IntentManagerAdapter struct {
@@ -137,8 +141,16 @@ func (a *IntentManagerAdapter) ApplyIncrementalIntent(ctx context.Context, inten
 
 func (a *IntentManagerAdapter) ListAllIntents() ([]byte, error) {
 	trees := a.mgr.ListAll()
+	slices.SortFunc(trees, func(a, b *intent.IntentTree) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	wires := make([]*IntentTreeWire, len(trees))
 	for i, tree := range trees {
+		for _, node := range tree.Nodes {
+			// The dashboard fetches this list all the time. IntentStatus has the
+			// complete results.
+			if rs := []rune(node.Result); len(rs) > listResultMaxRunes {
+				node.Result = string(rs[:listResultMaxRunes]) + "…"
+			}
+		}
 		wires[i] = intentTreeToWire(tree)
 	}
 	resp := IntentStatusResponse{Intents: wires}
@@ -155,6 +167,7 @@ func intentTreeToWire(tree *intent.IntentTree) *IntentTreeWire {
 		State:       string(tree.State),
 		Nodes:       make(map[string]*IntentNodeWire, len(tree.Nodes)),
 		CreatedAtMs: tree.CreatedAt.UnixMilli(),
+		OwnerUUID:   tree.OwnerUUID,
 	}
 	if tree.CompletedAt != nil {
 		w.CompletedAtMs = tree.CompletedAt.UnixMilli()
@@ -206,6 +219,39 @@ type IntentKernelSpawner struct {
 	SpawnFunc func(ctx context.Context, node *intent.IntentNode) (types.PID, error)
 	WaitFunc  func(pid types.PID) (intent.ExitStatus, error)
 	KillFunc  func(pid types.PID) error
+
+	// See intent.ProcessTracker. Without them an interrupted sub-task starts over.
+	UUIDFunc         func(pid types.PID) string
+	FindFunc         func(uuid string) (types.PID, bool)
+	AwaitFunc        func(ctx context.Context, uuid string) (intent.ExitStatus, bool)
+	KeepOnCancelFunc func(ctx context.Context) bool
+}
+
+var _ intent.ProcessTracker = (*IntentKernelSpawner)(nil)
+
+func (s *IntentKernelSpawner) ProcessUUID(pid types.PID) string {
+	if s.UUIDFunc == nil {
+		return ""
+	}
+	return s.UUIDFunc(pid)
+}
+
+func (s *IntentKernelSpawner) FindProcess(uuid string) (types.PID, bool) {
+	if s.FindFunc == nil {
+		return 0, false
+	}
+	return s.FindFunc(uuid)
+}
+
+func (s *IntentKernelSpawner) AwaitProcess(ctx context.Context, uuid string) (intent.ExitStatus, bool) {
+	if s.AwaitFunc == nil {
+		return intent.ExitStatus{}, false
+	}
+	return s.AwaitFunc(ctx, uuid)
+}
+
+func (s *IntentKernelSpawner) KeepOnCancel(ctx context.Context) bool {
+	return s.KeepOnCancelFunc != nil && s.KeepOnCancelFunc(ctx)
 }
 
 func (s *IntentKernelSpawner) SpawnIntent(ctx context.Context, node *intent.IntentNode) (types.PID, error) {

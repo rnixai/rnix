@@ -88,12 +88,15 @@ type DeferredSkill struct {
 	SearchHint  string `json:"search_hint,omitempty"`
 }
 
-// PendingChild identifies the child a process was waiting on when it was
-// suspended, and the tool call its result answers.
+// PendingChild identifies what a process was waiting on when it was suspended,
+// and the tool call its result answers: a child process, or an intent, which is
+// continued through the device Path.
 type PendingChild struct {
 	ToolCallID string `json:"tool_call_id"`
 	ToolName   string `json:"tool_name"`
-	ChildUUID  string `json:"child_uuid"`
+	ChildUUID  string `json:"child_uuid,omitempty"`
+	IntentID   string `json:"intent_id,omitempty"`
+	Path       string `json:"path,omitempty"`
 }
 
 // ProcInfo is a snapshot of process information at a point in time.

@@ -7,18 +7,20 @@ import (
 	"github.com/rnixai/rnix/kernel"
 )
 
-// intentLimits bounds each sub-task of an intent (config.yaml, section intent).
+// intentLimits bounds each sub-task of an intent and the number of finished
+// intents that are kept (config.yaml, section intent).
 type intentLimits struct {
 	Timeout     time.Duration
 	MaxSteps    int   // 0 = the agent's or the kernel's default
 	MaxTokens   int64 // 0 = unlimited
 	MaxAttempts int
+	HistoryMax  int // finished intents to keep; 0 = all
 }
 
 // defaultIntentLimits allow in one attempt what used to be spread over three:
 // a sub-task that reaches a limit is no longer started again from scratch.
 func defaultIntentLimits() intentLimits {
-	return intentLimits{Timeout: 30 * time.Minute, MaxSteps: 90, MaxTokens: 1_500_000, MaxAttempts: 3}
+	return intentLimits{Timeout: 30 * time.Minute, MaxSteps: 90, MaxTokens: 1_500_000, MaxAttempts: 3, HistoryMax: 200}
 }
 
 // parseIntentLimits applies the intent section of config.yaml to the defaults and
@@ -56,6 +58,13 @@ func parseIntentLimits(raw map[string]any) (intentLimits, []string) {
 			limits.MaxAttempts = n
 		} else {
 			bad("max_attempts", v, limits.MaxAttempts)
+		}
+	}
+	if v, ok := raw["history_max"]; ok {
+		if n, ok := toInt(v); ok && n >= 0 {
+			limits.HistoryMax = n
+		} else {
+			bad("history_max", v, limits.HistoryMax)
 		}
 	}
 	return limits, warnings

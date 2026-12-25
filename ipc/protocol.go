@@ -1131,6 +1131,7 @@ type IntentTreeWire struct {
 	Drifts        []DriftItemWire            `json:"drifts,omitempty"`
 	CreatedAtMs   int64                      `json:"created_at_ms"`
 	CompletedAtMs int64                      `json:"completed_at_ms,omitempty"`
+	OwnerUUID     string                     `json:"owner_uuid,omitempty"` // process that asked for the intent
 }
 
 // IntentNodeWire is the wire-format representation of intent.IntentNode.

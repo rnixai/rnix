@@ -655,7 +655,9 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 		proc.mu.Unlock()
 		if pending != nil {
 			result, _, found := k.finishedChildFromDisk(pending.ChildUUID)
-			if !found {
+			if pending.IntentID != "" {
+				result = fmt.Sprintf("[interrupted] The execution of %s was cut off. It belongs to the process this one was forked from.", pending.IntentID)
+			} else if !found {
 				result = lostChildResult
 			}
 			k.answerPendingChild(proc, startStep, pending, result)

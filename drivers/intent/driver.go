@@ -22,6 +22,10 @@ var _ vfs.CallerProcessInfoAware = (*IntentFile)(nil)
 // IntentDriver provides VFS device access to the intent management system.
 type IntentDriver struct {
 	manager *intent.Manager
+
+	// CallerUUID resolves the UUID of a calling process. Optional: without it an
+	// interrupted intent is only continued through its ID.
+	CallerUUID func(pid types.PID) string
 }
 
 func NewDriver(mgr *intent.Manager) *IntentDriver {
@@ -222,9 +226,14 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 		Model     string `json:"model"`
 		Provider  string `json:"provider"`
 		AutoStart bool   `json:"auto_start"`
+		// Set by the kernel only, when it continues an interrupted call.
+		ResumeIntentID string `json:"resume_intent_id"`
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("invalid decompose request: %w", err), Code: types.ErrInvalid}
+	}
+	if req.ResumeIntentID != "" {
+		return f.executeTree(f.withCallerContext(ctx), intent.IntentID(req.ResumeIntentID))
 	}
 	if req.Intent == "" {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent is required"), Code: types.ErrInvalid}
@@ -235,13 +244,24 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 		provider = f.callerProvider
 	}
 	ctx = f.withCallerContext(ctx)
-	tree, err := f.driver.manager.Apply(ctx, intent.ApplyRequest{
-		Intent:   req.Intent,
-		Model:    req.Model,
-		Provider: provider,
-	})
-	if err != nil {
-		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
+	owner := ""
+	if f.driver.CallerUUID != nil && f.callerPID > 0 {
+		owner = f.driver.CallerUUID(f.callerPID)
+	}
+	// A process that was killed in the middle of this call asks again after it is
+	// resumed. A second decomposition would do the finished sub-tasks again.
+	tree := f.driver.manager.FindInterrupted(owner, req.Intent)
+	if tree == nil {
+		var err error
+		tree, err = f.driver.manager.Apply(ctx, intent.ApplyRequest{
+			Intent:    req.Intent,
+			Model:     req.Model,
+			Provider:  provider,
+			OwnerUUID: owner,
+		})
+		if err != nil {
+			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
+		}
 	}
 
 	// Auto-start chain: when [AUTO_CONFIRM] flow sets auto_start=true, confirm
@@ -270,21 +290,29 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 		if err := f.driver.manager.Confirm(tree.ID); err != nil {
 			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("auto_start confirm: %w", err), Code: types.ErrDriver}
 		}
-		if execErr := f.driver.manager.Execute(ctx, tree.ID, intent.ReconcilerCallbacks{}); execErr != nil {
-			// Return error but keep the tree state; caller can inspect.
-			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("auto_start execute: %w", execErr), Code: types.ErrDriver}
-		}
-		// Re-fetch the tree to capture post-execution state.
-		latest, statusErr := f.driver.manager.Status(tree.ID)
-		if statusErr == nil {
-			tree = latest
-		}
-
-		if err := f.failedTreeError(tree); err != nil {
-			return nil, err
-		}
+		return f.executeTree(ctx, tree.ID)
 	}
 
+	return tree, nil
+}
+
+// executeTree runs or continues an intent and returns its final state. A failed
+// intent is an error.
+func (f *IntentFile) executeTree(ctx context.Context, id intent.IntentID) (*intent.IntentTree, error) {
+	if err := f.driver.manager.Execute(ctx, id, intent.ReconcilerCallbacks{}); err != nil {
+		de := &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("execute: %w", err), Code: types.ErrDriver}
+		if ctx.Err() != nil {
+			de.InterruptedIntent = string(id)
+		}
+		return nil, de
+	}
+	tree, err := f.driver.manager.Status(id)
+	if err != nil {
+		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
+	}
+	if err := f.failedTreeError(tree); err != nil {
+		return nil, err
+	}
 	return tree, nil
 }
 
@@ -360,14 +388,8 @@ func (f *IntentFile) handleExecute(ctx context.Context, data []byte) (any, error
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent_id is required"), Code: types.ErrInvalid}
 	}
 
-	ctx = f.withCallerContext(ctx)
-	if err := f.driver.manager.Execute(ctx, intent.IntentID(req.IntentID), intent.ReconcilerCallbacks{}); err != nil {
-		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
-	}
-	if tree, err := f.driver.manager.Status(intent.IntentID(req.IntentID)); err == nil {
-		if err := f.failedTreeError(tree); err != nil {
-			return nil, err
-		}
+	if _, err := f.executeTree(f.withCallerContext(ctx), intent.IntentID(req.IntentID)); err != nil {
+		return nil, err
 	}
 	return map[string]bool{"ok": true}, nil
 }

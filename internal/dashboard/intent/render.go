@@ -70,7 +70,7 @@ func StateColor(state string) lipgloss.Color {
 		return lipgloss.Color("42")
 	case "failed":
 		return lipgloss.Color("196")
-	case "retrying":
+	case "retrying", "interrupted":
 		return lipgloss.Color("208")
 	default:
 		return lipgloss.Color("240")
@@ -109,6 +109,11 @@ func StateIcon(state string) string {
 			return "r"
 		}
 		return "↻"
+	case "interrupted":
+		if ascii {
+			return "="
+		}
+		return "‖"
 	case "await_confirm":
 		return "?"
 	case "decomposing":

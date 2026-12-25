@@ -185,6 +185,10 @@ type DriverError struct {
 	// content-layer tool results (the default for all 13 ErrCodes) leave this
 	// false, keeping them observability-only at the completion exit verdict.
 	FailsParent bool
+	// InterruptedIntent names the intent whose execution was cut off together with
+	// the calling process. Such a call has no outcome yet: when the process is
+	// resumed, the kernel continues the intent and answers the call then.
+	InterruptedIntent string
 }
 
 // Error returns a formatted error string.

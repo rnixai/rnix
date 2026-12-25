@@ -220,6 +220,9 @@ func RenderIntentStatusDetail(r *Renderer, tree *ipc.IntentTreeWire, mode Output
 	fmt.Fprintf(r.Writer, "Root: %q\n", tree.RootIntent)
 	fmt.Fprintf(r.Writer, "State: %s\n", tree.State)
 	fmt.Fprintf(r.Writer, "Progress: %d/%d (%d%%)\n", completed, total, pct)
+	if tree.State == "interrupted" {
+		fmt.Fprintf(r.Writer, "Continue with: rnix intent resume %s\n", tree.ID)
+	}
 
 	// Group nodes by state
 	stateOrder := []string{"executing", "retrying", "pending", "completed", "failed"}
@@ -251,7 +254,7 @@ func RenderIntentStatusDetail(r *Renderer, tree *ipc.IntentTreeWire, mode Output
 	// Active agents section
 	var activeAgents []*ipc.IntentNodeWire
 	for _, node := range tree.Nodes {
-		if node.State == "executing" && node.PID > 0 {
+		if tree.State == "executing" && node.State == "executing" && node.PID > 0 {
 			activeAgents = append(activeAgents, node)
 		}
 	}
@@ -305,6 +308,12 @@ func RenderIntentList(r *Renderer, trees []*ipc.IntentTreeWire, mode OutputMode)
 		icon := intentStateIcon(tree.State)
 		fmt.Fprintf(r.Writer, "%-12s %-40s %s %-10s %-12s %s\n", tree.ID, truncate(tree.RootIntent, 40), icon, tree.State, progress, created)
 	}
+	for _, tree := range trees {
+		if tree.State == "interrupted" {
+			fmt.Fprintln(r.Writer, "\nContinue an interrupted intent with: rnix intent resume <id>")
+			break
+		}
+	}
 }
 
 func intentStateIcon(state string) string {
@@ -319,6 +328,8 @@ func intentStateIcon(state string) string {
 		return "○"
 	case "retrying":
 		return "↻"
+	case "interrupted":
+		return "‖"
 	default:
 		return "·"
 	}

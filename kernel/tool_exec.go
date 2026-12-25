@@ -374,6 +374,21 @@ toolLoop:
 			if err != nil {
 				// Cancellation/timeout errors get an empty ErrorCode so dashboards do not
 				// mislabel user-cancelled or upstream-deadline errors as INTERNAL.
+				var de *types.DriverError
+				if errors.As(err, &de) && de.InterruptedIntent != "" && proc.ctx.Err() != nil {
+					// No tool result: the call stays open, and after a suspend
+					// settlePendingIntent answers it with the real outcome.
+					proc.mu.Lock()
+					proc.pendingChild = &vfs.PendingChild{ToolCallID: tc.ID, ToolName: tc.Name,
+						IntentID: de.InterruptedIntent, Path: mapping.VFSPath}
+					proc.mu.Unlock()
+					k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "intent_interrupted",
+						"tool": tc.Name, "intent_id": de.InterruptedIntent}, nil, nil, time.Since(stepStart))
+					if !proc.IsSuspendRequested() {
+						k.finishProcess(proc, ExitStatus{Code: 1, Reason: cancelledInIntent, Err: proc.ctx.Err()})
+					}
+					return toolCalls, false
+				}
 				var errCode string
 				cancelled := isCancellation(err)
 				if !cancelled {
@@ -393,8 +408,7 @@ toolLoop:
 				// ActionSpawn child. Plain VFS tool errors leave FailsParent false and
 				// stay content-layer (observability only) per the 2-layer model; the
 				// old sticky HasToolError flag is gone (exit no longer reads it).
-				var de *types.DriverError
-				if errors.As(err, &de) && de.FailsParent {
+				if de != nil && de.FailsParent {
 					proc.MarkFailedChild()
 				}
 				k.emitLog(proc, step, types.LogTool, errMsg, mapping.VFSPath)
