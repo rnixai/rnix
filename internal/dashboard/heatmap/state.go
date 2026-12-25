@@ -33,6 +33,9 @@ type HeatmapState struct {
 	PID      types.PID
 	Segments []Segment
 	Err      error
+	// ProfileLive: Profile was fetched while the process was still running, so
+	// one more fetch is needed after it exits.
+	ProfileLive bool
 
 	// 交互
 	Cursor   int

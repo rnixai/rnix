@@ -5,6 +5,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 )
 
@@ -58,4 +59,41 @@ func renderFixedPanel(content string, width, height int, borderColor lipgloss.Co
 		Height(innerH)
 
 	return style.Render(strings.Join(lines, "\n"))
+}
+
+// isStaleResult reports whether an async result was requested for a process that
+// is no longer selected. Historical processes all have PID 0, so the UUID
+// decides whenever the request carried one.
+func (m dashboardModel) isStaleResult(pid types.PID, uuid string) bool {
+	if uuid != "" {
+		return uuid != m.selectedUUID
+	}
+	return pid != 0 && pid != m.selectedPID
+}
+
+// nonNil turns a nil slice into an empty one. The pane models read nil as "never
+// loaded" and would refetch an empty result on every tick.
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// alertReserve returns the lines taken by the alert strip including its border.
+func (m dashboardModel) alertReserve() int {
+	alertH := alertStripHeight(len(m.alertStrip.Events), m.alertStrip.Expanded)
+	if alertH > 0 {
+		return alertH + 1
+	}
+	return 0
+}
+
+// clipLines keeps at most n lines of s.
+func clipLines(s string, n int) string {
+	lines := strings.Split(s, "\n")
+	if len(lines) <= n {
+		return s
+	}
+	return strings.Join(lines[:n], "\n")
 }

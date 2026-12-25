@@ -41,6 +41,29 @@ func stepToUnifiedEvent(e *stepEntry, baseTime time.Time, index int) UnifiedEven
 	}
 }
 
+// compactPhase tells what a Compact syscall event stands for: the kernel emits
+// "started" first and then one event for the outcome (Story 71.4).
+type compactPhase int
+
+const (
+	compactDone compactPhase = iota
+	compactStarted
+	compactFailed
+)
+
+func compactPhaseOf(ev *ipc.SyscallEventWire) compactPhase {
+	if ev == nil {
+		return compactDone
+	}
+	if phase, _ := ev.Args["phase"].(string); phase == "started" {
+		return compactStarted
+	}
+	if msg, _ := ev.Args["compact_error"].(string); msg != "" || ev.Error != "" {
+		return compactFailed
+	}
+	return compactDone
+}
+
 // compactEventFromSyscall converts a Compact syscall event into a UnifiedEvent.
 func compactEventFromSyscall(ev ipc.SyscallEventWire) UnifiedEvent {
 	ts := time.UnixMilli(ev.TimestampMs)
@@ -52,10 +75,25 @@ func compactEventFromSyscall(ev ipc.SyscallEventWire) UnifiedEvent {
 
 	summary := fmt.Sprintf("★ COMPACT %dK→%dK restored:%d %.1fs",
 		preTokens/1000, postTokens/1000, restored, durMs/1000.0)
+	severity := SevInfo
+	switch compactPhaseOf(&ev) {
+	case compactStarted:
+		summary = fmt.Sprintf("★ COMPACT started %dK", preTokens/1000)
+	case compactFailed:
+		severity = SevWarn
+		kind, _ := ev.Args["failure_kind"].(string)
+		if kind == "" {
+			kind = "error"
+		}
+		summary = fmt.Sprintf("★ COMPACT failed (%s)", kind)
+		if preTokens > 0 {
+			summary += fmt.Sprintf(" %dK→%dK", preTokens/1000, postTokens/1000)
+		}
+	}
 
 	return UnifiedEvent{
 		Type:      EventCompact,
-		Severity:  SevInfo,
+		Severity:  severity,
 		Timestamp: ts,
 		PID:       ev.PID,
 		Summary:   summary,
@@ -226,6 +264,19 @@ func detectStallEvents(hbStatus *ipc.HeartbeatStatusResponse, stallSeen map[type
 	return events
 }
 
+// alertSourceEvents returns the events the alert strip draws from: system events
+// of all processes plus the step events of the selected one.
+func (m dashboardModel) alertSourceEvents() []UnifiedEvent {
+	events := make([]UnifiedEvent, 0, len(m.sysEvents)+len(m.timeline.StepEntries))
+	events = append(events, m.sysEvents...)
+	for _, ev := range m.unifiedEvents {
+		if ev.StepEntry != nil {
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
 // mergeUnifiedEvents merges step entries and system events into a single sorted list.
 // When selectedUUID is non-empty, only system events matching that UUID are included.
 // Falls back to PID-based filtering when UUID is empty (backward compat with old daemons).
@@ -380,6 +431,10 @@ func seedHistoricalSysEvents(processes []vfs.ProcInfo) []UnifiedEvent {
 	return events
 }
 
+func sysEventKey(e UnifiedEvent) string {
+	return fmt.Sprintf("%s:%d:%s:%d:%s", e.Type, e.PID, e.UUID, e.Timestamp.UnixMilli(), e.Summary)
+}
+
 // sysEventDedup deduplicates system events using a seen map.
 // Key format: "Type:PID:UUID:TimestampMs:Summary".
 // Summary is included so events sharing (Type, PID, UUID, ms) but rendered
@@ -390,7 +445,7 @@ func seedHistoricalSysEvents(processes []vfs.ProcInfo) []UnifiedEvent {
 func sysEventDedup(events []UnifiedEvent, seen map[string]struct{}) []UnifiedEvent {
 	var result []UnifiedEvent
 	for _, e := range events {
-		key := fmt.Sprintf("%s:%d:%s:%d:%s", e.Type, e.PID, e.UUID, e.Timestamp.UnixMilli(), e.Summary)
+		key := sysEventKey(e)
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -408,8 +463,7 @@ func sysEventFIFO(events []UnifiedEvent, seen map[string]struct{}) []UnifiedEven
 	// Prune dedup keys for evicted events
 	evicted := events[:len(events)-maxSysEvents]
 	for _, e := range evicted {
-		key := fmt.Sprintf("%s:%d:%s:%d:%s", e.Type, e.PID, e.UUID, e.Timestamp.UnixMilli(), e.Summary)
-		delete(seen, key)
+		delete(seen, sysEventKey(e))
 	}
 	return events[len(events)-maxSysEvents:]
 }
@@ -437,7 +491,7 @@ func pruneBudgetAlertSeen(alertSeen map[types.PID]int, processes []vfs.ProcInfo)
 // fallback for legacy snapshots) via ui.IsProcessFailed.
 func exitEventSummary(p vfs.ProcInfo) string {
 	if p.Result != "" && ui.IsProcessFailed(p.ExitCode, p.ExitCodeSet, p.Result) {
-		snippet := truncateRuneSafe(p.Result, 70)
+		snippet := truncateRuneSafe(singleLine(p.Result), 70)
 		return fmt.Sprintf("↓ EXIT PID %d ✗ %s", p.PID, snippet)
 	}
 	return fmt.Sprintf("↓ EXIT PID %d %q", p.PID, p.Intent)
@@ -809,4 +863,43 @@ func (m dashboardModel) fetchPagedProcs() (procs []vfs.ProcInfo, total int, hasM
 		total, hasMore = t, hm
 	}
 	return procs, total, hasMore, nil
+}
+
+// handleCompactEvents merges the Compact and Script* syscall events of the
+// selected process into the system events.
+func (m dashboardModel) handleCompactEvents(msg compactEventsMsg) dashboardModel {
+	m.fetchingCompact = false
+	if msg.pid != m.selectedPID || msg.uuid != m.selectedUUID {
+		return m // stale response for a different process
+	}
+	if msg.err != nil {
+		// Story 72.1 AC3: list_events now reports read failures explicitly
+		// instead of swallowing them into an empty list. Surface a degraded
+		// status line rather than silently ignoring — presentation only,
+		// the events semantics are unchanged.
+		m.statusMsg = fmt.Sprintf("%s events: %v", statusGlyphWarn(), msg.err)
+		m.statusMsgTTL = statusMsgDefaultTTL
+		return m
+	}
+	// Compare against the watermark of the previous batch: a started event
+	// and its completion can share one millisecond.
+	seenUntilMs := m.lastCompactEventMs
+	for _, ev := range msg.events {
+		if ev.Syscall == "Compact" && ev.TimestampMs > seenUntilMs {
+			m.compactEvents = append(m.compactEvents, ev)
+			m.lastCompactEventMs = max(m.lastCompactEventMs, ev.TimestampMs)
+			ue := compactEventFromSyscall(ev)
+			ue.UUID = msg.uuid
+			deduped := sysEventDedup([]UnifiedEvent{ue}, m.sysEventSeen)
+			m.sysEvents = append(m.sysEvents, deduped...)
+			m.sysEvents = sysEventFIFO(m.sysEvents, m.sysEventSeen)
+			continue
+		}
+		m = m.mergeScriptEvent(ev, msg.uuid) // Story 43-3: route Script* syscalls
+	}
+	// Cap compact events FIFO
+	if len(m.compactEvents) > maxSysEvents {
+		m.compactEvents = m.compactEvents[len(m.compactEvents)-maxSysEvents:]
+	}
+	return m
 }

@@ -442,33 +442,17 @@ t.Error("Conversation lens should resolve tool call names in role tags")
 }
 }
 
-// --- 36.1-AC16: Inspector content height calculation ---
+// --- 36.1-AC16 / 38.3-AC6: Inspector content height ---
 
-func TestInspector_ContentHeightCalculation(t *testing.T) {
-m := newTestInspectorModelWithDetail()
-m.height = 40
-
-h := m.inspectorContentHeight()
-// Story 38-3 AC#6: when h>=20 the Inspector reserves an extra 2-line
-// thumbnail bar block + 1 spacing line. Total overhead = stepRail(1) +
-// thumbnailBar(2) + lensTabs(1) + footer(1) + spacing(1) = 6.
-expected := 34
-if h != expected {
-t.Errorf("inspectorContentHeight() with height=40 should be %d, got %d", expected, h)
-}
-}
-
-// --- 38.3-AC6: Short terminal hides thumbnail bar ---
-
-func TestInspector_ContentHeightCalculation_ShortTerminal(t *testing.T) {
-m := newTestInspectorModelWithDetail()
-m.height = 18 // < 20 → thumbnail bar hidden, legacy 4-line chrome restored
-
-h := m.inspectorContentHeight()
-expected := 14 // 18 - 4
-if h != expected {
-t.Errorf("inspectorContentHeight() with height=18 should be %d, got %d", expected, h)
-}
+func TestInspector_ContentHeightFillsTerminal(t *testing.T) {
+	for _, height := range []int{18, 40} { // without and with the thumbnail bar
+		m := newTestInspectorModelWithDetail()
+		m.height = height
+		m = m.syncInspectorViewports()
+		if got := strings.Count(m.renderDashboard(), "\n") + 1; got != height {
+			t.Errorf("height=%d: rendered %d lines", height, got)
+		}
+	}
 }
 
 // Dummy use of fmt to avoid unused import

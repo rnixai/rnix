@@ -318,14 +318,13 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		if m.viewMode == viewStepInspector {
-			contentH := m.inspectorContentHeight()
-			for i := range m.inspector.Viewports {
-				m.inspector.Viewports[i].SetWidth(msg.Width)
-				m.inspector.Viewports[i].SetHeight(contentH)
-			}
+			m = m.syncInspectorViewports()
 		}
 		return m, nil
 	case heatmapProfileMsg:
+		if m.isStaleResult(msg.PID, msg.UUID) {
+			return m, nil
+		}
 		if msg.Err != nil {
 			m.heatmap.Err = msg.Err
 			return m, nil
@@ -334,6 +333,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Profile != nil {
 			m.heatmap.Profile = msg.Profile
 			m.heatmap.Segments = buildHeatmapSegments(msg.Profile)
+			m.heatmap.ProfileLive = !m.isSelectedProcessDead()
 		}
 		return m, nil
 	case execResultMsg:
@@ -365,6 +365,11 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.UUID != "" && msg.UUID != m.selectedUUID {
 			return m, nil
 		}
+		// An incremental result that starts past what we hold (issued before the
+		// user switched away and back) would leave a gap that is never refetched.
+		if msg.AfterStep > m.timeline.LastFetchedStep {
+			return m, nil
+		}
 		if msg.Err == nil && len(msg.Steps) > 0 {
 			m = m.applyNewSteps(msg.Steps)
 			if last := msg.Steps[len(msg.Steps)-1]; last.Step > m.timeline.LastFetchedStep {
@@ -378,6 +383,11 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case stepDetailResultMsg:
+		// A result for the previously selected process must not enter the new
+		// process's cache; FetchingDetail belongs to the new process by now.
+		if m.isStaleResult(msg.pid, msg.uuid) {
+			return m, nil
+		}
 		m.timeline.FetchingDetail = false
 		if msg.err == nil && msg.detail != nil {
 			m.timeline.StepDetailCache[msg.step] = msg.detail
@@ -405,7 +415,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.intent.FlatNodes = nil
 			return m, nil
 		}
-		m.intent.Trees = msg.Trees.Intents
+		m.intent.Trees = nonNil(msg.Trees.Intents)
 		m.intent.FlatNodes = flattenIntentTreesWithCollapse(m.intent.Trees, m.intent.TreeCollapsed)
 		if m.intent.Cursor >= len(m.intent.FlatNodes) {
 			m.intent.Cursor = max(0, len(m.intent.FlatNodes)-1)
@@ -431,36 +441,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case compactEventsMsg:
-		m.fetchingCompact = false
-		if msg.pid != m.selectedPID || msg.uuid != m.selectedUUID {
-			return m, nil // stale response for a different process
-		}
-		if msg.err != nil {
-			// Story 72.1 AC3: list_events now reports read failures explicitly
-			// instead of swallowing them into an empty list. Surface a degraded
-			// status line rather than silently ignoring — presentation only,
-			// the events semantics are unchanged.
-			m.statusMsg = fmt.Sprintf("%s events: %v", statusGlyphWarn(), msg.err)
-			m.statusMsgTTL = statusMsgDefaultTTL
-			return m, nil
-		}
-		for _, ev := range msg.events {
-			if ev.Syscall == "Compact" && ev.TimestampMs > m.lastCompactEventMs {
-				m.compactEvents = append(m.compactEvents, ev)
-				m.lastCompactEventMs = ev.TimestampMs
-				ue := compactEventFromSyscall(ev)
-				deduped := sysEventDedup([]UnifiedEvent{ue}, m.sysEventSeen)
-				m.sysEvents = append(m.sysEvents, deduped...)
-				m.sysEvents = sysEventFIFO(m.sysEvents, m.sysEventSeen)
-				continue
-			}
-			m = m.mergeScriptEvent(ev, msg.uuid) // Story 43-3: route Script* syscalls
-		}
-		// Cap compact events FIFO
-		if len(m.compactEvents) > maxSysEvents {
-			m.compactEvents = m.compactEvents[len(m.compactEvents)-maxSysEvents:]
-		}
-		return m, nil
+		return m.handleCompactEvents(msg), nil
 	case resumeResultMsg:
 		return handleResumeResult(m, msg)
 	case forkResultMsg:
@@ -492,7 +473,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.trace.Err = nil
-		m.trace.Summaries = msg.Summaries
+		m.trace.Summaries = nonNil(msg.Summaries)
 		// Sort by StartTimeMs descending (newest first)
 		sort.Slice(m.trace.Summaries, func(i, j int) bool {
 			return m.trace.Summaries[i].StartTimeMs > m.trace.Summaries[j].StartTimeMs
@@ -526,7 +507,7 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.eval.RepErr = nil
-		m.eval.Reputations = msg.Summaries
+		m.eval.Reputations = nonNil(msg.Summaries)
 		// Sort by score descending
 		sort.Slice(m.eval.Reputations, func(i, j int) bool {
 			return m.eval.Reputations[i].Score > m.eval.Reputations[j].Score
@@ -555,16 +536,16 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.eval.SynErr = nil
-		m.eval.Synergies = msg.Combos
+		m.eval.Synergies = nonNil(msg.Combos)
 		if m.eval.SynCursor >= len(m.eval.Synergies) {
 			m.eval.SynCursor = max(0, len(m.eval.Synergies)-1)
 		}
 		return m, nil
 	case promptPagerMsg:
-		m.timeline.FetchingDetail = false
-		if msg.pid != m.selectedPID {
+		if m.isStaleResult(msg.pid, msg.uuid) {
 			return m, nil
 		}
+		m.timeline.FetchingDetail = false
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("%s prompt load: %v", statusGlyphFail(), msg.err)
 			m.statusMsgTTL = statusMsgDefaultTTL
@@ -832,7 +813,9 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 	// Build alert events for alert strip (Story 34.4)
 	// Story 38-4 AC#4: include synthesised security alerts so the strip's
 	// count badge and time-ordered list reflect immune-daemon findings.
-	m.alertStrip.Events = buildAlertEventsWith(m.unifiedEvents, m.security.Alerts)
+	// The strip covers every process, so it reads the unfiltered system events
+	// rather than the timeline's per-process view.
+	m.alertStrip.Events = buildAlertEventsWith(m.alertSourceEvents(), m.security.Alerts)
 	// F5: Always clamp alertCursor to valid range (even when expanded)
 	if len(m.alertStrip.Events) == 0 {
 		m.alertStrip.Cursor = 0
@@ -912,6 +895,13 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 	}
 
 	cmds := []tea.Cmd{tickCmd()}
+
+	// The pane models throttle and fetch incrementally based on their own copy
+	// of the state, so refresh it before any OnTick call.
+	m = m.syncStatesToModels()
+	if m.viewMode == viewStepInspector {
+		m = m.syncInspectorViewports()
+	}
 
 	pidChanged := m.selectedUUID != m.timeline.AttachedUUID || m.selectedPID != m.heatmap.PID
 	if pidChanged {
@@ -1090,13 +1080,7 @@ func (m dashboardModel) renderDashboard() string {
 
 	// Reserve lines for alert strip (Story 34.4)
 	alertH := alertStripHeight(len(m.alertStrip.Events), m.alertStrip.Expanded)
-	// Alert strip with border takes 1 extra line for the top border
-	alertReserve := alertH
-	if alertH > 0 {
-		alertReserve = alertH + 1
-	}
-
-	contentHeight := max(h-titleLines-1-alertReserve, 3)
+	contentHeight := max(h-titleLines-1-m.alertReserve(), 3)
 
 	var mainContent string
 	switch m.viewMode {
@@ -1112,6 +1096,16 @@ func (m dashboardModel) renderDashboard() string {
 
 	// Build alert strip if there are alerts
 	alertStrip := renderAlertStrip(&m, w, alertH)
+
+	// The status bar carries prompts such as "Kill PID 1? [y/N]", so it must stay
+	// on screen whatever the panes render: cut the excess from the main area.
+	statusBar = strings.ReplaceAll(statusBar, "\n", " ")
+	room := h - titleLines - 1
+	if alertStrip != "" {
+		room -= lipgloss.Height(alertStrip)
+	}
+	mainContent = clipLines(mainContent, max(room, 1))
+
 	if alertStrip != "" {
 		return lipgloss.JoinVertical(lipgloss.Left, titleBar, mainContent, alertStrip, statusBar)
 	}
@@ -1217,7 +1211,10 @@ func (m dashboardModel) handlePIDChange() (dashboardModel, tea.Cmd) {
 	for _, ev := range m.sysEvents {
 		if ev.Type != EventCompact && ev.Type != EventScript {
 			filtered = append(filtered, ev)
+			continue
 		}
+		// Forget the key too, or the row stays hidden when the user comes back.
+		delete(m.sysEventSeen, sysEventKey(ev))
 	}
 	m.sysEvents = filtered
 
@@ -1442,6 +1439,8 @@ func (m dashboardModel) replayTick() (tea.Model, tea.Cmd) {
 
 func (m dashboardModel) handleReplayKey(key string) (dashboardModel, tea.Cmd) {
 	switch key {
+	case "q", "ctrl+c":
+		return m, tea.Quit
 	case " ", "space":
 		m.replayPlaying = !m.replayPlaying
 	case "[":

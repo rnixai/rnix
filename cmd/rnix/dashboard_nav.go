@@ -16,16 +16,16 @@ import (
 
 // dashboardKey 是键位主入口。守卫顺序：
 //
-//	inspector / replay → 搜索输入 → modal guards → 3 层 Dispatcher
+//	inspector → 搜索输入 → replay → modal guards → 3 层 Dispatcher
 func (m dashboardModel) dashboardKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.viewMode == viewStepInspector {
 		return m.inspectorKey(msg)
 	}
-	if m.replayMode {
-		return m.handleReplayKey(msg.String())
-	}
 	if mm, handled := m.handleSearchInput(msg.String()); handled {
 		return mm, nil
+	}
+	if m.replayMode {
+		return m.handleReplayKey(msg.String())
 	}
 	if mm, cmd, handled := m.applyModalGuards(msg); handled {
 		return mm, cmd

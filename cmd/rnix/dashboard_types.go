@@ -211,6 +211,8 @@ const (
 type stepListMsg = timeline.StepListMsg
 
 type stepDetailResultMsg struct {
+	pid    types.PID
+	uuid   string
 	step   int
 	detail *ipc.GetStepDetailResponse
 	err    error
@@ -280,6 +282,7 @@ type evalSynergyMsg = eval.SynergyMsg
 
 type promptPagerMsg struct {
 	pid    types.PID
+	uuid   string
 	step   int
 	detail *ipc.GetStepDetailResponse
 	err    error

@@ -111,24 +111,19 @@ func renderDetailCardRight(m *dashboardModel, width, height int) string {
 	// Line 1: Intent + Compact stats with avg pct
 	intent := "—"
 	if proc != nil && proc.Intent != "" {
-		intent = proc.Intent
+		intent = singleLine(proc.Intent)
 	}
-	compactCount, avgPct := compactStats(m.sysEvents, m.selectedPID)
-	if compactCount > 0 {
-		line1 := fmt.Sprintf("  Intent: %s │ Compact: %d× (avg %d%%)", intent, compactCount, avgPct)
-		line1 = fitLine(line1, width)
-
-		// Line 2: Trace + Budget + Steps (spec format)
-		line2 := formatTraceBudgetSteps(m, d)
-		line2 = fitLine(line2, width)
-
-		content := lipgloss.NewStyle().Width(width).Height(height).Render(
-			lipgloss.JoinVertical(lipgloss.Left, line1, line2),
-		)
-		return lipgloss.JoinVertical(lipgloss.Left, sep, content)
+	done, failed, avgPct := compactStats(m.sysEvents, m.selectedPID, m.selectedUUID)
+	compact := fmt.Sprintf("%d×", done)
+	if done > 0 {
+		compact += fmt.Sprintf(" (avg %d%%)", avgPct)
 	}
-
-	line1 := fmt.Sprintf("  Intent: %s │ Compact: 0×", intent)
+	if failed > 0 {
+		compact += fmt.Sprintf(", %d failed", failed)
+	}
+	// The intent is cut first: a long one must not push the counters off the line.
+	compact = " │ Compact: " + compact
+	line1 := fitLine("  Intent: "+intent, max(width-lipgloss.Width(compact), 1)) + compact
 	line1 = fitLine(line1, width)
 
 	// Line 2: Trace + Budget + Steps (spec format)
@@ -171,12 +166,7 @@ func renderDeadDetailCard(m *dashboardModel, proc *selectedProcRef, width, heigh
 		if reason == "" {
 			reason = proc.Result
 		}
-		reason = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return ' '
-			}
-			return r
-		}, reason)
+		reason = singleLine(reason)
 		line1 = fmt.Sprintf("  %s Failed (exit 1) │ %s │ %s", failmark, timeRange, reason)
 	}
 	line1 = fitLine(line1, width)
@@ -300,20 +290,33 @@ func countSuspendedDescendants(procs []vfs.ProcInfo, originPID types.PID, origin
 	return count
 }
 
-// compactStats returns the count of compact events and average compaction percentage for a PID.
-func compactStats(events []UnifiedEvent, pid types.PID) (count int, avgPct int) {
+// compactStats returns the number of completed and failed compactions of a
+// process and the average reduction of the completed ones. "started" events are
+// not counted: each is followed by an event for the outcome.
+func compactStats(events []UnifiedEvent, pid types.PID, uuid string) (done, failed, avgPct int) {
 	var totalPct float64
 	for _, ev := range events {
-		if ev.Type == EventCompact && ev.PID == pid {
-			count++
+		same := ev.PID == pid
+		if uuid != "" && ev.UUID != "" {
+			same = ev.UUID == uuid
+		}
+		if ev.Type == EventCompact && same {
+			switch compactPhaseOf(ev.RawEvent) {
+			case compactStarted:
+				continue
+			case compactFailed:
+				failed++
+				continue
+			}
+			done++
 			var pre, post int
 			if _, err := fmt.Sscanf(ev.Detail, "pre=%d post=%d", &pre, &post); err == nil && pre > 0 && post < pre {
 				totalPct += float64(pre-post) / float64(pre) * 100
 			}
 		}
 	}
-	if count > 0 {
-		avgPct = int(totalPct / float64(count))
+	if done > 0 {
+		avgPct = int(totalPct / float64(done))
 	}
 	return
 }
@@ -427,6 +430,17 @@ func fitLinePreferHead(head, tail string, width int) string {
 		return fitLine(head, width)
 	}
 	return head + fitLine(tail, width-headW)
+}
+
+// singleLine replaces control characters (newlines, tabs, …) with spaces so that
+// free text such as an intent cannot add lines to a fixed-height area.
+func singleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // safeRepeat calls strings.Repeat with n clamped to >= 0.

@@ -97,18 +97,37 @@ func (m dashboardModel) enterStepInspector() (tea.Model, tea.Cmd) {
 	return m, fetchInspectorStepListCmd(m.selectedPID, m.selectedUUID)
 }
 
-// inspectorContentHeight — thin wrapper · 见 internal/dashboard/inspector.ContentHeight.
-//
-// Story 38-5 PR11 Step 4(c)：纯尺寸计算迁至 internal/dashboard/inspector.ContentHeight
-// （仅依赖 m.height 单字段 · pure pipeline termHeight → int · 0 dashboardModel
-// 状态依赖 · 与 box.go::BoxWidth / system_lens.go 同 cohesion 内聚）· cmd/rnix
-// wrapper 仅保留同名让 ATDD 27-4 callsite (`m.inspectorContentHeight()`) +
-// dashboard.go:261 + dashboard_inspector.go:83 callsite 零修改通过。
-//
-// Story 38-3 AC#6 行为契约（h≥20 → 6 行 chrome 含 thumbnail bar · 否则 4 行
-// chrome 不含 thumbnail）保留。
+// inspectorContentHeight returns the height of the scrollable lens area: what is
+// left of the terminal after the title bar, status bar, alert strip and the
+// Inspector's own header and footer.
 func (m dashboardModel) inspectorContentHeight() int {
-	return inspector.ContentHeight(m.height)
+	h := m.height
+	if h == 0 {
+		h = 40 // same fallback as renderDashboard
+	}
+	area := max(h-m.titleBarHeight()-1-m.alertReserve(), 3)
+	return inspector.ContentHeight(area, m.inspectorChromeHeight(m.width))
+}
+
+// inspectorChromeHeight counts the header lines plus the one-line footer.
+func (m dashboardModel) inspectorChromeHeight(w int) int {
+	return strings.Count(m.renderInspectorHeader(w), "\n") + 1
+}
+
+// syncInspectorViewports fits the stored viewports to the current layout.
+// Scrolling is clamped against the stored height, so a stale one would make the
+// last lines unreachable.
+func (m dashboardModel) syncInspectorViewports() dashboardModel {
+	contentH := m.inspectorContentHeight()
+	for i := range m.inspector.Viewports {
+		vp := &m.inspector.Viewports[i]
+		vp.SetWidth(m.width)
+		if vp.Height() != contentH {
+			vp.SetHeight(contentH)
+			vp.SetYOffset(vp.YOffset())
+		}
+	}
+	return m
 }
 
 // fetchInspectorStepListCmd fetches the step summary list for the Inspector.
@@ -270,6 +289,7 @@ func fetchInspectorDetailCmd(pid types.PID, uuid string, step int) tea.Cmd {
 
 // inspectorKey handles key presses in the Step Inspector overlay.
 func (m dashboardModel) inspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	m = m.syncInspectorViewports()
 	key := msg.String()
 
 	// Story 36-6: Diff base picker intercepts most keys while active.
@@ -707,8 +727,9 @@ func (m dashboardModel) openInspectorInPager() (tea.Model, tea.Cmd) {
 	})
 }
 
-// renderStepInspector renders the full-screen Step Inspector overlay.
-func (m dashboardModel) renderStepInspector(w, h int) string {
+// renderInspectorHeader renders everything above the lens area. Every part ends
+// with a newline.
+func (m dashboardModel) renderInspectorHeader(w int) string {
 	var b strings.Builder
 
 	// Step Rail (top)
@@ -735,6 +756,14 @@ func (m dashboardModel) renderStepInspector(w, h int) string {
 		b.WriteString(renderDiffBasePicker(m.inspector.Steps, m.inspector.DiffPickerCursor, w))
 		b.WriteString("\n")
 	}
+	return b.String()
+}
+
+// renderStepInspector renders the full-screen Step Inspector overlay in h lines.
+func (m dashboardModel) renderStepInspector(w, h int) string {
+	var b strings.Builder
+	b.WriteString(m.renderInspectorHeader(w))
+	contentH := inspector.ContentHeight(h, m.inspectorChromeHeight(w))
 
 	// Content area — current lens viewport
 	lens := m.inspector.Lens
@@ -752,18 +781,11 @@ func (m dashboardModel) renderStepInspector(w, h int) string {
 	}
 
 	if m.inspector.Viewports[lens].Width() > 0 {
+		m.inspector.Viewports[lens].SetHeight(contentH)
 		b.WriteString(m.inspector.Viewports[lens].View())
 	} else {
-		contentH := max(h-4, 1)
 		wrapped := inspector.WrapContent(content, max(m.width-2, 1))
-		lines := strings.Split(wrapped, "\n")
-		for i, line := range lines {
-			if i >= contentH {
-				break
-			}
-			b.WriteString(line)
-			b.WriteString("\n")
-		}
+		b.WriteString(clipLines(wrapped, contentH))
 	}
 
 	// Footer

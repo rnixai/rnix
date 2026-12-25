@@ -20,11 +20,12 @@ import (
 // 产生的 msg 路由到同一个 `case stepListMsg` 分支 · 修复非 pidChanged 路径上
 // 增量 step 数据更新静默丢失的 bug.
 type StepListMsg struct {
-	UUID  string
-	PID   types.PID
-	Steps []ipc.StepSummaryWire
-	Total int
-	Err   error
+	UUID      string
+	PID       types.PID
+	AfterStep int // the request's after_step; 0 = full list
+	Steps     []ipc.StepSummaryWire
+	Total     int
+	Err       error
 }
 
 // FetchStepsCmd 构造 step list fetch 的 tea.Cmd。
@@ -53,6 +54,6 @@ func FetchStepsCmd(socketPath string, uuid string, pid types.PID, afterStep int)
 		if err != nil {
 			return StepListMsg{UUID: uuid, PID: pid, Err: err}
 		}
-		return StepListMsg{UUID: uuid, PID: pid, Steps: resp.Steps, Total: resp.Total}
+		return StepListMsg{UUID: uuid, PID: pid, AfterStep: afterStep, Steps: resp.Steps, Total: resp.Total}
 	}
 }

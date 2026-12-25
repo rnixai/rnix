@@ -43,6 +43,8 @@ type debugStraceErrorMsg struct {
 }
 
 type debugCtxProfileMsg struct {
+	pid     types.PID
+	uuid    string
 	profile *debug.CtxProfileResult
 	err     error
 }
@@ -92,6 +94,9 @@ func (m dashboardModel) handleDebugMsg(msg tea.Msg) (dashboardModel, tea.Cmd, bo
 		m.statusMsgTTL = statusMsgDefaultTTL
 		return m, nil, true
 	case debugCtxProfileMsg:
+		if m.isStaleResult(msg.pid, msg.uuid) {
+			return m, nil, true
+		}
 		// F6: Show error feedback instead of silently swallowing.
 		if msg.err != nil {
 			m.statusMsg = fmt.Sprintf("✗ ctx profile: %v", msg.err)
@@ -267,15 +272,15 @@ func (m dashboardModel) loadHistoricalStraceCmd() tea.Cmd {
 }
 
 func (m dashboardModel) fetchDebugCtxProfileCmd() tea.Cmd {
-	pid := m.selectedPID
+	pid, uuid := m.selectedPID, m.selectedUUID
 	return func() tea.Msg {
 		client, err := ipc.Dial(ipc.SocketPath())
 		if err != nil {
-			return debugCtxProfileMsg{err: err}
+			return debugCtxProfileMsg{pid: pid, uuid: uuid, err: err}
 		}
 		defer client.Close()
-		profile, err := client.CtxProfile(pid)
-		return debugCtxProfileMsg{profile: profile, err: err}
+		profile, err := client.CtxProfile(pid, uuid)
+		return debugCtxProfileMsg{pid: pid, uuid: uuid, profile: profile, err: err}
 	}
 }
 

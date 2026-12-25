@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard: a multi-line intent or failure message no longer pushes the status bar and the kill prompt off the screen, and the Step Inspector shows its last lines, search box and key hints.
+- Dashboard: the alert strip shows alerts of all processes, not only of the selected one.
+- Dashboard: details of historical processes load, and results that arrive after switching to another process are dropped.
+- Dashboard: automatic compactions appear in the timeline, and started and failed ones are no longer counted as completed.
+- Dashboard: steps are fetched incrementally, idle panes are refreshed less often, and the Eval topology and synergy views keep refreshing.
+- `rnix dashboard --load` can be quit with `q` or Ctrl+C.
 - The default agent no longer adds most installed skills to its system prompt: common words are ignored, and at most 3 matching skills (40 KB) are loaded. Chinese intents can match skills described in Chinese.
 - Memory extraction sends the end of the conversation, at most about 64 KB, instead of the complete step and event files, and uses `memory.writeback.model` as a model name.
 - The `memory` section of `config.yaml` takes effect; `memory.writeback.enabled: false` turns extraction off.

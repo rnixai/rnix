@@ -145,7 +145,7 @@ func (m *HeatmapModel) OnSelectPID(pid types.PID) tea.Cmd {
 // 行为：
 //   - 不自增 m.state.TickCount（节流计数器由 cmd/rnix 端维护）；
 //   - 活进程：Connected + 有选中进程 + 每 5 ticks fetch 一次；
-//   - 死进程：仅在 Profile==nil 时 fetch 一次（数据不变，加载后不再重复）；
+//   - 死进程：没有退出后的 Profile 时 fetch（成功后不再重复 · 失败后每 5 ticks 重试）；
 //   - 无选中进程（PID==0 且 UUID 为空）：返回 nil cmd.
 //
 // nil 安全：receiver 为 nil 或 ctx.SocketPath 为空时返回 nil cmd（不 panic）。
@@ -157,7 +157,7 @@ func (m *HeatmapModel) OnTick(ctx dashboardmodel.OnTickContext) tea.Cmd {
 		return nil
 	}
 	if ctx.SelectedProcessIsDead {
-		if m.state.Profile == nil {
+		if (m.state.Profile == nil || m.state.ProfileLive) && (m.state.Err == nil || ctx.TickCount%5 == 0) {
 			return FetchProfileCmd(ctx.SocketPath, ctx.SelectedPID, ctx.SelectedUUID)
 		}
 		return nil

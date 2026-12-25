@@ -54,8 +54,8 @@ type RenderContext struct {
 // Behaviour contract (preserved from cmd/rnix.renderDetailPane · zero behavior
 // change · spec § AC5 detail pane preserved):
 //   - SelectedPID == 0 → "Select a process to view detail"
-//   - state.Detail == nil OR Detail.PID != SelectedPID OR
-//     (SelectedUUID != "" AND Detail.UUID != SelectedUUID) → "Loading..."
+//   - state.Detail == nil OR Detail.UUID != SelectedUUID（无 UUID 时比较 PID）
+//     → "Loading..."
 //     （Story 28-4 AC-4 stale-data guard · UUID-keyed cache validation）
 //   - 否则按 4 个 sections 渲染：Basic info / Allowed devices / Skills / FD Table
 //     / Context stats（含 budget bar · pct 计算保留）。
@@ -81,7 +81,15 @@ func Render(state DetailState, ctx RenderContext, innerW int) string {
 	}
 
 	d := state.Detail
-	if d == nil || d.PID != ctx.SelectedPID || (ctx.SelectedUUID != "" && d.UUID != ctx.SelectedUUID) {
+	// Historical processes are listed with PID 0 while their detail carries the
+	// original PID, so compare PIDs only when there is no UUID to go by.
+	stale := d == nil
+	if d != nil && ctx.SelectedUUID != "" {
+		stale = d.UUID != ctx.SelectedUUID
+	} else if d != nil {
+		stale = d.PID != ctx.SelectedPID
+	}
+	if stale {
 		// Story 28-4 AC-4: stale-data guard · UUID-keyed cache validation prevents
 		// cross-PID rendering when reused PID still holds previous process's Detail.
 		b.WriteString("\n    Loading...")

@@ -162,6 +162,7 @@ func HandleKey(state HeatmapState, key string) (newState HeatmapState, statusMsg
 //	if newPID != state.PID { state = HandlePIDChange(state) }
 func HandlePIDChange(state HeatmapState) HeatmapState {
 	state.Profile = nil
+	state.ProfileLive = false
 	state.Segments = nil
 	state.Cursor = 0
 	state.Expanded = false

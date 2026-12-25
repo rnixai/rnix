@@ -31,6 +31,8 @@ import (
 // cmd/rnix 端 Update 路由通过 type alias `type heatmapProfileMsg = heatmap.ProfileMsg`
 // 接收并分发到现有 HeatmapState 字段。
 type ProfileMsg struct {
+	PID     types.PID // requested process, to drop results that arrive after a switch
+	UUID    string
 	Profile *debug.CtxProfileResult
 	Err     error
 }
@@ -54,10 +56,10 @@ func FetchProfileCmd(socketPath string, pid types.PID, uuid string) tea.Cmd {
 	return func() tea.Msg {
 		client, err := ipc.Dial(socketPath)
 		if err != nil {
-			return ProfileMsg{Err: err}
+			return ProfileMsg{PID: pid, UUID: uuid, Err: err}
 		}
 		defer client.Close()
 		profile, err := client.CtxProfile(pid, uuid)
-		return ProfileMsg{Profile: profile, Err: err}
+		return ProfileMsg{PID: pid, UUID: uuid, Profile: profile, Err: err}
 	}
 }

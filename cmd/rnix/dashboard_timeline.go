@@ -1359,7 +1359,7 @@ func fetchStepsCmd(uuid string, pid types.PID, afterStep int) tea.Cmd {
 		if err != nil {
 			return stepListMsg{UUID: uuid, PID: pid, Err: err}
 		}
-		return stepListMsg{UUID: uuid, PID: pid, Steps: resp.Steps, Total: resp.Total}
+		return stepListMsg{UUID: uuid, PID: pid, AfterStep: afterStep, Steps: resp.Steps, Total: resp.Total}
 	}
 }
 
@@ -1367,7 +1367,7 @@ func fetchStepDetailCmd(pid types.PID, uuid string, step int) tea.Cmd {
 	return func() tea.Msg {
 		client, err := ipc.Dial(ipc.SocketPath())
 		if err != nil {
-			return stepDetailResultMsg{step: step, err: err}
+			return stepDetailResultMsg{pid: pid, uuid: uuid, step: step, err: err}
 		}
 		defer client.Close()
 		var detail *ipc.GetStepDetailResponse
@@ -1376,7 +1376,7 @@ func fetchStepDetailCmd(pid types.PID, uuid string, step int) tea.Cmd {
 		} else {
 			detail, err = client.GetStepDetail(pid, step)
 		}
-		return stepDetailResultMsg{step: step, detail: detail, err: err}
+		return stepDetailResultMsg{pid: pid, uuid: uuid, step: step, detail: detail, err: err}
 	}
 }
 
