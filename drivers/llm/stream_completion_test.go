@@ -117,6 +117,7 @@ func cliStreamDrivers(script string, timeout time.Duration) map[string]LLMDriver
 	}
 	claude, qwen, cursor := NewClaudeCliDriver(), NewQwenCliDriver(), NewCursorCliDriver()
 	claude.cmdBuilder, qwen.cmdBuilder, cursor.cmdBuilder = build, build, build
+	claude.resolvedBin = "claude" // the CLI need not be installed
 	claude.defaultTimeout, qwen.defaultTimeout, cursor.defaultTimeout = timeout, timeout, timeout
 	return map[string]LLMDriver{"claude": claude, "qwen": qwen, "cursor": cursor}
 }
