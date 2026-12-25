@@ -93,7 +93,7 @@ func (k *KernelImpl) suspendProcess(proc *Process, reason string, exitCode int) 
 	// snapshot reflects state=suspended + suspend_reason before the next
 	// daemon restart. Best-effort: a write failure must NOT block the state
 	// transition (44.1 dashboard p / Ctrl+C hot path). Mirrors the
-	// reapSuspendedProcess SaveProcInfo block.
+	// SaveProcInfo call in reapProcess.
 	baseDir := k.ResolveStepBaseDir(proc)
 	if info, ierr := k.GetProcInfo(proc.PID); ierr == nil && info != nil {
 		// Story 66.6 code-review: GetProcInfo synthesizes TokensUsed =
@@ -207,68 +207,11 @@ func (k *KernelImpl) selfSuspend(proc *Process, reason string, exitCode int) err
 	return k.suspendProcess(proc, reason, exitCode)
 }
 
-// reapSuspendedProcess cleans up a Suspended process that has been killed.
-// Simpler than reapProcess — no goroutine to wait, FDs already closed by Suspend.
-// Checkpoint files are preserved for potential future inspection.
-func (k *KernelImpl) reapSuspendedProcess(proc *Process) {
-	proc.reapOnce.Do(func() {
-		// Close debug/log channels
-		proc.mu.Lock()
-		ch := proc.DebugChan
-		proc.DebugChan = nil
-		lch := proc.LogChan
-		proc.LogChan = nil
-		proc.mu.Unlock()
-		if ch != nil {
-			close(ch)
-		}
-		if lch != nil {
-			close(lch)
-		}
-
-		// Close message queue
-		if queue, ok := k.msgQueues.LoadAndDelete(proc.PID); ok {
-			queue.close()
-		}
-
-		// Clean up signal state
-		proc.ClearSignalState()
-		proc.ClearThreads()
-		proc.ClearCoroutines()
-
-		// Free context
-		if k.ctxMgr != nil && proc.CtxID > 0 {
-			_ = k.ctxMgr.CtxFree(proc.CtxID)
-		}
-
-		// Close step/event writers
-		proc.mu.Lock()
-		sw := proc.stepWriter
-		proc.stepWriter = nil
-		ew := proc.eventWriter
-		proc.eventWriter = nil
-		proc.mu.Unlock()
-		if ew != nil {
-			_ = ew.Close()
-		}
-		if sw != nil {
-			_ = sw.Close()
-		}
-
-		// Persist proc-info for history
-		baseDir := k.ResolveStepBaseDir(proc)
-		if info, err := k.GetProcInfo(proc.PID); err == nil {
-			if err := SaveProcInfo(baseDir, *info); err != nil {
-				log.Printf("[reaper] proc-info.json write error pid=%d: %v", proc.PID, err)
-			}
-		}
-	})
-}
-
 // killSuspendedProcess transitions a Suspended process to Dead, notifies waiters,
 // and reaps resources. Shared by Kill() and Signal() for suspended process handling.
 // attr attributes the killed_suspended event (Signal() passes unknown).
 func (k *KernelImpl) killSuspendedProcess(proc *Process, sig types.Signal, syscall string, start time.Time, attr KillAttribution) error {
+	waitSuspendSettled(proc)
 	if err := proc.Transition(types.StateDead); err != nil {
 		return NewSyscallError(syscall, proc.PID, "", err, types.ErrInternal)
 	}
@@ -276,6 +219,9 @@ func (k *KernelImpl) killSuspendedProcess(proc *Process, sig types.Signal, sysca
 	proc.mu.Lock()
 	proc.Exit = &exit
 	proc.DeadAt = time.Now()
+	proc.SuspendReason = ""
+	mcpMounts := append([]string(nil), proc.MCPMounts...)
+	tokensUsed := proc.TokensUsed
 	// Story 73.3 review P5 — a kill during quota suspension must not leak the
 	// wake instant into the terminal snapshot (field contract: ResumeAt is
 	// zero whenever the process is not quota-Suspended; 73.4's wire will
@@ -297,7 +243,14 @@ func (k *KernelImpl) killSuspendedProcess(proc *Process, sig types.Signal, sysca
 	case proc.Done <- exit:
 	default:
 	}
+	k.releaseMCPMounts(proc, mcpMounts)
+	if k.callbacks != nil {
+		k.callbacks.OnComplete(proc.PID, "", exit)
+	}
+	if k.immuneDaemon != nil {
+		k.immuneDaemon.OnProcessExit(proc.PID, tokensUsed, false)
+	}
 	proc.closeTerminated() // unblock twoPhaseShutdown if it's watching this process
-	k.reapSuspendedProcess(proc)
+	k.reapProcess(proc)
 	return nil
 }

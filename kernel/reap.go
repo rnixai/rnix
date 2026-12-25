@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	gocontext "context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -154,7 +155,9 @@ func (k *KernelImpl) reapProcess(proc *Process) {
 		}
 
 		// 9. CtxFree(CtxID) — release context space
-		_ = k.ctxMgr.CtxFree(proc.CtxID)
+		if k.ctxMgr != nil && proc.CtxID > 0 {
+			_ = k.ctxMgr.CtxFree(proc.CtxID)
+		}
 
 		// 10. Reap() — Zombie → Dead state transition
 		_ = proc.Reap()
@@ -243,8 +246,10 @@ func (k *KernelImpl) handleOrphanChildren(parent *Process) {
 	}
 }
 
-// Wait blocks until the target process enters Zombie state, then performs the
-// complete resource release sequence and returns the ExitStatus.
+// Wait blocks until the target process has finished, then performs the complete
+// resource release sequence and returns the ExitStatus. It waits across a pause
+// by the user; if the process suspends itself instead (budget, quota, ...), Wait
+// returns with ExitSuspended and leaves it Suspended. See AwaitExit.
 // Returns *SyscallError with ErrNotFound if the PID does not exist.
 func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
 	start := time.Now()
@@ -259,8 +264,7 @@ func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
 		"pid": pid,
 	}, nil, nil, 0)
 
-	// Block until process completes (finishProcess writes to Done channel)
-	exit := <-proc.Done
+	proc, exit, _ := AwaitExit(gocontext.Background(), proc, true)
 
 	// Emit exit event BEFORE reapProcess closes DebugChan
 	k.emitEvent(proc, "Wait", map[string]any{
@@ -268,8 +272,11 @@ func (k *KernelImpl) Wait(pid types.PID) (ExitStatus, error) {
 		"action": "completed",
 	}, exit, nil, time.Since(start))
 
-	// Shared reap logic (idempotent via reapOnce)
-	k.reapProcess(proc)
+	// Shared reap logic (idempotent via reapOnce). A process that suspended
+	// itself keeps its state, so that it can be resumed or killed.
+	if proc.hasEnded() {
+		k.reapProcess(proc)
+	}
 
 	return exit, nil
 }
@@ -425,6 +432,7 @@ func (k *KernelImpl) startReaper() {
 					k.reapProcess(proc)
 				}
 			case <-k.deadTicker.C:
+				k.reapUnclaimed(UnclaimedZombieTTL)
 				k.cleanupExpiredDead(DeadProcessTTL)
 			case <-k.stopCh:
 				k.deadTicker.Stop()

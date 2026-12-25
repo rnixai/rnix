@@ -211,53 +211,36 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 		return "", 1, 0, fmt.Errorf("process vanished after spawn")
 	}
 
-	for {
-		select {
-		case <-proc.ReplacedCh():
-			// `rnix resume` continued the child as a new instance; follow it.
-			proc = proc.Replacement()
-			pid = proc.PID
-		case exit := <-proc.Done:
-			// Story 44.5 AC7 — proc.Done double-loads "terminal exit" and
-			// "mid-state suspend" notifications (kernel/suspend.go
-			// notifySuspendDone writes ExitSuspended on every Pause cycle).
-			// Without checking state here, a SIGPAUSE on the child surfaces
-			// to ScriptExecutor as exitCode=ExitSuspended=2 and triggers
-			// on-error (the dev-auto.ash "上一轮执行异常" regression).
-			// Unix wait(2) semantics: wait blocks across SIGSTOP, returning
-			// only on terminal exit. Mid-state Done events are discarded.
-			switch proc.GetState() {
-			case types.StateZombie, types.StateDead:
-				info, infoErr := s.kernel.GetProcInfo(pid)
-				s.kernel.Reap(pid)
-				if infoErr != nil {
-					return "", exit.Code, 0, nil
-				}
-				return info.Result, exit.Code, info.TokensUsed, nil
-			default:
-				// StateRunning (Suspend transition window — notifySuspendDone
-				// writes Done before suspendProcess flips state) or
-				// StateSuspended: discard the exit and re-arm select. The
-				// next Done write will come from finishProcess when the
-				// resumed reasonStep actually completes.
-				continue
-			}
-		case <-ctx.Done():
-			// Story 44.2: scriptCtx is only cancelled on real termination
-			// (SIGKILL/SIGTERM/daemon shutdown) — CLI disconnect now suspends
-			// the subtree instead, so a suspended child never reaches here via
-			// disconnect. Preserve intentionally-suspended/paused children;
-			// otherwise tear the child down to match the parent termination.
-			if info, err := s.kernel.GetProcInfo(pid); err == nil &&
-				(info.IsPaused || info.State == types.StateSuspended) {
-				return "", 1, 0, ctx.Err()
-			}
-			_ = s.kernel.KillWithOrigin(pid, types.SIGTERM,
-				kernel.KillAttribution{Origin: types.KillOriginParentCascade, Requester: "pipeline-teardown"})
-			s.kernel.Reap(pid)
-			return "", 1, 0, ctx.Err()
+	// Like wait(2) across SIGSTOP: a suspended child is still running.
+	proc, exit, err := kernel.AwaitExit(ctx, proc, false)
+	pid = proc.PID
+	if err != nil {
+		// Story 44.2: scriptCtx is only cancelled on real termination
+		// (SIGKILL/SIGTERM/daemon shutdown) — CLI disconnect suspends the
+		// subtree instead. Preserve intentionally suspended children; otherwise
+		// tear the child down to match the parent termination.
+		// A script killed while paused takes its paused agent with it, as one
+		// killed while running does.
+		parentEnded := false
+		if parent, ok := s.kernel.GetProcess(s.parentPID); ok {
+			st := parent.GetState()
+			parentEnded = st == types.StateZombie || st == types.StateDead
 		}
+		if info, infoErr := s.kernel.GetProcInfo(pid); infoErr == nil && !parentEnded &&
+			(info.IsPaused || info.State == types.StateSuspended) {
+			return "", 1, 0, err
+		}
+		_ = s.kernel.KillWithOrigin(pid, types.SIGTERM,
+			kernel.KillAttribution{Origin: types.KillOriginParentCascade, Requester: "pipeline-teardown"})
+		s.kernel.Reap(pid)
+		return "", 1, 0, err
 	}
+	info, infoErr := s.kernel.GetProcInfo(pid)
+	s.kernel.Reap(pid)
+	if infoErr != nil {
+		return "", exit.Code, 0, nil
+	}
+	return info.Result, exit.Code, info.TokensUsed, nil
 }
 
 func (s *ipcKernelSpawner) Wait(ctx context.Context, pid int) (int, error) {
@@ -265,13 +248,12 @@ func (s *ipcKernelSpawner) Wait(ctx context.Context, pid int) (int, error) {
 	if !ok {
 		return 1, fmt.Errorf("process %d not found", pid)
 	}
-	select {
-	case exit := <-proc.Done:
-		s.kernel.Reap(types.PID(pid))
-		return exit.Code, nil
-	case <-ctx.Done():
-		return 1, ctx.Err()
+	proc, exit, err := kernel.AwaitExit(ctx, proc, false)
+	if err != nil {
+		return 1, err
 	}
+	s.kernel.Reap(proc.PID)
+	return exit.Code, nil
 }
 
 // Compile-time check that ipcKernelSpawner implements shell.KernelSpawner.
@@ -339,6 +321,8 @@ func (s *Server) handleExecScript(conn net.Conn, rawPayload json.RawMessage) {
 	writeResponse(conn, Response{OK: true})
 
 	enc := json.NewEncoder(conn)
+	started, _ := json.Marshal(ProgressPayload{Event: "script_start", PID: scriptPID, UUID: scriptProc.UUID, Intent: scriptIntent})
+	_ = enc.Encode(StreamEvent{Type: StreamProgress, Payload: started})
 
 	// Build a context that is cancelled when the script-runner is truly
 	// terminating:

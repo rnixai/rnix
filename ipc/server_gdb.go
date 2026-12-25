@@ -166,6 +166,7 @@ func (s *Server) handleAttachGdb(conn net.Conn, rawPayload json.RawMessage) {
 		s.gdbMu.Lock()
 		delete(s.gdbDetachCh, pid)
 		s.gdbMu.Unlock()
+		proc.EndGdbSession() // however the session ends, the target runs on
 	}()
 
 	// Build initial response with process metadata
@@ -184,6 +185,12 @@ func (s *Server) handleAttachGdb(conn net.Conn, rawPayload json.RawMessage) {
 	writeResponse(conn, Response{OK: true, Payload: payload})
 
 	enc := json.NewEncoder(conn)
+
+	// A process stopped at a breakpoint emits nothing, so a client that went away
+	// would never be noticed by writing to it.
+	gone := make(chan struct{})
+	stopWatching := watchDisconnect(conn, func() { close(gone) })
+	defer stopWatching()
 
 	// Get process cancellation channel for Kill detection
 	cancelledCh := proc.CancelledCh()
@@ -228,7 +235,9 @@ func (s *Server) handleAttachGdb(conn net.Conn, rawPayload json.RawMessage) {
 			// Client sent detach via separate connection -- send EOF and return
 			_ = enc.Encode(GdbEvent{Type: StreamEOF})
 			return
-		case <-proc.Done:
+		case <-gone:
+			return
+		case <-proc.TerminatedCh():
 			// Process exited -- send state change and EOF
 			statePayload, _ := json.Marshal(map[string]any{"pid": req.PID, "state": "exited"})
 			_ = enc.Encode(GdbEvent{Type: StreamGdbStateChange, Payload: statePayload})

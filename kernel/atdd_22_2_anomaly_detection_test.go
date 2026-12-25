@@ -567,6 +567,7 @@ func TestImmuneDaemon_AnomalyDetection(t *testing.T) {
 	}
 
 	// Then: the process should have been suspended
+	waitUntilLocked(&suspendedMu, func() bool { return len(suspendedPIDs) > 0 })
 	suspendedMu.Lock()
 	defer suspendedMu.Unlock()
 	if len(suspendedPIDs) == 0 {
@@ -601,7 +602,7 @@ func TestImmuneDaemon_ThreatMemoryMatch(t *testing.T) {
 		Type:          AnomalySyscallFreq,
 		AgentTemplate: "known-threat-agent",
 		Metric:        "Open",
-		Threshold:     3.0,
+		Threshold:     42.0, // unlike any deviation measured below
 		CreatedAt:     time.Now(),
 	}
 	if err := seed.RewriteThreats([]ThreatSignature{sig}); err != nil {
@@ -660,6 +661,7 @@ func TestImmuneDaemon_ThreatMemoryMatch(t *testing.T) {
 
 	// Then: the process is suspended, and the alert carries the measured
 	// deviation plus a known-threat annotation.
+	waitUntilLocked(&suspendedMu, func() bool { return len(suspendedPIDs) > 0 })
 	suspendedMu.Lock()
 	defer suspendedMu.Unlock()
 	if len(suspendedPIDs) == 0 {
@@ -992,9 +994,23 @@ func TestImmuneDaemon_ConcurrentAnomalyDetection(t *testing.T) {
 
 	// Then: no data race (test runs with -race detector)
 	// And: some processes should have been suspended
+	waitUntilLocked(&suspendMu, func() bool { return suspendCount > 0 })
 	suspendMu.Lock()
 	defer suspendMu.Unlock()
 	if suspendCount == 0 {
 		t.Error("expected at least one process to be suspended during concurrent anomaly detection")
+	}
+}
+
+// waitUntilLocked waits up to 5s for cond, evaluated under mu: the daemon
+// suspends a process from its own goroutine.
+func waitUntilLocked(mu *sync.Mutex, cond func() bool) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		mu.Lock()
+		ok := cond()
+		mu.Unlock()
+		if ok {
+			return
+		}
 	}
 }

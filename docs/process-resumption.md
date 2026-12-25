@@ -50,6 +50,14 @@
 - 在任务文本后面注明「这是继续之前的任务」，并附上 `--new-input` 的内容和上一轮的结果；
 - 不对这类进程做自动 compact（它们不会收到 rnix 保存的历史）。
 
+### 脚本（`rnix run`）的限制
+
+脚本执行到哪一句只保存在 daemon 内存里：
+
+- 按 Ctrl-C 或在 Dashboard 按 `p` 会暂停脚本和它启动的 agent。用 `rnix resume <uuid>` 或 Dashboard 的 `r` 从暂停处继续，PID 和 UUID 不变。
+- 不支持 `--fork`、`--from-step` 和 `--new-input`。
+- daemon 停止后脚本无法继续，会记录为 `dead`（原因 `interrupted`），需要重新运行。脚本启动的 agent 可以单独恢复。
+
 ## 韧性与 gc 协同
 
 daemon 崩溃时来不及写最后的 checkpoint，此时用 `steps.jsonl` 里更新的步骤，最多丢失正在进行的那一步。checkpoint.json 也是 `.rnix/data/steps/<uuid>/` 下的文件之一，gc 清理 UUID 目录时一并清除——这是预期行为，因为 gc 只清 Dead/Zombie 进程（AC#3），而 Suspended/Running 进程永久豁免（用户主动 resume 之前 checkpoint 不会被回收）。

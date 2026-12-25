@@ -1,6 +1,7 @@
 package ipc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -361,14 +362,24 @@ func (s *Server) handleResume(conn net.Conn, rawPayload json.RawMessage) {
 	// (UUID-matched) is still in procTable; otherwise the resumed process
 	// becomes a root only because its parent is gone.
 	//
-	// Launch a background goroutine to wait for proc.Done (closed by
-	// finishProcess) and trigger Reap, mirroring handleSpawn's lifecycle.
+	// Launch a background goroutine to wait for the process to finish and
+	// trigger Reap, mirroring handleSpawn's lifecycle.
 	// Reap is idempotent via reapOnce, so this is safe even if the user
 	// also calls kernel.Wait(pid).
 	if proc, ok := s.kern.GetProcess(result.PID); ok {
 		s.wg.Go(func() {
-			<-proc.Done
-			s.kern.Reap(result.PID)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				select {
+				case <-s.done:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			if ended, _, err := kernel.AwaitExit(ctx, proc, false); err == nil {
+				s.kern.Reap(ended.PID)
+			}
 		})
 	}
 
@@ -481,9 +492,16 @@ func (s *Server) handleResumeWatch(conn net.Conn, rawPayload json.RawMessage) {
 	closeLaunch()
 
 	doneCh := make(chan struct{})
+	waitCtx, stopWaiting := context.WithCancel(context.Background())
+	defer stopWaiting()
 	go func() {
 		defer close(doneCh)
-		exit := <-proc.Done
+		// A pause by the user is not the end; the stream stays open.
+		proc, exit, waitErr := kernel.AwaitExit(waitCtx, proc, true)
+		if waitErr != nil {
+			return
+		}
+		pid := proc.PID
 		pp := ProgressPayload{
 			Event:      "complete",
 			PID:        pid,

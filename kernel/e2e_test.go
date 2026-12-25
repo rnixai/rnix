@@ -903,6 +903,9 @@ func TestAllowedDevicesAggregation(t *testing.T) {
 		if waitErr != nil {
 			t.Fatalf("Wait returned error: %v", waitErr)
 		}
+		// The mock repeats the denied call until loop detection suspends the
+		// process. Wait leaves it suspended; ending it closes the event stream.
+		_ = k.Kill(pid, types.SIGKILL)
 
 		// Collect events
 		var denialEvents []types.SyscallEvent

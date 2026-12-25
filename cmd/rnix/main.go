@@ -2231,6 +2231,12 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				return intent.ExitStatus{Code: 1, Reason: err.Error()}, err
 			}
+			// A task that suspended itself counts as failed and is retried as a
+			// new process. End this one, or it could be resumed next to the retry.
+			if p, ok := k.GetProcess(pid); ok && p.GetState() == types.StateSuspended {
+				_ = k.KillWithOrigin(pid, types.SIGKILL,
+					kernel.KillAttribution{Origin: types.KillOriginWatchdog, Requester: "intent-reconciler"})
+			}
 			return intent.ExitStatus{Code: es.Code, Reason: es.Reason, Result: es.Result, Err: es.Err}, nil
 		},
 		KillFunc: func(pid types.PID) error {

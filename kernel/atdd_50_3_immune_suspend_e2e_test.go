@@ -201,8 +201,10 @@ func TestATDD_50_3_INT_001_E2E_StatisticalAnomaly_SuspendsClosure(t *testing.T) 
 	// Feed 10 Open events — threshold = mean+3*stddev = 2.0+1.5 = 3.5, so 10 >> 3.5
 	// OnSyscallEvent → anomaly detected → suspendFn → k.Kill(SIGPAUSE) →
 	// suspendSubtree → Cancel + wg.Wait → suspendProcess → StateSuspended
-	// This is synchronous: when OnSyscallEvent returns, the process is already Suspended.
+	// The suspension runs on its own goroutine, because OnSyscallEvent is called
+	// from the reasoning goroutine that the suspension waits for.
 	feedSyscalls(daemon, pid, "Open", 10)
+	waitImmuneSuspend(daemon, pid)
 
 	// AC1: result-level assertion — process state is Suspended (not just "suspendFn called")
 	if got := proc.GetState(); got != types.StateSuspended {
@@ -309,6 +311,8 @@ func TestATDD_50_3_INT_002_E2E_ThreatMatch_SuspendsClosure(t *testing.T) {
 		})
 	}
 
+	waitImmuneSuspend(daemon, pid)
+
 	// AC2: process suspended via threat match
 	if got := proc.GetState(); got != types.StateSuspended {
 		t.Errorf("AC2: proc.GetState() = %v, want StateSuspended", got)
@@ -399,5 +403,17 @@ func TestATDD_50_3_INT_004_ConfigGateWiring(t *testing.T) {
 	daemon.mu.RUnlock()
 	if !hasSuspendFn {
 		t.Error("AC5: daemon.suspendFn is nil after SetSuspendFunc")
+	}
+}
+
+// waitImmuneSuspend waits until the daemon has finished suspending pid.
+func waitImmuneSuspend(d *ImmuneDaemon, pid types.PID) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		d.mu.RLock()
+		busy := d.suspending[pid]
+		d.mu.RUnlock()
+		if !busy {
+			return
+		}
 	}
 }

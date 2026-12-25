@@ -212,7 +212,8 @@ func (p *Process) CheckBreakpoint(ctx BreakpointContext) *Breakpoint {
 
 // --- GDB pause/resume methods ---
 
-// GdbPause blocks the calling goroutine until GdbResume is called.
+// GdbPause blocks the calling goroutine until GdbResume is called or the
+// process is cancelled (killed or paused).
 // Sends a GdbPause event to DebugChan before blocking.
 // extraArgs are merged into the event args (e.g., syscall_name, step_number).
 func (p *Process) GdbPause(reason string, hitBP *Breakpoint, extraArgs ...map[string]any) {
@@ -235,10 +236,26 @@ func (p *Process) GdbPause(reason string, hitBP *Breakpoint, extraArgs ...map[st
 	if p.DebugChan != nil {
 		debug.EmitEvent(p.DebugChan, event)
 	}
+	var cancelled <-chan struct{}
+	if p.ctx != nil {
+		cancelled = p.ctx.Done()
+	}
 	p.mu.Unlock()
 
-	// Block until resumed
-	<-ch
+	select {
+	case <-ch:
+	case <-cancelled:
+		p.GdbResume() // killed or paused meanwhile: no longer stopped here
+	}
+}
+
+// EndGdbSession removes what a debugger set up and lets the process run on.
+func (p *Process) EndGdbSession() {
+	p.mu.Lock()
+	p.breakpoints = nil
+	p.gdbStepMode = StepNone
+	p.mu.Unlock()
+	p.GdbResume()
 }
 
 // GdbResume unblocks a GdbPause. Idempotent (no-op if not paused).

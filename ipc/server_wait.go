@@ -94,6 +94,19 @@ func (s *Server) handleWait(conn net.Conn, payload json.RawMessage) {
 
 	select {
 	case <-proc.TerminatedCh():
+		// Its proc-info.json is written right after the channel closes. A client
+		// told that the process ended may read it at once, so wait for that.
+		settled := make(chan struct{})
+		go func() {
+			proc.AwaitSettled()
+			close(settled)
+		}()
+		select {
+		case <-settled:
+		case <-timeoutCh:
+		case <-clientGone:
+			return
+		}
 		// Exit happens-before close: GetProcInfo now reads ExitCodeSet=true.
 		info, err := s.kern.GetProcInfo(req.PID)
 		if err != nil {

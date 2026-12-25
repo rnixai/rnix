@@ -91,6 +91,49 @@ func (k *KernelImpl) attachStepObservation(proc *Process) {
 	_ = os.MkdirAll(scratch, 0o755)
 }
 
+// releaseMCPMounts gives up the process's reference on each of its MCP mounts.
+// The server behind a mount stops when the last owner releases it.
+func (k *KernelImpl) releaseMCPMounts(proc *Process, mcpMounts []string) {
+	if k.mountMgr != nil {
+		for _, mountPath := range mcpMounts {
+			unmountStart := time.Now()
+			err := k.mountMgr.Unmount(mountPath)
+			duration := time.Since(unmountStart)
+			args := map[string]any{
+				"path":        mountPath,
+				"auto":        true,
+				"duration_ms": duration.Milliseconds(),
+			}
+			// Story 48.2 AC7: annotate forced-kill Unmount events so the
+			// dashboard timeline can surface "SIGTERM was ignored, escalated
+			// to SIGKILL after 5s". Two detection paths:
+			//   (a) primary  — DriverError.Code == ErrForceKilled, set by
+			//       drivers/mcp/transport.Close when escalation occurred.
+			//       Code review F1 (2026-05-28) restored this as the real
+			//       primary by making vfs/mount.go::Unmount propagate the
+			//       Close return value.
+			//   (b) fallback — duration ≥ gracefulShutdownTimeout - 100ms AND
+			//       err != nil. The err != nil guard (code review F3)
+			//       prevents marking a graceful Unmount as forced on slow
+			//       machines / GC pauses where the wall clock approaches 5s
+			//       even though SIGTERM was honoured.
+			forced := false
+			var dErr *types.DriverError
+			if errors.As(err, &dErr) && dErr.Code == types.ErrForceKilled {
+				forced = true
+			}
+			if !forced && err != nil && duration >= 4900*time.Millisecond {
+				forced = true
+			}
+			if forced {
+				args["forced"] = true
+				args["reason"] = "sigterm_ignored"
+			}
+			k.emitEvent(proc, "Unmount", args, nil, err, duration)
+		}
+	}
+}
+
 // finishProcess terminates the process and writes the exit status to the Done channel.
 func (k *KernelImpl) finishProcess(proc *Process, exit ExitStatus) {
 	proc.mu.Lock()
@@ -167,44 +210,7 @@ func (k *KernelImpl) finishProcess(proc *Process, exit ExitStatus) {
 		}
 	}
 
-	if k.mountMgr != nil {
-		for _, mountPath := range mcpMounts {
-			unmountStart := time.Now()
-			err := k.mountMgr.Unmount(mountPath)
-			duration := time.Since(unmountStart)
-			args := map[string]any{
-				"path":        mountPath,
-				"auto":        true,
-				"duration_ms": duration.Milliseconds(),
-			}
-			// Story 48.2 AC7: annotate forced-kill Unmount events so the
-			// dashboard timeline can surface "SIGTERM was ignored, escalated
-			// to SIGKILL after 5s". Two detection paths:
-			//   (a) primary  — DriverError.Code == ErrForceKilled, set by
-			//       drivers/mcp/transport.Close when escalation occurred.
-			//       Code review F1 (2026-05-28) restored this as the real
-			//       primary by making vfs/mount.go::Unmount propagate the
-			//       Close return value.
-			//   (b) fallback — duration ≥ gracefulShutdownTimeout - 100ms AND
-			//       err != nil. The err != nil guard (code review F3)
-			//       prevents marking a graceful Unmount as forced on slow
-			//       machines / GC pauses where the wall clock approaches 5s
-			//       even though SIGTERM was honoured.
-			forced := false
-			var dErr *types.DriverError
-			if errors.As(err, &dErr) && dErr.Code == types.ErrForceKilled {
-				forced = true
-			}
-			if !forced && err != nil && duration >= 4900*time.Millisecond {
-				forced = true
-			}
-			if forced {
-				args["forced"] = true
-				args["reason"] = "sigterm_ignored"
-			}
-			k.emitEvent(proc, "Unmount", args, nil, err, duration)
-		}
-	}
+	k.releaseMCPMounts(proc, mcpMounts)
 
 	_ = proc.Terminate(exit)
 	if info, err := k.GetProcInfo(proc.PID); err == nil {
@@ -684,6 +690,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			proc.GdbPause(fmt.Sprintf("reasoning breakpoint hit at step %d", step), hit)
 			select {
 			case <-proc.ctx.Done():
+				if proc.IsSuspendRequested() {
+					return
+				}
 				k.finishProcess(proc, ExitStatus{Code: 1, Reason: "context cancelled while gdb-paused"})
 				return
 			default:
@@ -696,6 +705,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			proc.GdbPause("step_reasoning", nil, map[string]any{"step_number": step, "last_result_summary": lastResultSummary})
 			select {
 			case <-proc.ctx.Done():
+				if proc.IsSuspendRequested() {
+					return
+				}
 				k.finishProcess(proc, ExitStatus{Code: 1, Reason: "context cancelled while gdb-paused"})
 				return
 			default:
@@ -1356,6 +1368,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			proc.GdbPause(fmt.Sprintf("budget breakpoint hit: %d tokens used", tokens), hit)
 			select {
 			case <-proc.ctx.Done():
+				if proc.IsSuspendRequested() {
+					return
+				}
 				k.finishProcess(proc, ExitStatus{Code: 1, Reason: "context cancelled while gdb-paused"})
 				return
 			default:
@@ -1441,6 +1456,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			proc.GdbPause(fmt.Sprintf("quality breakpoint hit at step %d", step), hit)
 			select {
 			case <-proc.ctx.Done():
+				if proc.IsSuspendRequested() {
+					return
+				}
 				k.finishProcess(proc, ExitStatus{Code: 1, Reason: "context cancelled while gdb-paused"})
 				return
 			default:

@@ -118,6 +118,9 @@ func (e *ScriptExecutor) waitIfSuspended(ctx context.Context, stmtKind string, l
 	// Paused. Reversing the order would let case-(b) hand back a stale-old
 	// chan that the post-Unsuspend close has already missed.
 	ch := ctrl.ResumedCh()
+	if hasEnded(ctrl) {
+		return errScriptTerminated
+	}
 	if !ctrl.IsSuspendRequested() {
 		return nil
 	}
@@ -133,12 +136,29 @@ func (e *ScriptExecutor) waitIfSuspended(ctx context.Context, stmtKind string, l
 		})
 		return ctx.Err()
 	case <-ch:
-		// resumed; fall through to run the statement
+		// Resumed, or killed while paused: a kill wakes us the same way.
+		if hasEnded(ctrl) {
+			e.emitEvent(ScriptStmtResumed, line, "", map[string]any{
+				"stmt_kind": stmtKind,
+				"reason":    "terminated",
+			})
+			return errScriptTerminated
+		}
 	}
 	e.emitEvent(ScriptStmtResumed, line, "", map[string]any{
 		"stmt_kind": stmtKind,
 	})
 	return nil
+}
+
+// errScriptTerminated ends a script whose process was killed.
+var errScriptTerminated = errors.New("script terminated")
+
+// hasEnded reports whether the process behind ctrl was killed. Controllers that
+// cannot tell are taken to be alive.
+func hasEnded(ctrl SuspendController) bool {
+	t, ok := ctrl.(interface{ HasEnded() bool })
+	return ok && t.HasEnded()
 }
 
 // NewScriptExecutor creates a ScriptExecutor with the given spawner and environment.

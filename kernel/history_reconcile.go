@@ -73,6 +73,14 @@ func (k *KernelImpl) reconcileStaleHistoryEntry(baseDir string, info vfs.ProcInf
 	switch info.State {
 	case types.StateCreated, types.StateRunning, types.StateZombie:
 		// 需要归一化，继续
+	case types.StateSuspended:
+		// 例外：脚本运行器与 supervisor 的执行位置只在内存里，daemon 重启后无法续跑。
+		// 留着 suspended 会成为永久残留（杀不掉，gc 也豁免）。
+		if !lostWithDaemon(info) {
+			return info, false
+		}
+		// 退出信息描述的是那次暂停，不是进程的结局。
+		info.ExitReason, info.ExitCode, info.ExitCodeSet = "", 0, false
 	default:
 		return info, false
 	}
@@ -117,4 +125,10 @@ func (k *KernelImpl) reconcileStaleHistoryEntry(baseDir string, info vfs.ProcInf
 	info.PausedAt = time.Time{}
 
 	return info, true
+}
+
+// lostWithDaemon reports whether a process has no model behind it (a script
+// runner or a supervisor), so that nothing on disk can continue it.
+func lostWithDaemon(info vfs.ProcInfo) bool {
+	return info.Provider == "" && info.PrimaryDevice == ""
 }

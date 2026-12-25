@@ -409,6 +409,10 @@ func (k *KernelImpl) ResumeWithOpts(uuid string, opts ResumeOpts) (*ResumeResult
 		}
 	}
 
+	if proc, ok := k.GetProcessByUUID(uuid); ok && proc.scriptRunner {
+		return k.resumeScript(proc, opts)
+	}
+
 	k.resumeMu.Lock()
 	defer k.resumeMu.Unlock()
 
@@ -473,6 +477,24 @@ func (k *KernelImpl) ResumeWithOpts(uuid string, opts ResumeOpts) (*ResumeResult
 	}
 
 	return k.resumeFromDisk(uuid, opts, start)
+}
+
+// resumeScript continues a paused script in place, together with the agents that
+// were paused with it. The script's position exists only in memory, so it cannot
+// be forked or continued after it has ended.
+func (k *KernelImpl) resumeScript(proc *Process, opts ResumeOpts) (*ResumeResult, error) {
+	if state := proc.GetState(); state != types.StateSuspended {
+		return nil, NewSyscallError("Resume", proc.PID, "",
+			fmt.Errorf("script %s is %s, only a paused script can be resumed", proc.UUID, state), types.ErrInvalid)
+	}
+	if opts.Fork || opts.FromStep != 0 || opts.NewInput != "" {
+		return nil, NewSyscallError("Resume", proc.PID, "",
+			fmt.Errorf("a script can only continue where it was paused, without fork, from-step or new input"), types.ErrInvalid)
+	}
+	if _, _, err := k.ResumeSubtree(proc.PID); err != nil {
+		return nil, err
+	}
+	return &ResumeResult{PID: proc.PID, UUID: proc.UUID}, nil
 }
 
 // resumeFromDisk revives a process from its step directory. Identity, limits and
@@ -561,7 +583,8 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 
 	if info.Provider == "" {
 		// No default: another provider would silently change behavior and cost.
-		return fail(0, "", types.ErrInvalid, fmt.Errorf("provider missing in proc-info.json for UUID %s", uuid))
+		return fail(0, "", types.ErrInvalid, fmt.Errorf(
+			"provider missing in proc-info.json for UUID %s: scripts and supervisors cannot be resumed once they have ended, start them again", uuid))
 	}
 
 	// The old instance is removed only after every allocation below succeeded,

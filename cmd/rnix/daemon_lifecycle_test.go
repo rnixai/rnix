@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -396,4 +397,69 @@ func TestTrace_FindsWhatTheDaemonWrote(t *testing.T) {
 	if out := e.mustRun("trace"); strings.Contains(out, "No traces found") {
 		t.Errorf("rnix trace finds nothing after a completed run:\n%s", out)
 	}
+}
+
+func TestRunScript_PauseResumeKill(t *testing.T) {
+	for name, afterResume := range map[string]bool{"while paused": false, "after a resume": true} {
+		t.Run(name, func(t *testing.T) { testKillScript(t, afterResume) })
+	}
+}
+
+func testKillScript(t *testing.T, afterResume bool) {
+	e := newDaemonEnv(t)
+	ended := func() {
+		t.Helper()
+		eventually(t, 15*time.Second, "script and agent to end", func() bool {
+			for _, s := range e.states() {
+				if s != "dead" && s != "zombie" {
+					return false
+				}
+			}
+			return true
+		})
+		time.Sleep(300 * time.Millisecond)
+		if n := len(e.llm.matching("long-three")); n != 0 {
+			t.Error("the killed script went on to its next statement")
+		}
+	}
+	script := "spawn \"finish-now one\"\nspawn \"long-two\"\nspawn \"long-three\"\n"
+	if err := os.WriteFile(filepath.Join(e.project, "s.ash"), []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, out, done := e.start("run", "s.ash")
+	eventually(t, 30*time.Second, "the second statement", func() bool { return len(e.llm.matching("long-two")) == 1 })
+	_ = cmd.Process.Signal(syscall.SIGINT)
+	select {
+	case code := <-done:
+		if code == 0 {
+			t.Error("exit code 0 after an interrupt")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("still running 15s after Ctrl-C")
+	}
+	m := regexp.MustCompile(`rnix resume (\S+), or end it with: rnix kill (\d+)`).FindStringSubmatch(out.String())
+	if m == nil {
+		t.Fatalf("no hint how to continue the script:\n%s", out)
+	}
+	eventually(t, 10*time.Second, "script and agent to be paused", func() bool {
+		n := 0
+		for _, s := range e.states() {
+			if s == "suspended" {
+				n++
+			}
+		}
+		return n == 2
+	})
+
+	if !afterResume {
+		e.mustRun("kill", m[2])
+		ended()
+		return
+	}
+	e.mustRun("resume", m[1])
+	eventually(t, 10*time.Second, "the agent to continue", func() bool { return len(e.llm.matching("long-two")) == 2 })
+
+	// A kill after the resume must end the script, not just the current agent.
+	e.mustRun("kill", m[2])
+	ended()
 }

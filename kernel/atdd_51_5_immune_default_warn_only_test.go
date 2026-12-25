@@ -206,6 +206,8 @@ func TestATDD_51_5_INT_003_Enforce_StatisticalAnomaly_Suspends(t *testing.T) {
 		})
 	}
 
+	waitImmuneSuspend(daemon, pid)
+
 	// Then: suspendFn SHOULD be called (AC5: enforce 行为不变)
 	suspendMu.Lock()
 	defer suspendMu.Unlock()
@@ -524,6 +526,7 @@ func TestATDD_51_5_INT_009_WarnOnly_vs_Enforce_Contrast(t *testing.T) {
 		daemon, suspendCount, _ := setupDaemon(t, false)
 		defer daemon.Stop()
 		fireEvents(daemon, types.PID(101))
+		waitImmuneSuspend(daemon, types.PID(101))
 
 		alerts := daemon.GetAlerts()
 		if _, ok := alerts[types.PID(101)]; !ok {

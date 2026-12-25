@@ -400,6 +400,9 @@ type Process struct {
 	reapOnce      sync.Once     // ensures reap executes at most once
 	writebackOnce sync.Once     // ensures writeback submit runs at most once (Story 35.3)
 	terminateOnce sync.Once     // ensures terminated channel is closed exactly once
+	zombieAt      time.Time   // when it finished (guarded by mu)
+	reapClaimed   atomic.Bool // the reaper is releasing it because nobody collected it
+	scriptRunner  bool        // runs an AgentShell script instead of a model; set at spawn
 	terminated    chan struct{} // closed when process transitions to Zombie; broadcast to all waiters
 }
 
@@ -729,6 +732,7 @@ func (p *Process) Terminate(exit ExitStatus) error {
 		return err
 	}
 	p.Exit = &exit
+	p.zombieAt = time.Now()
 	p.terminateOnce.Do(func() { close(p.terminated) })
 	return nil
 }

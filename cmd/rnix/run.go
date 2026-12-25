@@ -7,10 +7,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/rnixai/rnix/internal/config"
+	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
 	agentshell "github.com/rnixai/rnix/shell"
@@ -97,10 +99,16 @@ func runRunCmd(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
+	var (
+		interrupted atomic.Bool
+		scriptPID   types.PID // set by the event callback, read after the stream ended
+		scriptUUID  string
+	)
 	scriptDone := make(chan struct{})
 	go func() {
 		select {
 		case <-sigCh:
+			interrupted.Store(true)
 			progress.KernelMessage("script interrupted (SIGINT)")
 			client.Close()
 			select {
@@ -120,6 +128,9 @@ func runRunCmd(cmd *cobra.Command, args []string) error {
 		if err := json.Unmarshal(ev.Payload, &pp); err != nil {
 			return
 		}
+		if pp.Event == "script_start" {
+			scriptPID, scriptUUID = pp.PID, pp.UUID
+		}
 		if pp.Event == "script_step" {
 			if pp.Total > 0 {
 				if pp.Intent != "" {
@@ -137,6 +148,12 @@ func runRunCmd(cmd *cobra.Command, args []string) error {
 		}
 	})
 	close(scriptDone)
+
+	if interrupted.Load() && scriptResp == nil && scriptUUID != "" {
+		progress.KernelMessage("script paused; continue it with: rnix resume %s, or end it with: rnix kill %d", scriptUUID, scriptPID)
+		exitCode = 130
+		return nil
+	}
 
 	if scriptErr != nil {
 		outputError(renderer, mode, "shell/script", scriptErr.Error(), "script execution failed", "check script syntax or retry")

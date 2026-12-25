@@ -1074,13 +1074,18 @@ func (d *ImmuneDaemon) OnSyscallEvent(pid types.PID, event types.SyscallEvent) {
 		return
 	}
 
-	// Suspend the process
-	if suspendFn != nil {
-		_ = suspendFn(pid)
-	}
-	d.mu.Lock()
-	delete(d.suspending, pid)
-	d.mu.Unlock()
+	// Suspending waits for the process's reasoning goroutine to exit, and that is
+	// the goroutine we are on: it must not wait for itself.
+	go func() {
+		if suspendFn != nil {
+			if err := suspendFn(pid); err != nil {
+				log.Printf("[immune] suspend pid=%d failed: %v", pid, err)
+			}
+		}
+		d.mu.Lock()
+		delete(d.suspending, pid)
+		d.mu.Unlock()
+	}()
 }
 
 // OnProcessExit finalizes the behavior sample and updates the NormalProfile.

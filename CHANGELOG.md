@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The daemon stays up while processes are running or cron jobs are scheduled, instead of exiting when no client is connected.
 - Cron jobs run in the project they were created in, with its configuration and agents. Jobs created by earlier versions have no recorded project and keep using the global configuration.
 - Disconnecting from a pipeline (including Ctrl-C) stops it.
+- Pausing a process no longer ends the command that waits for it: `rnix -i` and `compose` keep waiting and continue when it is resumed. A process that suspends itself (budget, quota, loop detection) still ends the wait with exit code 2.
+- Leaving `rnix gdb`, or losing its connection, removes the breakpoints and lets the process run on.
+- An unknown supervisor `strategy` is rejected; without one, `one_for_one` applies.
 
 ### Fixed
 
@@ -32,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cron: runs are counted once, a job deleted while it runs is not rescheduled, and expired jobs are removed.
 - `rnix trace`, `blame` and `replay` read the directory the daemon writes to, and handle very long lines.
 - A daemon started from inside an agent session no longer treats itself as an orphan of that session.
+- Several waiters on one process are all notified when it ends; previously only one was, and the others could hang.
+- Processes that nobody waits for (resumed in place, started by a client that went away, resumed at startup) are released shortly after they end.
+- A paused `rnix run` script can be continued with `rnix resume <uuid>`, which Ctrl-C now prints, and can still be killed after it was resumed. Scripts that were paused when the daemon stopped are shown as interrupted instead of remaining suspended forever.
+- Killing a suspended process stops its MCP servers and closes its files.
+- A process stopped at a breakpoint can be killed or paused.
+- The immune system's enforce mode suspends the offending process instead of blocking it forever.
+- `rnix wait` returns only after the final process record has been saved.
 
 - A streamed answer cut off mid-way (timeout, dropped connection, CLI exiting without a result) is now reported as an error instead of being accepted as the complete answer, for all HTTP and CLI drivers.
 - Compaction rejects a truncated, refused or empty summary and keeps the history, falling back to mechanical reclamation; it also asks for more output room so long summaries fit.

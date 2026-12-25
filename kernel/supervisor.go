@@ -108,6 +108,14 @@ func (k *KernelImpl) SpawnSupervisor(spec SupervisorSpec) (types.PID, error) {
 		return 0, NewSyscallError("SpawnSupervisor", 0, "",
 			fmt.Errorf("supervisor must have at least one child spec"), types.ErrInvalid)
 	}
+	switch spec.Strategy {
+	case "":
+		spec.Strategy = OneForOne
+	case OneForOne, OneForAll, RestForOne:
+	default:
+		return 0, NewSyscallError("SpawnSupervisor", 0, "",
+			fmt.Errorf("unknown strategy %q (valid: %s, %s, %s)", spec.Strategy, OneForOne, OneForAll, RestForOne), types.ErrInvalid)
+	}
 	if spec.MaxRestarts <= 0 {
 		spec.MaxRestarts = 3
 	}

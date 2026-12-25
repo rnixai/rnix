@@ -43,7 +43,7 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 		if info.State != types.StateSuspended {
 			continue
 		}
-		if info.UUID == "" {
+		if info.UUID == "" || lostWithDaemon(info) {
 			continue
 		}
 		// Idempotent: a UUID already in procTable means a previous reload

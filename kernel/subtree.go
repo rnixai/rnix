@@ -297,7 +297,18 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 		waitSuspendSettled(proc)
 	}
 	contextFull := proc.GetSuspendReason() == "context_full"
+	// The pause cancelled the context. Without a reasoning loop nothing below
+	// renews it, and the process could not be killed any more. This comes before
+	// Unsuspend, so that whoever sees the pause end also sees the new context.
+	if proc.PrimaryDevice == "" {
+		gctx, cancel := gocontext.WithCancel(gocontext.Background())
+		proc.mu.Lock()
+		proc.ctx = ContextWithPID(gctx, proc.PID)
+		proc.cancel = cancel
+		proc.mu.Unlock()
+	}
 	if err := proc.Unsuspend(); err != nil {
+		proc.Cancel()
 		return fmt.Errorf("unsuspend: %w", err)
 	}
 	proc.SetSuspendReason("")
@@ -359,19 +370,6 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 	// transition, but do NOT touch LastHeartbeat — without a driver writing
 	// heartbeats the monitor would otherwise escalate to stall recovery.
 	if proc.PrimaryDevice == "" {
-		// Defensive ctx patch for the LoadSuspendedFromDisk → ResumeSubtree
-		// path: the placeholder restored from disk has proc.ctx set to a
-		// PID-less Background ctx, and this branch returns without
-		// reconstructing ctx, so any later /dev/tty Write driven by the
-		// script-runner would read PID=0 from ctx and trip extractAskUserPID's
-		// guard. Layer ContextWithPID onto the existing ctx — cheaper than
-		// rebuilding cancel/cancelFunc and safe even when ctx already has the
-		// key (context.WithValue treats it as a shadow, not a mutation).
-		if proc.ctx != nil {
-			proc.mu.Lock()
-			proc.ctx = ContextWithPID(proc.ctx, proc.PID)
-			proc.mu.Unlock()
-		}
 		k.emitEvent(proc, "Resume", map[string]any{
 			"pid":    proc.PID,
 			"action": "awaiting_script_driver",

@@ -1,6 +1,7 @@
 package ipc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,9 +145,16 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 	writeResponse(conn, Response{OK: true, Payload: payload})
 
 	doneCh := make(chan struct{})
+	waitCtx, stopWaiting := context.WithCancel(context.Background())
+	defer stopWaiting()
 	go func() {
 		defer close(doneCh)
-		exit := <-proc.Done
+		// A pause by the user is not the end; the stream stays open.
+		proc, exit, waitErr := kernel.AwaitExit(waitCtx, proc, true)
+		if waitErr != nil {
+			return
+		}
+		pid := proc.PID
 		pp := ProgressPayload{
 			Event:      "complete",
 			PID:        pid,

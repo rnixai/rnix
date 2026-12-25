@@ -88,8 +88,8 @@ func (d *parkingStreamDriver) Info() llm.DriverInfo {
 }
 
 func (d *parkingStreamDriver) Stream(ctx gocontext.Context, _ llm.LLMRequest) (<-chan llm.StreamEvent, error) {
+	d.streamCalls.Add(1) // before the signal: the test reads the count after it
 	d.reachedOnce.Do(func() { close(d.reachedCh) })
-	d.streamCalls.Add(1)
 	select {
 	case <-d.releaseCh:
 	case <-ctx.Done():

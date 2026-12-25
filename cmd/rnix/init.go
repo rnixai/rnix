@@ -237,6 +237,8 @@ const globalInitYAMLTemplate = `# rnix daemon init configuration (~/.config/rnix
 #
 # supervisors: long-running supervised agent trees, each item is a
 #   SupervisorConfig with a children: list of {name, agent, intent, model, ...}.
+#   - strategy: which children restart when one fails:
+#               one_for_one (default) | one_for_all | rest_for_one
 #
 # Note: mcp_manager is loaded automatically even when omitted, so MCP servers
 # declared in mcp.yaml are always resolvable by ` + "`rnix mcp test/list`" + `.

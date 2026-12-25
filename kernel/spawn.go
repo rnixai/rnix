@@ -138,6 +138,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 	// this earlier in tool_exec.go (with LLM guidance); this is the backstop
 	// for intent / compose / other spawn paths that bypass tool_exec.
 	proc.Depth = opts.Depth
+	proc.scriptRunner = opts.SkipReasonLoop
 	if opts.Depth > MaxSpawnDepth {
 		return 0, fmt.Errorf("spawn rejected: depth %d exceeds maximum %d", opts.Depth, MaxSpawnDepth)
 	}
@@ -159,6 +160,9 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		parent, ok := k.GetProcess(opts.ParentPID)
 		if !ok {
 			return 0, NewSyscallError("Spawn", opts.ParentPID, "", fmt.Errorf("parent process %d not found", opts.ParentPID), types.ErrNotFound)
+		}
+		if parent.hasEnded() {
+			return 0, NewSyscallError("Spawn", opts.ParentPID, "", fmt.Errorf("parent process %d has ended", opts.ParentPID), types.ErrInvalid)
 		}
 		proc.ParentUUID = parent.UUID
 		parent.AddChild(proc.PID)
