@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopped with the supervisor instead of being left unattended.
 - **Daemon**: a panic in a request handler closes that connection only, and
   requests over 1 MiB get an error message. One damaged immune profile no longer
-  disables all the others.
+  disables all the others, and agents that start at the same time no longer drop
+  out of the similarity matrix.
 
 ## [0.17.0] - 2026-12-24
 

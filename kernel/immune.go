@@ -757,6 +757,7 @@ type ImmuneDaemon struct {
 
 	// Story 51.3: agent template→skills accumulator for similarity matrix feed
 	agentSkills map[string][]string // template name → skill list (deduplicated by template)
+	skillsMu    sync.Mutex          // held for a whole RecordAgentSkills call; taken before mu
 }
 
 // immuneGlobalBucket is the store bucket for processes without a project context.
@@ -1638,6 +1639,11 @@ func (d *ImmuneDaemon) RecordAgentSkills(template string, skills []string) {
 	if d == nil || template == "" || len(skills) == 0 {
 		return
 	}
+
+	// Two agents starting together must not compute out of order: the older
+	// snapshot would replace the matrix that knows both.
+	d.skillsMu.Lock()
+	defer d.skillsMu.Unlock()
 
 	d.mu.Lock()
 	if d.agentSkills == nil {

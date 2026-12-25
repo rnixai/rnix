@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -276,4 +277,20 @@ func TestSupervisor_FailedRestartStopsTheOthers(t *testing.T) {
 		}
 		return true
 	})
+}
+
+// Agents that start at the same time must all end up in the similarity matrix.
+func TestSimilarityMatrix_ConcurrentAgentsAreAllKept(t *testing.T) {
+	const agents = 8
+	for round := range 300 {
+		d := NewImmuneDaemon(NewImmuneStore(t.TempDir()), DefaultImmuneConfig())
+		var wg sync.WaitGroup
+		for i := range agents {
+			wg.Go(func() { d.RecordAgentSkills(string(rune('A'+i)), []string{"coding"}) })
+		}
+		wg.Wait()
+		if n := len(d.GetSimilarAgents("A", 0)); n != agents-1 {
+			t.Fatalf("round %d: A has %d similar agents, want %d", round, n, agents-1)
+		}
+	}
 }
