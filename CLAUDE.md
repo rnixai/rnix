@@ -19,7 +19,7 @@ make build          # Build binary → ./rnix
 make test           # Run all tests with race detection
 make lint           # golangci-lint
 make vet            # go vet
-make all            # lint + vet + test + build
+make all            # lint + vet + modernize-check + test + build
 make agtest         # Tier1 agent-behavior regression suite, isolated daemon (PR gate; not part of `all`)
 make agtest-live    # Tier2 advisory suite against your ambient daemon + real provider/API key
 
@@ -60,7 +60,7 @@ cmd/rnix           ← Entry point, Cobra CLI, all commands
 │   ├── context    ← Per-process conversation history (CtxAlloc/Write/BuildPrompt)
 │   └── debug      ← Strace, recording (time-travel navigation + fork-continue, not deterministic replay — superseded in practice by raw/events/steps), distributed tracing, GDB
 ├── drivers/       ← VFS device implementations
-│   ├── llm        ← /dev/llm/claude (Claude CLI), /dev/llm/cursor (Cursor CLI)
+│   ├── llm        ← /dev/llm/{provider} - CLI drivers (claude, cursor, qwen, codex), API drivers (openai, openai-responses, anthropic, gemini), replay (tests)
 │   ├── fs         ← /dev/fs - sandboxed host filesystem
 │   ├── shell      ← /dev/shell - subprocess execution
 │   └── mcp        ← /dev/mcp/* - MCP server stdio transport
@@ -78,46 +78,46 @@ cmd/rnix           ← Entry point, Cobra CLI, all commands
 
 ### Key Abstractions
 
-**Process** (`kernel/process.go`): The primary compute unit. State machine: Created → Running → Zombie → Dead. Each process runs a `reasonStep` goroutine that loops LLM calls through VFS devices. Stores `Provider` and `Model` fields (immutable after spawn) for display in spawn/exit output. Reaped processes are persisted to `.rnix/data/steps/<uuid>/proc-info.json` and loaded on daemon startup via `LoadHistory()`. Per-process observation data is fully persisted: `steps.jsonl` (reasoning steps), `events.jsonl` (syscall events; spawn 早期 `ConfigResolve`/Mount 等事件自 Story 56.5/CAP-5 起落盘——EventWriter attach 提前到 `ConfigResolve` emit 之前，命中 0→>0), `raw.jsonl` (raw LLM request/response captures, Story 56.1 envelope + 56.2 API drivers + 56.3 CLI drivers + 68.1 replay driver + 79.5a openai-responses = 10/10 drivers active; one NDJSON line per reasonStep; queried 事后 via Story 56.4 三路——`rnix strace <pid> --raw`、dashboard inspector `❻ Raw I/O` lens、IPC `get_raw_capture`,共用单一后端), `ctx-profile.json` (context heatmap snapshot), `process-meta.json` (system prompt + tool defs).
+**Process** (`kernel/process.go`): The primary compute unit. State machine: Created → Running → Zombie → Dead. Each process runs a `reasonStep` goroutine that loops LLM calls through VFS devices. Stores `Provider` and `Model` fields (immutable after spawn) for display in spawn/exit output. Reaped processes are persisted to `.rnix/data/steps/<uuid>/proc-info.json` and loaded on daemon startup via `LoadHistory()`. Per-process observation data is fully persisted: `steps.jsonl` (reasoning steps), `events.jsonl` (syscall events; spawn 早期 `ConfigResolve`/Mount 等事件自 Story 56.5/CAP-5 起落盘——EventWriter attach 提前到 `ConfigResolve` emit 之前，命中 0→>0), `raw.jsonl` (raw LLM request/response captures from every driver; one NDJSON line per reasonStep; queried 事后 via Story 56.4 三路——`rnix strace <pid> --raw`、dashboard inspector `❻ Raw I/O` lens、IPC `get_raw_capture`,共用单一后端), `ctx-profile.json` (context heatmap snapshot), `process-meta.json` (system prompt + tool defs).
 
-**Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路；Running/Suspended 进程永久豁免。详见 [docs/process-resumption.md](docs/process-resumption.md)。
+**Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路（两者默认都不设，即永久保留）；Running/Suspended 进程永久豁免。`raw.jsonl` 单独清理：默认删 30 天未写入的，合计超过 10 GB 从最旧的删起（`gc.raw_retention_days` / `gc.raw_max_total_mb`，0 = 关闭），resume 不依赖它。磁盘恢复只有一个入口 `resumeFromDisk`（`kernel/resume.go`）：身份与限制取 `proc-info.json`（启动参数在其 `launch` 字段），system prompt 取 `process-meta.json` 并逐字节沿用，对话取 checkpoint 与 `steps.jsonl` 中较新的一份；daemon 重启后的占位进程走 `LoadSuspendedFromDisk`，两者共用 `restoreProcState` 与 rehydrate。CLI provider 无法续接外部会话，恢复后任务从头开始（发 `ResumeWarning`）。详见 [docs/process-resumption.md](docs/process-resumption.md)。
 
 **VFS** (`vfs/`): All resources (LLM, filesystem, shell, MCP) are accessed as files via Open/Read/Write/Close. Devices register path prefixes. Each process has an FD table.
 
-**Context** (`context/`): Per-process message history. `CtxAlloc` → `CtxWrite` → `BuildPrompt` cycle. 可增长消息切片；`MaxSize` 是**准入上限**（`CtxAlloc` 建的是 `make([]Message, 0)`，不是预分配定长数组）。⚠️ **Story 71.1 起 `MaxSize == 0 = 无上限，且是生产默认值**——`spawn.go` / `ipc/server_record.go` / 两条 resume 路径一律传 0，`CtxAlloc(size<=0)` 不再报错，四处准入校验全部加 `MaxSize > 0 &&` 前缀，`AvailableSlots` 在无上限时返回 `unlimitedSlots`（`math.MaxInt32`）哨兵。旧的 256 默认是**量纲错误**：槽位量的是结构（消息条数），容量量的是体积（token），822 份实测样本下二者无稳定换算率（205 槽 → 36.7k…146.2k tokens，4.0x 跨度），且 slot 轴在约 36k tokens 即触发、**永远先于** token 轴，事故现场 47 次 compact 全部标 `slot_threshold`。`SpawnOpts.CtxSize` / `agent.yaml ctx_size` >0 时仍设上限，作运维逃生阀（但**不跨 resume 存活**——`Deserialize` 恒把 `MaxSize` 置 0 以防旧快照的 `max_size: 256` 复活上限，见 deferred-work）。`ErrContextFull` 的**原子准入**职责（assistant + 全部 tool_result 必须同时入列，否则 provider HTTP 400）逐字保留：无上限时该保证以更强形式满足，有上限时检查逻辑不变，故 `ErrContextFull` → `selfSuspend("context_full")` 整条路径**保持可达可测**。
+**Context** (`context/`): Per-process message history. `CtxAlloc` → `CtxWrite` → `BuildPrompt` cycle. 可增长消息切片；`MaxSize` 是**准入上限**（`CtxAlloc` 建的是 `make([]Message, 0)`，不是预分配定长数组）。⚠️ **Story 71.1 起 `MaxSize == 0 = 无上限，且是生产默认值**——`spawn.go` / `ipc/server_record.go` / 两条 resume 路径一律传 0，`CtxAlloc(size<=0)` 不再报错，四处准入校验全部加 `MaxSize > 0 &&` 前缀，`AvailableSlots` 在无上限时返回 `unlimitedSlots`（`math.MaxInt32`）哨兵。不要恢复槽位默认上限：槽位量的是消息条数，容量量的是 token，二者没有稳定换算率（实测跨度 4.0x），slot 轴会远早于 token 轴触发。`SpawnOpts.CtxSize` / `agent.yaml ctx_size` >0 时仍设上限，作运维逃生阀（但**不跨 resume 存活**——`Deserialize` 恒把 `MaxSize` 置 0 以防旧快照的 `max_size: 256` 复活上限，见 deferred-work）。`ErrContextFull` 的**原子准入**职责（assistant + 全部 tool_result 必须同时入列，否则 provider HTTP 400）逐字保留：无上限时该保证以更强形式满足，有上限时检查逻辑不变，故 `ErrContextFull` → `selfSuspend("context_full")` 整条路径**保持可达可测**。
 
-compact **只由 token 轴触发**（Story 71.1 AC3 废弃了 `autoCompactIfNeeded` 的 `slot_threshold` 与 `reclaimLeakedIfNeeded` 的 `slot_watermark` 两条 slot 轨道，连带删除全仓无写入点的 `SlotCompactThreshold` 三件套；`both` 随之消失）。`SlotUsed` 仍是真实历史长度并保留在 IPC wire / dashboard 中作观测，`SlotMax` / `SlotPercentage` 恒 0（消费端守卫本就存在，零改动）。
+compact **只由 token 轴触发**（Story 71.1 AC3）。`SlotUsed` 仍是真实历史长度并保留在 IPC wire / dashboard 中作观测，`SlotMax` / `SlotPercentage` 恒 0（消费端守卫本就存在，零改动）。
 
 **回收落点与最小释放量是同一算术的两面**（Story 71.2 AC1+AC2）：`landingPct = threshold / compactHysteresisRatio`（80/1.5 = 53.3%）→ `targetTokens = limit × landingPct/100` → `clearAtLeast = max(used − targetTokens, 0)`。`clearAtLeast` 同时是**准入下限**（达不到则一个字节都不改）与**回收目标**，即 cc-src 的 `trigger − keep` 形状（该字段本身是 Anthropic **服务端**参数，本地零消费，只借语义）。旧算术落点**恰为阈值线**（零下探），下一步追加 1 assistant + N tool_result 即重回越线——实测 310 次 fallback 中 164 次只释放 2 槽、49 次释放 0 槽，而每次重写都赔一整个 provider 缓存前缀。
 - `compactHysteresisRatio = 1.5`（`kernel/process.go`，紧邻 `proactiveReclaimWatermarkRatio`）**必须是比例而非减法**——`threshold − 26.7` 在运维把 threshold 配到 ≤26 时变负数，落点倒挂。
 - 🔴 **「回滞比」不是冷却状态机**：禁止引入任何冷却计时器 / `lastCompactStep` 进程字段。落点下探是回滞机制的**替代方案**，滞后性由结构提供（placeholder 37 字节 < `LeakedThreshold` 1000，重写过的条目永不再匹配谓词）。
 - **物理可达性**：post-compact 地板受 restore 预算硬约束（files ≤50k + skills ≤25k + **plan 无任何截断**），plan 极大时落点可能物理达不到。此时事件带 `landing_reached=false` **如实上报**，不得静默失败，也不得为凑数破坏轮边界。
-- **豁免仅一处**：`reclaimForResume` 不传下限——它的两个调用方在回收为空时 `finishProcess(ExitContextFull)` 杀进程，下限是一种拒绝，最后防线不能拒绝。其余全部调用点传值。
+- **豁免仅一处**：`reclaimForResume` 不传下限——它只由 `compactForContextFull`（`lastResort` 时）调用，回收为空时上层 `resumeFromContextFull` 会 `finishProcess(ExitContextFull)` 杀进程，下限是一种拒绝，最后防线不能拒绝。其余全部调用点传值。
 
 **`PruneOpts` 的两个下限判不同的量，不可互换**（Story 71.2 F4）：`MinTokens` 判 `CandidateTokens`（候选消息的**重量**），`ClearAtLeast` 判 `ReleasableTokens`（替换后**实际释放**量）。二者恒差 `11×Pruned + Σtok(ToolCallID)`（placeholder 37 字节 = 11 tokens），故传 `MinTokens: 5000` **不保证释放 5000**。两个零值都读作「无闸门」，且 `PruneOpts{}` ≡ 全零的逐字节等价性是 69.3/69.4 钉死的红线。
 
-**compact 前置闸门**（Story 71.2 AC3）：发 LLM 请求**之前**判可压缩量，低于 `minCompactionFractionPct`(5%) 则 NOOP 直接 return——**不是 error**（五个 `Compact()` 调用方对 error 处理各异，`autoCompactIfNeeded` 的处理恰是机械兜底，闸门返 error 会让 NOOP 触发它本要避免的回收），**不发事件**（NOOP 是早退不是尝试，每步发会淹没事件流）。分子 = `reclaimable − restore 预算`（compact 会把 files/skills/plan 原样放回，这部分不因压缩而消失）；🔴 分母取**可回收池** `max(usage.Used − sysPromptTokens, 0)` 而非总用量——system prompt 永不可回收，计入会把闸门抬到大 system prompt agent 的消息历史永远够不着的高度。🔴 **闸门 fail-open**：`reclaimable <= 0` 时**照常压缩**，因为该值是跨两个来源的减法（`usage.Used` 含 ctx 自己的 system prompt，`sysPromptTokens` 读 kernel 侧 `proc` 字段），二者不一致时差值归零，fail-closed 会**永久禁用该进程的 compact**——用不可恢复的溢出换一次可恢复的 30s 超时，不对等。闸门落在 kernel 侧 `autoCompactIfNeeded` 而**不在 `Compact()` 内**，故 manual IPC + 两条 resume 路径天然绕过（等价于 qwen 的 `force` 语义），且不会误伤 `context/compact_test.go` 那 18 个 2–4 条极短消息的固件。
+**compact 前置闸门**（Story 71.2 AC3）：发 LLM 请求**之前**判可压缩量，低于 `minCompactionFractionPct`(5%) 则 NOOP 直接 return——**不是 error**（各 `Compact()` 调用方对 error 处理各异，`autoCompactIfNeeded` 的处理恰是机械兜底，闸门返 error 会让 NOOP 触发它本要避免的回收），**不发事件**（NOOP 是早退不是尝试，每步发会淹没事件流）。分子 = `reclaimable − restore 预算`（compact 会把 files/skills/plan 原样放回，这部分不因压缩而消失）；🔴 分母取**可回收池** `max(usage.Used − sysPromptTokens, 0)` 而非总用量——system prompt 永不可回收，计入会把闸门抬到大 system prompt agent 的消息历史永远够不着的高度。🔴 **闸门 fail-open**：`reclaimable <= 0` 时**照常压缩**，因为该值是跨两个来源的减法（`usage.Used` 含 ctx 自己的 system prompt，`sysPromptTokens` 读 kernel 侧 `proc` 字段），二者不一致时差值归零，fail-closed 会**永久禁用该进程的 compact**——用不可恢复的溢出换一次可恢复的 30s 超时，不对等。闸门落在 kernel 侧 `autoCompactIfNeeded` 而**不在 `Compact()` 内**，故 manual IPC 与 `compactForContextFull`（上下文已满时的压缩，含 resume）天然绕过（等价于 qwen 的 `force` 语义），且不会误伤 `context/compact_test.go` 那 18 个 2–4 条极短消息的固件。
 
 **compact 请求体削减**（Story 71.2 AC4）：`context/compact.go` 在浅拷贝之后、append compactPrompt 之前，把 `Role == RoleTool` 的 `Content` 截到 `compactToolResultTokenLimit`(600 tokens)——摘要不需要工具输出全文。与 Story 69.4 就地擦除**正交分层**：69.4 改 `ctx.Messages[i].Content`（持久生效），本层只改**本次请求的副本**；已是 `DefaultPrunePlaceholder` 的条目直接跳过防双重截断（持久层优先，同 opencode）。🔴 **只削 `Content`**：该快照是浅拷贝，`ToolCalls` / `ReasoningBlocks` 是**共享 backing array 的切片头**，写它们会在 RUnlock 之后跨 goroutine 静默污染真实上下文（`context/context.go:644-645` 的 never-mutated 红线）。**剥离媒体不适用**（`Message.Content` 是扁平 string、driver 层同形、全仓 image/inline_data 零命中），刻意不写恒 no-op 的 strip 函数。
 
-**compact 超时派生**（Story 71.3）：compact 超时不再是独立硬编码 30s，而是由 driver 层超时**派生**：`compactTimeout = driverTimeout × compactTimeoutMultiplier`（倍数 = 4，codex `COMPACT_REQUEST_TIMEOUT_IDLE_MULTIPLIER` 同行依据 + idle→wall-clock 语义换算）。×4 的理由：compact 是单次 unary 请求，外层 `gocontext.WithTimeout` 覆盖**完整响应**而非事件间的一个 idle 周期（内层 `NewIdleTimer` 由 8 个 driver 共用，不动）。**四级优先**：`opts.CompactTimeout` > `agent.Manifest.CompactTimeout` > 派生值 > `DefaultCompactTimeout`（30s 地板）。前两级由自由函数 `applyCompactTimeout`（签名不变，AC6-① 红线）处理，派生由 kernel 方法 `resolveCompactTimeout`（`kernel/driver_timeout.go`）在字段仍为 0 时填。**driverTimeout 三级解析**（与 `context_window` 同源同形）：①项目级 `.rnix/providers.yaml` 的 `timeout_sec`（`lookupProjectDriverTimeoutSec`，照抄 `lookupProjectContextWindow` 形状）②全局 `SetDriverTimeoutFunc` 闭包（`cmd/rnix/main.go`，签名只取 provider——`TimeoutSec` 是实例级字段）③`llm.DefaultTimeout`（5min，driver 家族公共默认，直接引用不自定义常量）。🔴 **溢出防御**：`time.Duration × 4` 在极大 `timeout_sec` 时溢出为负 → `WithTimeout(ctx, 负)` 立即超时 = compact 永久不可用；Go 无 `saturating_mul`，须显式钳到 `llm.DefaultTimeout × 4`（20min），**不钳 MaxInt64**（292 年 ≡ 永不超时）。🔴 **`CompactTimeout == 0` 绝不等于禁用**（`effectiveCompactTimeout` 映射 0 → 地板）。**AC5 resume**：两条 resume路径在 `resolveContextBudget` 之后调 `resolveCompactTimeout` 重新派生；显式值经 `procInfoDisk.CompactTimeoutMs`（毫秒，omitempty）落盘 + 重放，**只落显式值**（派生值不落盘，providers.yaml 改了 `timeout_sec` 后 resume 用新值）。⚠️ **agtest 零保护**：Tier1 用 replay driver，**replay 完全无超时机制**（`factory.go` 不处理 `TimeoutSec`），派生基数恒为地板——验证全部落单测。
+**compact 超时派生**（Story 71.3）：compact 超时由 driver 层超时**派生**：`compactTimeout = driverTimeout × compactTimeoutMultiplier`（倍数 = 4，codex `COMPACT_REQUEST_TIMEOUT_IDLE_MULTIPLIER` 同行依据 + idle→wall-clock 语义换算）。×4 的理由：compact 是单次 unary 请求，外层 `gocontext.WithTimeout` 覆盖**完整响应**而非事件间的一个 idle 周期（内层 `NewIdleTimer` 由 8 个 driver 共用，不动）。**四级优先**：`opts.CompactTimeout` > `agent.Manifest.CompactTimeout` > 派生值 > `DefaultCompactTimeout`（30s 地板）。前两级由自由函数 `applyCompactTimeout`（签名不变，AC6-① 红线）处理，派生由 kernel 方法 `resolveCompactTimeout`（`kernel/driver_timeout.go`）在字段仍为 0 时填。**driverTimeout 三级解析**（与 `context_window` 同源同形）：①项目级 `.rnix/providers.yaml` 的 `timeout_sec`（`lookupProjectDriverTimeoutSec`，照抄 `lookupProjectContextWindow` 形状）②全局 `SetDriverTimeoutFunc` 闭包（`cmd/rnix/main.go`，签名只取 provider——`TimeoutSec` 是实例级字段）③`llm.DefaultTimeout`（5min，driver 家族公共默认，直接引用不自定义常量）。🔴 **溢出防御**：`time.Duration × 4` 在极大 `timeout_sec` 时溢出为负 → `WithTimeout(ctx, 负)` 立即超时 = compact 永久不可用；Go 无 `saturating_mul`，须显式钳到 `llm.DefaultTimeout × 4`（20min），**不钳 MaxInt64**（292 年 ≡ 永不超时）。🔴 **`CompactTimeout == 0` 绝不等于禁用**（`effectiveCompactTimeout` 映射 0 → 地板）。**AC5 resume**：两条 resume路径在 `resolveContextBudget` 之后调 `resolveCompactTimeout` 重新派生；显式值经 `procInfoDisk.CompactTimeoutMs`（毫秒，omitempty）落盘 + 重放，**只落显式值**（派生值不落盘，providers.yaml 改了 `timeout_sec` 后 resume 用新值）。⚠️ **agtest 零保护**：Tier1 用 replay driver，**replay 完全无超时机制**（`factory.go` 不处理 `TimeoutSec`），派生基数恒为地板——验证全部落单测。
 
-**compact 失败可观测与闩锁**（Story 71.4）：`autoCompactIfNeeded` 的失败不再静默累积（事故 308/342 次超时无人知晓），三件事：
-- **started/completed 配对**（AC1）：前置闸门（71.2 AC3）**之后**、`ctxMgr.Compact()` 之前 emit 一条 `phase: "started"` 的 Compact 事件，与既有三条 completed emit（失败/成功/precompact，字段逐字保留只追加）按 `step` 关联。started 只在 `autoCompactIfNeeded` 发（reclaimLeakedIfNeeded 发 `CtxReclaim`、手动 IPC、两条 resume 路径不发）；闸门 NOOP 早退不发（否则每步一个孤儿 started）。🔴 既有 completed emit **不得删改字段**（`compact_error`/`pre_tokens`/`post_tokens`/`landing_reached` 被 71.2 测试与卷宗脚本消费）。
-- **失败分类 `failure_kind`**（AC2）：失败事件追加 `failure_kind` ∈ `"timeout"`/`"cancelled"`/`"other"`（三类互斥穷尽），成功事件不加。🔴 **分类在错误产生点打哨兵，不在消费点猜**：`BuildCompactLLMCall` 的超时分支历史上**不带 `%w`**（`DeadlineExceeded` 不在 Unwrap 链上），消费点 `errors.Is(err, gocontext.DeadlineExceeded)` 会把 90% 超时静默归入 `other`——正是本 story 要修的归因失真。修法：`ErrCompactTimeout`/`ErrCompactCancelled` 哨兵 + `classifyCompactFailure(err)` 读 `errors.Is` 哨兵；cancelled 分支用多 `%w`（Go 1.20+）同时保留 `compactCtx.Err()` 在原 Unwrap 链。错误消息文案逐字保留（`compact_test.go` 断言含 `"timed out"`/`"100ms"`）。🔴 **排障提示**：`setupFallbackKernel` 注入的 `errors.New("compact: LLM call timed out after 30s")` 是**假超时**——不经 `BuildCompactLLMCall`、不带哨兵，`failure_kind` 恒为 `"other"`（这是**正确**的）；测真超时必须用 `slowMockLLMFactory`（Write 中真阻塞触发 `compactCtx` 死线）。
-- **qwen 式一次闩锁**（AC3）：自动 compact 失败一次即置 `proc.CompactLatched`（`kernel/process.go`，`proc.mu` 保护），`autoCompactIfNeeded` 紧跟 `CompactionDisabled` 之后短路 `return`（不是 error/不是 selfSuspend/不是 finishProcess——AC5 best-effort 契约逐字保留）。**仅自动路径置位**（手动/resume 失败不置位）；清除点在成功分支 + kernel 导出方法 `ClearCompactLatch`（`ipc/server_observe.go` 手动 compact 成功后调用——手动成功证明「压缩现在能 work」，继续锁着是把逃生阀焊死）。🔴 **手动路径绕过是结构自带的**：`handleCompact`/两条 resume 路径直接调 `ctxMgr.Compact()`，根本不经过 `autoCompactIfNeeded`，故**不给 `Compact()` 加 `force` 参数**（与 71.2 前置闸门落点同构同理由）。🔴 **闩锁不跨 resume 存活**：`CompactLatched` 上 `vfs.ProcInfo` + IPC wire（`ProcInfoWire.compact_latched`，omitempty）但**不上 `procInfoDisk`**——resume 会重新派生 compact 超时（71.3 AC5），失败成因可能已变，带旧闩锁进新配置是把一次失败判成永久结论。
+**compact 失败可观测与闩锁**（Story 71.4）：`autoCompactIfNeeded` 的每次失败都必须可见，三件事：
+- **started/completed 配对**（AC1）：前置闸门（71.2 AC3）**之后**、`ctxMgr.Compact()` 之前 emit 一条 `phase: "started"` 的 Compact 事件，与既有三条 completed emit（失败/成功/precompact，字段逐字保留只追加）按 `step` 关联。started 只在 `autoCompactIfNeeded` 发（reclaimLeakedIfNeeded 发 `CtxReclaim`、手动 IPC、`compactForContextFull` 不发）；闸门 NOOP 早退不发（否则每步一个孤儿 started）。🔴 既有 completed emit **不得删改字段**（`compact_error`/`pre_tokens`/`post_tokens`/`landing_reached` 被 71.2 测试与卷宗脚本消费）。
+- **失败分类 `failure_kind`**（AC2）：失败事件追加 `failure_kind` ∈ `"timeout"`/`"cancelled"`/`"other"`（三类互斥穷尽），成功事件不加。被截断、拒答或为空的摘要由 `checkCompactResponse` 判为失败（归 `"other"`），不得用来替换历史。🔴 **分类在错误产生点打哨兵，不在消费点猜**：`BuildCompactLLMCall` 的超时分支历史上**不带 `%w`**（`DeadlineExceeded` 不在 Unwrap 链上），消费点 `errors.Is(err, gocontext.DeadlineExceeded)` 会把 90% 超时静默归入 `other`——正是本 story 要修的归因失真。修法：`ErrCompactTimeout`/`ErrCompactCancelled` 哨兵 + `classifyCompactFailure(err)` 读 `errors.Is` 哨兵；cancelled 分支用多 `%w`（Go 1.20+）同时保留 `compactCtx.Err()` 在原 Unwrap 链。错误消息文案逐字保留（`compact_test.go` 断言含 `"timed out"`/`"100ms"`）。🔴 **排障提示**：`setupFallbackKernel` 注入的 `errors.New("compact: LLM call timed out after 30s")` 是**假超时**——不经 `BuildCompactLLMCall`、不带哨兵，`failure_kind` 恒为 `"other"`（这是**正确**的）；测真超时必须用 `slowMockLLMFactory`（Write 中真阻塞触发 `compactCtx` 死线）。
+- **qwen 式一次闩锁**（AC3）：自动 compact 失败一次即置 `proc.CompactLatched`（`kernel/process.go`，`proc.mu` 保护），`autoCompactIfNeeded` 紧跟 `CompactionDisabled` 之后短路 `return`（不是 error/不是 selfSuspend/不是 finishProcess——AC5 best-effort 契约逐字保留）。**仅自动路径置位**（手动/`compactForContextFull` 失败不置位；但运行中的 context_full 压缩会先看闩锁，已置位就直接挂起）；清除点在成功分支 + kernel 导出方法 `ClearCompactLatch`（`ipc/server_observe.go` 手动 compact 成功后调用——手动成功证明「压缩现在能 work」，继续锁着是把逃生阀焊死）。🔴 **手动路径绕过是结构自带的**：`handleCompact`/`compactForContextFull` 直接调 `ctxMgr.Compact()`，根本不经过 `autoCompactIfNeeded`，故**不给 `Compact()` 加 `force` 参数**（与 71.2 前置闸门落点同构同理由）。🔴 **闩锁不跨 resume 存活**：`CompactLatched` 上 `vfs.ProcInfo` + IPC wire（`ProcInfoWire.compact_latched`，omitempty）但**不上 `procInfoDisk`**——resume 会重新派生 compact 超时（71.3 AC5），失败成因可能已变，带旧闩锁进新配置是把一次失败判成永久结论。
 - **强制可观测三通道**（AC4，验收条件非建议）：闩锁置位同时 ①emit 独立 `CompactLatch` 事件（`step` + `failure_kind`，幂等只发一次）②`CompactLatched` 上 wire 进程级可见（`rnix ps`/IPC 消费者可读）③`log.Printf("[kernel] pid=%d step=%d compact latch set: ...")`。🔴 **不写 `proc.SuspendReason`**：`kernel/invariant.go:48-52` 禁止 `Running` 携带非空 SuspendReason（Story 44.5 AC6，`atdd_44_5_invariant_test.go:236` 守着），`TestATDD_71_4_AC4_InvariantHoldsWhenLatched` 是永久护栏。qwen 的闩锁是零信号的 private bool（telemetry 在闩锁之后根本到不了）——rnix 主动偏离参考实现。dashboard 渲染不在本 story 范围（上 wire 即满足可见性）。
 
 
-**backpressure 提示词注入挂 token 轴**（Story 71.1 AC2）：`kernel/sections.go` 的 `backpressure` section 分子取 `proc.LastInputTokens`（provider 上报的真实 prompt tokens，provenance 最高），分母取 `proc.effectiveContextTokenLimit()`——与 `applyCtxTokenLimit` **同源**，闸门同为 `ContextWindow > 0 && ContextBudget > 0`，否则回落 `DefaultTokenLimit`(200k)。🔴 该 ComputeFn **绝不能调 `ctxMgr.TokenUsage()`**：`TokenUsage` 内部调 `sections.Build()`，`Build()` 又调该 ComputeFn → 无限递归 stack overflow；方案全取 kernel 侧 `proc` 字段正是为了不碰 ctx 锁、零重入（`GetLastInputTokens` 仍取 `proc.mu`——`LastInputTokens` 在 `reason.go` 每步于 `proc.mu` 下写，该锁必要且与 ctx 锁无关）。`backpressureTier` / `backpressureText` 的签名与文案逐字未变（69.1 的两条约束——tier 内 byte-identical、qualitative never quantitative——天然保住）。附带收益：slot 轴在 36k tokens 即报警，故 backpressure 此前**一直在误报**。
+**backpressure 提示词注入挂 token 轴**（Story 71.1 AC2）：`kernel/sections.go` 的 `backpressure` section 分子取 `proc.LastInputTokens`（provider 上报的真实 prompt tokens，经 `promptTokens()` 归一：Anthropic 加回缓存读写 token；CLI provider 恒 0，故不注入），分母取 `proc.effectiveContextTokenLimit()`——与 `applyCtxTokenLimit` **同源**，闸门同为 `ContextWindow > 0 && ContextBudget > 0`，否则回落 `DefaultTokenLimit`(200k)。🔴 该 ComputeFn **绝不能调 `ctxMgr.TokenUsage()`**：`TokenUsage` 内部调 `sections.Build()`，`Build()` 又调该 ComputeFn → 无限递归 stack overflow；方案全取 kernel 侧 `proc` 字段正是为了不碰 ctx 锁、零重入（`GetLastInputTokens` 仍取 `proc.mu`——`LastInputTokens` 在 `reason.go` 每步于 `proc.mu` 下写，该锁必要且与 ctx 锁无关）。`backpressureTier` / `backpressureText` 的签名与文案逐字未变（69.1 的两条约束——tier 内 byte-identical、qualitative never quantitative——天然保住）。
 
 ⚠️ **排障须知**（Story 69.4）：上下文中冷区的 tool result 正文可能被**主动就地擦除**为占位标记 `context.DefaultPrunePlaceholder`（"[tool output cleared to free context]"），消息条目本身与 Role/ToolCallID 逐字保留。这**只影响后续请求体**——`steps.jsonl` / `raw.jsonl` 是每步独立的写盘快照（写入时即定），历史正文不受影响，故排障时查这两处而非当前上下文。
 
-**token 轴刻度来源**（Story 69.2 接线 + Story 71.1 补项目级来源，配置语义的唯一路径）：`providers.yaml` 的 `providers[].models[<model>].context_window` → **两个来源，项目级优先**：①项目级 `.rnix/providers.yaml` 经 `ipc/server_spawn.go` 的 `DeepMergeYAML` → `ProjectConfig.Providers` → `lookupProjectContextWindow`（`kernel/ctx_token_limit.go`）②全局 `~/.config/rnix/providers.yaml` → `SetContextWindowFunc` 闭包（`cmd/rnix/main.go`）→ `k.contextWindowFunc` → `proc.ContextWindow` → `*9/10` → `proc.ContextBudget`（clamp 到 window）→ `ctx.TokenLimit`（`kernel/ctx_token_limit.go` 的 `applyCtxTokenLimit`，覆盖 spawn / checkpoint resume / disk resume 三条路径）→ `TokenUsage().Limit` → compact 的 token 阈值分母。取 `ContextBudget`（9/10）而非裸 window 是为与四处既有观测分母统一（`debug/ctx_profile.go` 的 `usagePct`、`ipc/server_process.go`、`cmd/rnix/top.go`）。未配 `context_window` 时 `ctx.TokenLimit` 保持 0 并回落 `DefaultTokenLimit`（200k）。
+**token 轴刻度来源**（Story 69.2 接线 + Story 71.1 补项目级来源，配置语义的唯一路径）：`providers.yaml` 的 `providers[].models[<model>].context_window` → **两个来源，项目级优先**：①项目级 `.rnix/providers.yaml` 经 `ipc/server_spawn.go` 的 `DeepMergeYAML` → `ProjectConfig.Providers` → `lookupProjectContextWindow`（`kernel/ctx_token_limit.go`）②全局 `~/.config/rnix/providers.yaml` → `SetContextWindowFunc` 闭包（`cmd/rnix/main.go`）→ `k.contextWindowFunc` → `proc.ContextWindow` → `*9/10` → `proc.ContextBudget`（clamp 到 window）→ `ctx.TokenLimit`（`kernel/ctx_token_limit.go` 的 `applyCtxTokenLimit`，覆盖 spawn 与磁盘恢复共用的 rehydrate）→ `TokenUsage().Limit` → compact 的 token 阈值分母。取 `ContextBudget`（9/10）而非裸 window 是为与四处既有观测分母统一（`debug/ctx_profile.go` 的 `usagePct`、`ipc/server_process.go`、`cmd/rnix/top.go`）。未配 `context_window` 时 `ctx.TokenLimit` 保持 0 并回落 `DefaultTokenLimit`（200k）。
 
 ⚠️ 来源①是 Story 71.1 补的（R5）：`SetContextWindowFunc` 的唯一生产注入点按值捕获 daemon **启动期的全局快照**，项目级配置合并后只流向 `ProjectConfig.Providers` / driver factories / status cache 三处，无任何一条边回到 `contextWindowFunc`——于是"只在项目级声明"的 provider 刻度恒为 0（69.2 的接线完好，喂进去的数却是 0）。**写该链路的测试务必走 `SpawnOpts.ProjectConfig` 真实路径**：用 `SetContextWindowFunc` 打桩会天然绕过这个真实来源，缺陷在桩下完全不可见。
 
-⚠️ **`proc.ContextBudget` 是语义重载字段**：除了由 window 派生，它同时是 `agent.yaml` 的 `context_budget` / `init.yaml` / `SpawnOpts` / supervisor `ChildSpec` 设的**单步 InputTokens 勒绳**（`reason.go` 用它判断单步越限即挂起，manifest 里 4096 这类小值很常见）。故 `applyCtxTokenLimit` 的闸门是 `ContextWindow > 0` 而非「budget 非零」——把勒绳当容量刻度会让进程每步都越 80% 阈值并被 compact。
+⚠️ **`proc.ContextBudget` 是语义重载字段**：除了由 window 派生，它同时是 `agent.yaml` 的 `context_budget` / `init.yaml` / `SpawnOpts` / supervisor `ChildSpec` 设的**单步 prompt 大小勒绳**（`reason.go` 用 `promptTokens()` 与它比较：还要继续调工具的步骤越限时先压缩一次，仍越限才以 `context_full` 挂起；最终答案越限只告警、照常完成；CLI provider 不参与比较。manifest 里 4096 这类小值很常见）。故 `applyCtxTokenLimit` 的闸门是 `ContextWindow > 0` 而非「budget 非零」——把勒绳当容量刻度会让进程每步都越 80% 阈值并被 compact。
 
 **token 统计口径**：`EstimateMessageTokens`（`context/tokenizer.go`）是**唯一**的 per-message 口径，`TokenUsage` / `estimateMessagesTokens` / `Compact` 的 `postTokens` 三处共用，`GetContextInfo`（gdb `inspect context`）亦按角色循环调它——与 `TokenUsage` 对同一 `effectiveTokenLimit()` 分母保持分子一致（69-2 Review P1，此前 Content-only 分子使 gdb 百分比偏低 4-8 倍）。计入 `Content` + `Reasoning` + `ToolCalls[].ID`/`.Name` + `json.Marshal(ToolCalls[].Input)` + 消息级 `ToolCallID` + `ReasoningBlocks[].Type`/`.Thinking`/`.Data`；刻意不计 `Signature` / `ThoughtSignature`（不透明凭据，非模型可见文本）。`EstimateTokens` 的 3.5 / 1.5 比率不得改、不得加补偿系数。`debug/ctx_profile.go` 的 `TotalTokens` 仍是 Content-only 口径（其 `CtxMessage` schema 只有 Role/Content/ToolCallID），故**低于** `TokenUsage().Used`，属已知残差。
 
@@ -136,7 +136,8 @@ NDJSON over Unix socket. Request: `{"method": "spawn|kill|list_procs|...", "payl
 - Agents: `lib/agents/{name}/agent.yaml` (manifest with model, skills, MCP) + `instructions.md` (system prompt)
 - Skills: `lib/skills/{name}/SKILL.md` (YAML frontmatter with allowed_tools + markdown body)
 - System prompt = agent instructions + concatenated skill bodies
-- `AllowedDevices` = union of all skill `allowed_tools`
+- `AllowedDevices` = union of all skill `allowed_tools`, intersected with the parent's limits. If tools are declared but none is recognised, spawn fails (an empty whitelist means unrestricted)
+- The default agent (`stem`) picks skills by keyword: at most 3, 40 KB of bodies in total (`kernel/stem_terms.go`). These picks never restrict its tools; only the parent's limits apply
 
 ### Configuration Files
 
@@ -158,12 +159,12 @@ Two-tier configuration: global (`~/.config/rnix/`) + project (`.rnix/`). Run `rn
 - Environment: `RNIX_ASCII=1` forces ASCII mode (disables Unicode glyphs in UI)
 - Environment: `RNIX_ENV` selects .env file set (default: `development`); CLI passes to daemon via IPC
 - Environment: `RNIX_FEATURE_PROFILE` overrides the feature profile — **read once at daemon startup**（daemon 进程内 `os.Getenv`）；对已运行的 daemon 无效（CLI 侧检测到不匹配会打 stderr 警告），需 `rnix daemon stop` 后重跑生效；CLI 自启动 daemon 时因 env 继承而生效
-- Project `.env` files: loaded per-spawn from project root (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`); API keys resolved via env snapshot, not `os.Getenv`
+- Project `.env` files: loaded per-spawn from project root (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`); API keys resolved via env snapshot, not `os.Getenv`; a configured but unset `api_key_env` fails locally with an auth error, and third-party `base_url`s never get the SDKs' own `OPENAI_*` / `ANTHROPIC_*` defaults
 
 ### Prompt Design Convention (Architecture Decision 33)
 
 All prompt text (system prompts, VFS device descriptions, Action Protocol, compact prompts) follows the "Claude Code Baseline" principle:
-- Reference Claude Code source files in `cc-src/src/` for established prompt patterns
+- Reference the extracted Claude Code prompts in `.meta/claudecode/claude-code-system-prompts/system-prompts/` (local, gitignored) for established prompt patterns
 - Apply concept mapping (Tool → VFS Device, Session → Process, etc.)
 - Do NOT rewrite validated behavioral guidelines — adapt minimally
 - New Rnix-specific content (signals, supervisor, intent) follows CC writing style
@@ -180,7 +181,7 @@ VFS device registration must declare full ToolDef metadata:
 
 Claude CLI driver (`/dev/llm/claude`) uses capability probing to adapt to different CLI versions:
 
-- **Capability probe**: `claude -p --help` with 5s timeout; scans stdout for `--include-partial-messages`, `--add-dir`, `--permission-mode`
+- **Capability probe**: `claude -p --help` with 5s timeout; scans stdout for `--include-partial-messages`, `--add-dir`, `--permission-mode`. Only successful probes and path lookups are cached; failures are retried, so do not go back to `sync.Once`
 - **Default permission**: `bypassPermissions` (daemon-managed, no-TTY agent loop)
 - **Fallback binaries**: `claude` → `openclaude` (configurable via `WithFallbackBins`)
 - **Extended search paths**: `~/.local/bin`, nvm latest, `~/.bun/bin`
@@ -215,7 +216,7 @@ providers:
 - **Non-codex providers**: `sandbox_mode` is ignored with a warning; do not map it to Claude `permission_mode`
 - **Escape hatch**: prefer `sandbox_mode` for normal use. `extra_args` remains a raw Codex escape hatch, but `--yolo` / `--dangerously-bypass-approvals-and-sandbox` can conflict with `--sandbox`; for worktrees that need no sandbox, use `sandbox_mode: danger-full-access` instead of `extra_args: [--yolo]`
 
-The Epic 62 production failure had two causes: `--yolo` conflicted with the old hardcoded `--full-auto`, and `--full-auto` forced Codex into `workspace-write` where Linux bubblewrap fail-closed on protected metadata symlinks such as `.agents` in worktrees. The config channel exists so operators can select the right sandbox strength explicitly.
+In worktrees whose protected metadata paths (such as `.agents`) are symlinks, Linux bubblewrap fails closed under `workspace-write`; set `sandbox_mode: danger-full-access` there.
 
 ### HTTP 驱动的 SDK 约定 (Story 79.4)
 
@@ -247,7 +248,7 @@ anthropic（`anthropic-sdk-go` v1.84）和 openai（`openai-go/v3` v3.111）两�
 
 ### Claude 思考块前缀绑定防护 (Story 79.3)
 
-Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。79.3 负责报错后的被动恢复（下列各条），79.7 负责内核自己改写前缀时的主动处理（见本节末尾）：
+Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet 5.6 / Opus·Sonnet·Haiku 5.5）的思考块 `signature` 绑定了产出时的前缀，即 `system`、`tools` 加上之前的全部消息。rnix 的 compact、69.4 擦除、system prompt 的动态 section、specialize 改工具列表都会改写前缀。之后 Fable 5.2 和 Opus·Sonnet 5.6 一定返回 400 `The block is bound to a different conversation`；5.5 系列则可能 400，也可能**静默**地把失效推理喂给模型。79.3 负责报错后的被动恢复（下列各条），79.7 负责内核自己改写前缀时的主动处理（见本节末尾）：
 
 - **闩锁**：anthropic 驱动把这个 400 识别为 `ErrThinkingBindingMismatch`，只匹配上面那一句（官方要求，其余措辞会变），并且排在 context/token 子串判断之前。
   - 内核收到后置 `proc.ThinkingBindingDrop`（`kernel/thinking_binding.go`），从此每个请求都带 `LLMRequest.ThinkingBinding = "drop_block"`，然后重发一次。这次重发**不占用**瞬时重试和限流重试的预算。
@@ -269,7 +270,7 @@ Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `si
 - **检测**：`kernel/prefix_rewrite.go` 在 reasonStep 组装请求时记录指纹，包括 system、tools 和每条消息的哈希。只要本次请求不是「上次请求 + 追加」，就判定为改写。
   - 指纹从第一个请求就开始记录。
   - 只有历史里存在**带签名的 Anthropic 思考块**（签名非空的 `thinking`，或 `redacted_thinking`）时才会置标志。
-  - 进程实例的第一个请求如果历史里已经有签名块（resume / fork），一律视为改写。resume 会重建 system prompt，内存里的基线也没了，所以 `PrefixRewritten` **不落盘**，三条 resume 路径自动覆盖。
+  - 进程实例的第一个请求如果历史里已经有签名块（resume / fork），一律视为改写：内存里的基线没了，无从比较，只能按最坏情况处理。所以 `PrefixRewritten` **不落盘**，各恢复路径自动覆盖。
 - 🔴 **不复用 79.3 闩锁**：置的是另一个标志 `proc.PrefixRewritten`，发的是另一个值 `ThinkingBinding = "prefix_rewritten"`。79.3 闩锁只用于 API 真正报出 mismatch 的情况，因为它在非 adaptive 模式下会全剥思考块，主动置位会让从不 mismatch 的配置（`thinking_budget`、`omit`）白白丢失思考。
 - 🔴 **由驱动决定是否生效**：anthropic 驱动只在 ①端点支持 binding 控制（未配 base_url 且 `ANTHROPIC_BASE_URL` 也为空，或 host 是 `api.anthropic.com`，或显式配了 `thinking_binding: error`）**且** ②解析后的思考模式是 `adaptive` 时，才把它变成 beta 头加 `drop_block`。其他情况请求**逐字节不变**：
   - 不全剥；
@@ -281,18 +282,18 @@ Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet·Haiku 5.5）的思考块 `si
   - compact 请求不带 `ReasoningEffort`，所以只认 **provider 级**配置（providers.yaml 的 effort / thinking_mode）。
   - effort 和 thinking_mode 都不配是 rnix 的默认配置，此时 Claude 5.x 默认会思考，但主动路径**什么都不做**，只剩 79.3 被动兜底。
   - 不改的理由：给 compact 发 effort 会改变它的耗时，有触发 71.4 闩锁的风险；把「未设置」当 adaptive，前提是当前模型就是产出这些块的模型，内核证明不了。
-- **可观测**：`ThinkingBinding` 事件，`action: prefix_rewritten`，`kind` 取 `system`、`tools`、`messages` 或 `resume`。⚠️ 这个事件只表示**内核检测到了改写**，不表示 `drop_block` 已经发出，发不发由驱动按上面的门控决定。指纹也覆盖 VFS 层并入 SystemPrompt 的 skill 正文。resume 确实会改写前缀：假服务器在 resume 后收到了失效块；**真实 API 已证实**（2026-12-16，Sonnet 5.5，effort high）：resume 后首个请求带 beta 头与 `drop_block`，API 返回 `input_transformations: [{type: thinking_dropped, reason: prefix_binding_mismatch}]`，无 400。
+- **可观测**：`ThinkingBinding` 事件，`action: prefix_rewritten`，`kind` 取 `system`、`tools`、`messages` 或 `resume`。⚠️ 这个事件只表示**内核检测到了改写**，不表示 `drop_block` 已经发出，发不发由驱动按上面的门控决定。指纹也覆盖 VFS 层并入 SystemPrompt 的 skill 正文。`kind: resume` 只表示没有基线：现在 resume 会逐字节沿用原 system prompt，前缀通常不变，只有 `process-meta.json` 缺失、需要重新合成提示词等情况才会真的改写。下面的真实 API 记录早于这项修复，当时 resume 会重建提示词（2026-12-16，Sonnet 5.5，effort high）：resume 后首个请求带 beta 头与 `drop_block`，API 返回 `input_transformations: [{type: thinking_dropped, reason: prefix_binding_mismatch}]`，无 400。
 - **测试裁判**：`kernel/atdd_79_7_prefix_rewrite_test.go` 的假服务器**按线上字节自行执行绑定校验**（哈希前去掉 `cache_control`，因为断点每步都会移动），不拿内核指纹验证内核指纹。
 - **未核实**：「`drop_block` 只丢弃失配的块、匹配的块保留」没有找到官方逐字说明，是根据 `input_transformations` 逐块上报推断的。
 - **不做「只追加」改造**：backpressure / loaded_skills 移出 system、工具变更改走 system 消息（官方推荐做法）、恢复 `role:system` 消息，都已登记 deferred-work。
 
 ### 工具 Input/Result 权威回填与 flush 时序 (Story 40-4 / 62-5)
 
-CLI driver（`/dev/llm/claude`、qwen 等）的工具调用 Input 经 **assistant 块权威回填 + flush 时序修正**，Result 经 **user(tool_result) 精确回填**，不再受 `--include-partial-messages` 下的交错时序影响：
+CLI driver（`/dev/llm/claude`、qwen 等）的工具 Input 以 **assistant 块**为准，Result 以 **user(tool_result)** 为准。claude CLI 会把上一轮 `user`(tool_result) 与下一轮工具的 partial input deltas 交错输出，所以 `kernel/observe.go::setupDriverStreamHandler` 遵守以下规则：
 
-- **根因**：claude CLI 把上一轮 `user`(tool_result) 与下一轮工具的 partial input deltas 交错输出。`kernel/observe.go::setupDriverStreamHandler` 旧逻辑在 `user` 事件无条件 `flushPendingTool()`，把刚 `started`、只累积首分片的下一轮工具提前截断 flush（全局 4834 工具步骤中 51 空 + 192 截断）。
-- **修复**：①assistant tool_use 三种 content 形态（`[]map[string]any` / `[]any` / `map[string]any`）均读 `block["input"]`，按 `call_id` 存为权威 input；②assistant 只记录权威 input，不立即 flush；③`user` 事件只在 tool_result 的 `tool_use_id` 命中 pending `call_id` 时回填 result 并 flush，避免误 flush 正在收 input 的下一轮工具；④done backstop 仍负责终端工具兜底，result 允许为空。
-- **可观测取舍**：claude/qwen 的 steps.jsonl 写盘时机从 assistant 后移到 user(tool_result) 或 done；步骤序号仍按 started 顺序，实时视图出现会略晚，但 ToolInput/ToolResult 完整性优先。
+- assistant tool_use 三种 content 形态（`[]map[string]any` / `[]any` / `map[string]any`）均读 `block["input"]`，按 `call_id` 存为权威 input；此时只记录，不 flush。
+- `user` 事件只在 tool_result 的 `tool_use_id` 命中 pending `call_id` 时回填 result 并 flush，避免误 flush 正在收 input 的下一轮工具。done backstop 负责终端工具兜底，result 允许为空。
+- **可观测取舍**：claude/qwen 的 steps.jsonl 在 user(tool_result) 或 done 时写盘；步骤序号仍按 started 顺序，实时视图出现会略晚，但 ToolInput/ToolResult 完整性优先。
 - **driver 兼容**：codex/cursor 工具仍由各自的 `completed` 事件 flush，不受影响（它们不 emit 携带 tool_use block 的 assistant 事件）。渲染层（`internal/dashboard/timeline/render.go`）零改动——`detail.ToolInput` 完整即自动正确。
 
 ### Timeline Fold & Navigation (Story 41-3)
@@ -316,7 +317,7 @@ CLI driver（`/dev/llm/claude`、qwen 等）的工具调用 Input 经 **assistan
 - **冻结快照**：eager 闭包捕获（仿 `agent_instructions`，强于 `memory` 的 lazy ComputeFn）——spawn 时读盘一次、`Invalidate`（specialize 重建 prompt）也不重读，保护 LLM prompt cache 命中率（同 35-2 教训）。注入正文经 `Build()` → `proc.FinalSystemPrompt` → `process-meta.json` 的 `system_prompt` 字段可见。
 - **排他只认 `AGENTS.md`**：硬编码文件名，**绝不**回退读本仓库根写给 Claude Code 的 `CLAUDE.md`（避免内容错位 + 文件双主人 + 文件名冒名三重冲突，见 `SPEC-agents-md-injection` Non-goal）。
 - **降级 + 截断**：`ProjectConfig==nil`/文件缺失/读失败 → 空段（显式 `os.ReadFile` error 处理，不靠 `Build()` 的 panic recovery）；超 `config.MaxAgentsMDBytes`（64 KiB，仿 Story 48.6 `max_output_bytes`）→ UTF-8 边界安全截断 + 尾标记 + `log.Printf` 警告，进程不 crash。
-- **默认开 + 可禁用**：`agent.yaml` 的 `project_doc: false`（manifest `ProjectDoc *bool`，nil=开，仿 `planning`）禁用，传导至 `proc.ProjectDocInjection`（`NewProcess` 默认 true）。无 agent 的直接 spawn 默认开。⚠️ 当前架构进程工作目录==项目根（`ProjectConfig` 无独立 cwd 字段，`spawn.go SetWorkDir(PID, ProjectDir)`），真实 spawn 只命中根级；nearest-wins 语义由单元测试喂深 startDir 验证。
+- **默认开 + 可禁用**：`agent.yaml` 的 `project_doc: false`（manifest `ProjectDoc *bool`，nil=开，仿 `planning`）禁用，传导至 `proc.ProjectDocInjection`（`NewProcess` 默认 true）。无 agent 的直接 spawn 默认开。⚠️ 当前架构进程工作目录==`ProjectConfig.ProjectDir`（无独立 cwd 字段，`spawn.go SetWorkDir(PID, ProjectDir)`）：项目内是项目根，项目外是执行命令的目录，真实 spawn 只命中这一级；nearest-wins 语义由单元测试喂深 startDir 验证。
 
 ## BMAD Workflow
 
@@ -324,16 +325,16 @@ Story artifacts live in `_bmad-output/implementation-artifacts/`. Sprint status 
 
 ## Known Test Issues
 
-- `TestRunTop_NoDaemon` fails in environments without `/dev/tty` (CI/containers)
-- `TestClaudeCliDriver_Call_DefaultArgs` may fail if default model constant changes
-- `TestATDD_42_2_INT_003_E2E_CrashRecovery`（ipc）原低频 flaky 已修复：resume 后 mock LLM 返回 `complete` 会使进程秒退→reap 移出 procTable，与随后的 `ListResumable` 形成时序竞态（`ListResumable` 只过滤 Running 状态，符合 Epic 42 "Dead 可重新 resume" 哲学）。修复方式：给共享 mock（`atdd_42_1_resume_ipc_test.go` 的 `mockLLMFile.parkOnRead`）加握手 gate，让 resumed 进程在首次 LLM Read 处停住（已 past `proc.Start()` → Running），E2E 测试等 `reached` 信号后再断言、断言完 `close(release)` 放行，消除竞态。
+- resume 后要断言进程仍存活或查 `ListResumable` 的测试：mock LLM 若立即返回 `complete`，进程会秒退并被 reap，产生竞态。用共享 mock 的 `mockLLMFile.parkOnRead`（`ipc/atdd_42_1_resume_ipc_test.go`）让进程停在首次 LLM Read，收到 `reached` 后再断言，断言完 `close(release)` 放行。
 
 ## Driver Token Semantics (Cache Hit Rate)
 
 The `input_tokens` field has driver-dependent semantics:
 - **DeepSeek / OpenAI**: prompt_tokens INCLUDES cached_tokens; hit rate = cached / input
 - **Anthropic** (native API): input_tokens EXCLUDES CacheReadInputTokens; hit rate = cached / (input + cached)
-- **CLI drivers** (claude-cli / cursor-cli / codex-cli): use OpenAI fallback semantics
+- **CLI drivers** (claude-cli / cursor-cli / codex-cli): use OpenAI fallback semantics; the value is the sum over a whole CLI session, not the size of one prompt
+
+To compare with context limits use `promptTokens()` (`kernel/reason.go`), never raw `input_tokens`: it adds cached tokens back for Anthropic and returns 0 for CLI drivers.
 
 See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branching.
 
@@ -353,7 +354,7 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 |--------|------|----------|----------|------|
 | `openai` | API 参数 | `ChatCompletionNewParams.ReasoningEffort` | none/minimal/low/medium/high/**xhigh**/max（小写） | 空=省略字段；⚠️ GPT-5.4+ 在 Chat Completions 上 effort≠none 时不能调工具，直连 OpenAI 新模型请用 `openai-responses` |
 | `openai-responses` | API 参数 | `ResponseNewParams.Reasoning.Effort` | 同 openai | **Story 79.5a**：Responses API；`reasoning_summary` 默认 `auto`（不设则推理完全不可见），保留值 `off` 表示不发；支持工具与推理项跨轮回传（79.5b） |
-| `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/xhigh/max（小写） | **Story 79.1**：effort 与 thinking 类型独立；`thinking_mode`（透传到 `thinking.type`）留空时按三级推导：设了 effort → `adaptive`、设了 budget → `enabled`、都没设 → 不发；唯一保留值 `omit` 不透传，表示不发 thinking 字段，用于恢复「只发 effort」的旧请求形态；`thinking_display` 默认 `summarized`；`thinking_budget` 仅用于 extended thinking（Claude 4.5；4.7+ 返回 400；DeepSeek `/anthropic` 忽略）；开思考且未配 `max_tokens` 时默认 32000（流式）/ 16000（call） |
+| `anthropic` | API 参数 | `MessageNewParams.OutputConfig.Effort`（stable 非 beta） | low/medium/high/xhigh/max（小写） | **Story 79.1**：effort 与 thinking 类型独立；`thinking_mode`（透传到 `thinking.type`）留空时按三级推导：设了 effort → `adaptive`、设了 budget → `enabled`、都没设 → 不发；唯一保留值 `omit` 不透传，表示不发 thinking 字段，用于恢复「只发 effort」的旧请求形态；`thinking_display` 默认 `summarized`；`thinking_budget` 仅用于 extended thinking（Claude 4.5；4.7+ 返回 400；DeepSeek `/anthropic` 忽略）；未配 `max_tokens` 时的默认值：开思考 32000（流式）/ 16000（call）；没开思考 32000（流式，第三方端点 8192，Claude 3 保持 4096）/ 4096（call） |
 | `gemini` | API 参数 | `ThinkingConfig.ThinkingLevel` | **MINIMAL/LOW/MEDIUM/HIGH（大写！）** | **迁移**：level 与 `thinking_budget` **互斥**（Gemini 3 同传两者报错）；level 非空时不传 budget；budget 保留给 Gemini ≤2.5 |
 | `claude-cli` | CLI flag | `--effort <value>`（内置 args → effort → extraArgs） | 透传 | 旧版 CLI 不识别 `--effort` 会自行报错（见「Claude CLI Driver 兼容性约定」，MVP 不做 probe） |
 | `codex-cli` | CLI flag | `-c model_reasoning_effort=<value>` | 透传 | 空=不追加 |
@@ -371,6 +372,7 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 `kernel/immune.go` 的 `syscall_freq` 检测经 IN-3（2026-07-30）修复确定性误报退化。碰免疫检测/威胁库/Sec 面板任务前先读[卷宗](_bmad-output/implementation-artifacts/investigations/immune-false-positive-degeneration-investigation.md)。
 
 - **三重门，缺一不报**：`cur > mean+3σ` **且** `cur > minAnomalyFloor(5)` **且** `cur > SyscallMax×histMaxGrowthFactor(1.5)`。旧实现只有第一条，对出现率 p≲0.1 的稀有 syscall 单次正常调用必报（偏差倍数 = 样本数，纯基率算术），重尾混合负载下正常长任务也必越界。`SyscallMax` 为 0/缺失时跳过增长门（兼容 legacy profile）。
+- **只统计进程自己发起的调用**（`immuneSyscalls` 白名单）：`Driver*` 等驱动事件和 `Compact`、`Suspend` 等内核事件不计入，新增 syscall 时要考虑是否加入。同一进程同一 syscall 报过后，计数翻倍才再报（`realertFactor`）。失败的运行不进基线；旧 profile 里的非 syscall 统计在启动时清掉。
 - **威胁签名只标注、不报警**：`MatchThreat` 命中**不再**短路。顺序恒为「统计检验先行 → 命中则 Detail 追加 `matches known threat <id> (created <date>)` 并跳过重复铸签名」。`AnomalyAlert.Deviation` 恒为当前实测（旧实现填签名冻结的历史阈值，违反 provenance 原则）。
 - **威胁库唯一写路径 = `ImmuneStore.RewriteThreats`**（`SaveThreat` append-only 已删）。内存为准：`upsertThreat` 同 `(template,type,metric)` 键替换；`Start` 跑一次清洗（去重留最新 + `threat_ttl_days` 默认 30 + `max_threats` 默认 500，0 = 关闭）。纠错口 `rnix immune forget <template> [--metric M] | --all`（IPC `immune_forget`）。
 - **store 按项目分桶**：`<dataDir>/immune/<projectID>/{<template>.jsonl, profiles/, threats.jsonl}`，`projectID` = `config.ProjectDataID(ProjectDir)`，无项目上下文落 `"global"`。⚠️ 内存 `profiles`/`threats` 键为 scoped（`immuneScopedKey`），但 similarity / coopHistory / `AgentTemplateForPID` **保持 agent 级全局语义不分桶**。旧顶层文件被忽略——这就是存量污染数据的清洗方式，勿写迁移代码。
@@ -382,7 +384,7 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 **新不变量：结果重复是循环判定的必要条件。** `kernel/loop_detector.go` 两条轨道均把 tool result hash 混入判据——细粒度 = `(actionType, toolPath, toolInput, result)`，粗粒度 = `(actionType, toolPath, result)`（仍忽略 input，捕捉「LLM 变参数但结果不动」的 thrashing）。修复前粗粒度 hash 对所有 `Bash` 调用是同一常量，「连续 30 步 Bash」即挂起，与是否原地打转无关——长跑编排器每跑完一个 story 撞线一次。
 
 - **默认值**：`DefaultLoopThreshold` 30（挂起线 60）、`DefaultCoarseLoopThreshold` 60（挂起线 120）。结果判据落地后粗粒度退化为纯兜底，故阈值抬高而非收紧。
-- **三级解析**：`SpawnOpts` > `agent.yaml` 的 `loop_threshold` / `coarse_loop_threshold` > 默认常量（`applyLoopThresholds`）。⚠️ 判定用 `!= 0` 而非 `> 0`——照抄 StepTimeout 的 `> 0` 会让负数被当「未设置」，禁用意图静默消失。**不入** CLI flag / IPC wire（运维逃生阀由 manifest 提供）。
+- **三级解析**：`SpawnOpts` > `agent.yaml` 的 `loop_threshold` / `coarse_loop_threshold` > 默认常量（`applyLoopThresholds`）。⚠️ 判定用 `!= 0` 而非 `> 0`——照抄 StepTimeout 的 `> 0` 会让负数被当「未设置」，禁用意图静默消失。**不入** CLI flag / IPC wire（运维逃生阀由 manifest 提供）；随 `proc-info.json` 的 `launch` 落盘，resume 后沿用。
 - **结果 hash 取全批顺序敏感聚合**（`ToolResultHash`，含 `Error`）。⚠️ 禁止按下标配 `toolCallsAcc[i]` 与 `resp.ToolCalls[i]`——`tool_exec.go` 的 parse_error / think / unknown tool 三分支 `continue` 时不 append，对应关系不成立。action 侧仍只取 `ToolCalls[0]`（deferred-work 已登记），该不对称是刻意的：结果侧取全批更保守（更易判为「不同」= 更少误报）。
 - **滞后一格**：检测点在 `executeToolCalls` **之前**，本步 result 尚不存在，故传入的是**上一个** tool_call 步骤的结果 hash（首步哨兵 `0`）。保留「执行前拦截」避免真死循环在挂起前多跑一次副作用工具（`git commit` / `spawn` / `rm`）；连续同 action 同 result 的真循环其 result 序列亦全同，错位只把触发点从 2N 推到 2N+1。
 - **已知局限**（不得掩盖）：结果含时间戳 / PID / 随机 ID 时两条轨道**均永不触发**。这是该不变量的固有代价，兜底是 `--max-steps` / `MaxTokens` / `MaxCost` / `StepTimeout` 四道独立闸门。
@@ -398,20 +400,11 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 
 ## 循环检测警告机制 (Story 70.2)
 
-**警告不再注入上下文，仅发 `LoopDetected` 事件。** `kernel/reason.go` 的 `handleLoopDetection` 在 `LoopWarning` 分支只 emit 事件 + 记日志，**不**向 context 追加消息。旧实现把 `LoopWarningMessage` 以 `RoleUser` 身份 `AppendMessage` 进上下文，删除理由是两条实证代价加一条未证实的收益：
+`LoopWarning` 只发 `LoopDetected` 事件并记日志，**不**向上下文追加消息（`kernel/reason.go` 的 `handleLoopDetection`）。原因：注入的消息会以 `RoleUser` 身份在之后每次 BuildPrompt 中重放，而「换个方法」对按既定流程执行的编排器是错误建议。注入在真循环时是否有用，目前没有证据，不等于已证明无用。
 
-- **持久污染**：注入的消息此后在**每次** BuildPrompt 中重放，且伪装 `RoleUser` 身份。事故会话 4 条轨道均被污染，重放 2 / 11 / 16 / **61** 次（`meetup-30a8ac79`）。
-- **误导文案**：旧文案「Please try a different approach」对编排器是错误建议——它应继续按既定流程执行。
-- **收益未证实**：唯一可观测的样本是**误判**场景，其中编排器正确地忽略了警告、继续完成既定流程直至 16 步后撞 2N 挂起线。这证明警告在误判时无害（LLM 能甄别），但对「真循环时是否有用」**零信息量**——而真循环才是该机制的目的。不要把这条读成「警告已被证明无用」。
+判断一处上下文改动是否破坏 prompt 缓存，看两点：写入位置是否在已缓存前缀之内，内容是否逐步变化。向尾部追加静态内容两条都不占，不影响缓存命中。
 
-⚠️ **两条曾被写进本节的论据已被实测推翻（Story 70.2 code-review 2026-08-01），勿再引用**：
-
-1. **注入并不破坏 prompt 缓存前缀。** `context.AppendMessage` 是 `ctx.Messages = append(...)`——**纯尾部追加，不是「对话中段插入」**，其后无已缓存内容可失效；注入文本内容在注入时即定（`repeated N times` 不随步数变），此后作为稳定前缀持续命中。实测事故轨道注入点前后命中率：step 34 = 97.8% → step 35（emit）= 99.0% → step 36（首个含警告的请求）= 98.9% → step 37-51 稳定 98.3-99.7%，**零塌陷**。
-2. **本例与 Epic 69.1 不是同一反模式。** 69.1 是 system prompt 侧的**不变前缀**里嵌**每步都变**的槽位计数，内容一变整段作废，那才是 99.5%→8.9% 的机制；本例是往可变尾部追加一条此后不再改变的静态消息，正是缓存预期的增长方式。**决定性反证**：同会话 `019fb08a` 的警告注入在 step 50，命中率一路 99% 无损到 step 75，真正的塌陷在 **step 76**——即 69.1 的 backpressure 注入点。警告曾被误归因了本属 backpressure 的罪责。
-
-「**不把动态内容写进被缓存的序列**」这条教训（源自 69.1）依然成立且值得守，但它不适用于尾部追加静态内容——判断新改动时请落到「写入位置是否在已缓存前缀之内」和「内容是否逐步变化」两个实际判据上，而非套用本例。
-
-**已知缺口，如实记录**：删除注入后 **LLM 对循环检测完全零感知**。`selfSuspend` → `suspendProcess` 只写 `proc.SuspendReason` + emit `Suspend` 事件，全在内核观测侧；resume 路径唯一因 SuspendReason 改上下文的分支是 `cp.SuspendReason == "context_full"`（`kernel/resume.go:745`），`"loop_detected"` 不匹配。故进程是被**静默**挂起的，「LLM 会在 2N 步看到 LoopSuspend」不成立。这是本次取舍接受的代价，不是补偿渠道。运维侧可观测性由 `LoopDetected` 事件保留（dashboard timeline / strace 按 syscall 名泛化消费；payload `step`/`threshold` 视为兼容约定，但注意目前无代码读这两个字段，故改动无即时破坏面）。`LoopWarningMessage` 函数已随注入一并删除。
+**已知缺口**：LLM 对循环检测零感知。`selfSuspend` → `suspendProcess` 只写 `proc.SuspendReason` 并 emit `Suspend` 事件；resume 路径只有 `"context_full"` 会改上下文（`resumeFromContextFull`，`kernel/resume_state.go`），`"loop_detected"` 不匹配，所以进程是被**静默**挂起的。运维侧靠 `LoopDetected` 事件观测（dashboard timeline / strace 按 syscall 名消费；payload `step`/`threshold` 视为兼容约定）。
 
 ## Wiki Knowledge Base（跨项目研究资料）
 
