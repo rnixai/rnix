@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
+Theme: **Nothing Lost, Nothing Glossed Over** — intents survive a pause or a restart of the daemon and go on where they stopped, and interrupted, refused or cut-off work is no longer reported as success.
+
+### Before You Upgrade
+
+- **Let running `rnix apply` commands finish before you stop the old daemon.** It does not save intents, so they cannot be continued.
+- **Scripts that check exit codes**: a refusal or a cut-off without any answer text, an intent that fails after an interruption, and `rnix skill update` with skills it could not update now exit non-zero.
+- **Scripts that read `rnix intent list --json`** get sub-task results of up to 500 characters. Use `rnix intent status <id> --json` for the full text.
+- Coming from 0.16.0 or earlier, read the 0.17.0 notes too, and the 0.16.0 notes when coming from 0.15.0 or earlier: old `raw.jsonl` files are deleted when the new daemon starts, unless you turn that off.
+- Restart the daemon after upgrading (`rnix daemon stop`).
+
 ### Added
 
 - Intents are saved and survive a restart of the daemon. One that was cut off is
@@ -21,7 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rnix intent status <id> --json` has the full text.
 - After a restart of the daemon, `rnix apply` waits for as long as its process
   exists instead of 10 minutes.
-
 - A final turn that was refused or cut off before any answer text now fails the
   process with `no answer: <stop reason>` instead of completing with an empty
   result. Refusals that come with a text still complete.
