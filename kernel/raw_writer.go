@@ -14,13 +14,14 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
 
 // RawWriter appends vfs.RawCapture records as NDJSON to
 // <baseDir>/steps/<uuid>/raw.jsonl (Story 56.1 AC#4). Mirrors EventWriter
-// (kernel/event_writer.go) — bufio + mu + O_APPEND, one Flush per write so
+// (kernel/event_writer.go) — one write per record so
 // historical reads observe records immediately. Close is idempotent so the
 // reap path (kernel/reap.go) can call it without double-checking attachment.
 //
@@ -35,8 +36,7 @@ type RawWriter struct {
 	procUUID string
 	dir      string
 	path     string
-	file     *os.File
-	writer   *bufio.Writer
+	out      *jsonl.Appender // nil until the first record
 	closed   bool
 }
 
@@ -61,21 +61,19 @@ func NewRawWriter(baseDir string, procUUID string) (*RawWriter, error) {
 }
 
 // openLocked materializes the on-disk file on demand (review patch P1). Must
-// be called under rw.mu. After successful return rw.file + rw.writer are
-// guaranteed non-nil.
+// be called under rw.mu. After successful return rw.out is non-nil.
 func (rw *RawWriter) openLocked() error {
-	if rw.file != nil {
+	if rw.out != nil {
 		return nil
 	}
-	if err := os.MkdirAll(rw.dir, 0o755); err != nil {
+	if err := os.MkdirAll(rw.dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(rw.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	out, err := jsonl.OpenAppend(rw.path, 0o600)
 	if err != nil {
 		return err
 	}
-	rw.file = f
-	rw.writer = bufio.NewWriterSize(f, 64*1024)
+	rw.out = out
 	return nil
 }
 
@@ -95,29 +93,11 @@ func (rw *RawWriter) WriteRaw(rec vfs.RawCapture) error {
 	if err != nil {
 		return err
 	}
-	if _, err := rw.writer.Write(data); err != nil {
-		return err
-	}
-	if err := rw.writer.WriteByte('\n'); err != nil {
-		return err
-	}
-	// Match EventWriter: flush every record so historical reads observe
-	// raw.jsonl immediately on disk.
-	return rw.writer.Flush()
+	_, err = rw.out.Append(data)
+	return err
 }
 
-// Flush flushes the buffered writer to disk. No-op after Close or when the
-// underlying file has not yet been created (review patch P1, lazy creation).
-func (rw *RawWriter) Flush() error {
-	rw.mu.Lock()
-	defer rw.mu.Unlock()
-	if rw.closed || rw.writer == nil {
-		return nil
-	}
-	return rw.writer.Flush()
-}
-
-// Close flushes and closes the underlying file. Idempotent — second + later
+// Close closes the underlying file. Idempotent — second + later
 // calls return nil so reap paths can call it unconditionally (镜像 EventWriter
 // 在 reap 的关闭路径). Also a no-op if the file was never opened (no
 // WriteRaw happened during the process's lifetime).
@@ -128,15 +108,10 @@ func (rw *RawWriter) Close() error {
 		return nil
 	}
 	rw.closed = true
-	if rw.writer == nil {
+	if rw.out == nil {
 		return nil
 	}
-	flushErr := rw.writer.Flush()
-	closeErr := rw.file.Close()
-	if flushErr != nil {
-		return flushErr
-	}
-	return closeErr
+	return rw.out.Close()
 }
 
 // Path returns the on-disk file path for this writer (even if the file has

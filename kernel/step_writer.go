@@ -1,11 +1,9 @@
 package kernel
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,14 +20,9 @@ import (
 // append-only NDJSON file with short field names that enables O(viewport) reads
 // without parsing the full steps.jsonl.
 type StepWriter struct {
-	file   *os.File
-	writer *bufio.Writer
-	mu     sync.Mutex
-
-	// idx fields (Story 72.2)
-	idxFile     *os.File
-	idxWriter   *bufio.Writer
-	jsonlOffset int64 // byte offset of the next jsonl line to be written
+	mu    sync.Mutex
+	steps *jsonl.Appender
+	idx   *jsonl.Appender // steps.idx (Story 72.2)
 }
 
 // NewStepWriter creates a StepWriter that writes to .rnix/data/steps/<uuid>/steps.jsonl.
@@ -39,71 +32,36 @@ type StepWriter struct {
 // continues from the end).
 func NewStepWriter(baseDir string, procUUID string) (*StepWriter, error) {
 	dir := filepath.Join(baseDir, "steps", procUUID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "steps.jsonl"),
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	steps, err := jsonl.OpenAppend(filepath.Join(dir, "steps.jsonl"), 0o600)
 	if err != nil {
 		return nil, err
 	}
-
-	// Initialize jsonlOffset from current file size (append continues from end).
-	jsonlSize, err := f.Seek(0, io.SeekEnd)
+	idx, err := jsonl.OpenAppend(filepath.Join(dir, "steps.idx"), 0o600)
 	if err != nil {
-		f.Close()
+		steps.Close()
 		return nil, err
 	}
-
-	// Open idx file (append-only, same crash-consistency semantics as jsonl).
-	idxPath := filepath.Join(dir, "steps.idx")
-	idxFile, err := os.OpenFile(idxPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-
-	sw := &StepWriter{
-		file:        f,
-		writer:      bufio.NewWriterSize(f, 64*1024),
-		idxFile:     idxFile,
-		idxWriter:   bufio.NewWriterSize(idxFile, 64*1024),
-		jsonlOffset: jsonlSize,
-	}
-
-	// Write header if idx is newly created (empty file).
-	if idxFileSize(idxPath) == 0 {
-		if err := sw.writeIdxHeader(jsonlSize); err != nil {
-			idxFile.Close()
-			f.Close()
+	sw := &StepWriter{steps: steps, idx: idx}
+	if idx.Size() == 0 {
+		if err := sw.writeIdxHeader(); err != nil {
+			_ = sw.Close()
 			return nil, err
 		}
 	}
-
 	return sw, nil
 }
 
-// idxFileSize returns the size of the idx file, or 0 on error.
-func idxFileSize(path string) int64 {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return fi.Size()
-}
-
 // writeIdxHeader writes the idx header line. Called once at idx creation.
-func (sw *StepWriter) writeIdxHeader(jsonlSize int64) error {
-	// Get jsonl mtime for the header.
-	jsonlFi, err := sw.file.Stat()
+func (sw *StepWriter) writeIdxHeader() error {
+	mtime, err := sw.steps.ModTime()
 	if err != nil {
 		return err
 	}
-	header := fmt.Sprintf(`{"v":1,"jsonl_size":%d,"jsonl_mtime_ms":%d}`, jsonlSize, jsonlFi.ModTime().UnixMilli())
-	if _, err := sw.idxWriter.WriteString(header + "\n"); err != nil {
-		return err
-	}
-	return sw.idxWriter.Flush()
+	_, err = sw.idx.Append(fmt.Appendf(nil, `{"v":1,"jsonl_size":%d,"jsonl_mtime_ms":%d}`, sw.steps.Size(), mtime.UnixMilli()))
+	return err
 }
 
 // WriteStep marshals and appends a StepRecord as a single NDJSON line.
@@ -129,49 +87,19 @@ func (sw *StepWriter) WriteStep(rec types.StepRecord) error {
 	if err != nil {
 		return err
 	}
-	if _, err := sw.writer.Write(data); err != nil {
-		return err
-	}
-	if err := sw.writer.WriteByte('\n'); err != nil {
-		return err
-	}
-	if err := sw.writer.Flush(); err != nil {
+	offset, err := sw.steps.Append(data)
+	if err != nil {
 		return err
 	}
 
-	// jsonl flushed successfully — now write the idx entry (F8).
-	//
-	// Story 72.2 P7: jsonlOffset is advanced BEFORE the idx write and is
-	// deliberately NOT rolled back if the idx write fails. jsonlOffset tracks
-	// the jsonl's physical reality (this record IS at `offset` in the jsonl, and
-	// the next record follows it), not the idx's completeness. A failed idx
-	// write simply leaves a gap in the idx — the record is still present in the
-	// jsonl, so ReadStepsFromIdx's consistency check sees header < actual and,
-	// for a dead process, falls back to a full scan (P1/AC5) that recovers the
-	// missing record; RebuildIdx regenerates the idx wholesale. Rolling back
-	// instead would make the NEXT record's offset wrong — corrupting a valid
-	// entry to paper over a missing one.
-	offset := sw.jsonlOffset
-	sw.jsonlOffset += int64(len(data)) + 1 // +1 for '\n'
-
-	if sw.idxWriter != nil {
-		entry := idxEntryFromRecord(rec, offset)
-		idxData, err := json.Marshal(entry)
-		if err != nil {
-			return err
-		}
-		if _, err := sw.idxWriter.Write(idxData); err != nil {
-			return err
-		}
-		if err := sw.idxWriter.WriteByte('\n'); err != nil {
-			return err
-		}
-		if err := sw.idxWriter.Flush(); err != nil {
-			return err
-		}
+	// The record is in the jsonl now. A failed idx write leaves a gap in the idx,
+	// which readers detect (header size) and repair with a full scan.
+	idxData, err := json.Marshal(idxEntryFromRecord(rec, offset))
+	if err != nil {
+		return err
 	}
-
-	return nil
+	_, err = sw.idx.Append(idxData)
+	return err
 }
 
 // idxEntry is the NDJSON record written to steps.idx (Story 72.2 F1).
@@ -264,27 +192,11 @@ func truncateStepRecordForWrite(rec types.StepRecord) types.StepRecord {
 	return rec
 }
 
-// Close flushes and closes the underlying file.
-//
-// Story 72.2: also closes the idx writer/file.
+// Close closes steps.jsonl and steps.idx.
 func (sw *StepWriter) Close() error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-
-	if err := sw.writer.Flush(); err != nil {
-		return err
-	}
-	if sw.idxWriter != nil {
-		if err := sw.idxWriter.Flush(); err != nil {
-			return err
-		}
-	}
-	if sw.idxFile != nil {
-		if err := sw.idxFile.Close(); err != nil {
-			return err
-		}
-	}
-	return sw.file.Close()
+	return errors.Join(sw.steps.Close(), sw.idx.Close())
 }
 
 // ErrStepNotFound is returned by ReadStep when the file was read successfully

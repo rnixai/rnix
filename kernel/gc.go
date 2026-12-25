@@ -440,7 +440,7 @@ func appendGcRemovedUUID(baseDir, uuid string) error {
 	if baseDir == "" || uuid == "" {
 		return nil
 	}
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", baseDir, err)
 	}
 	path := filepath.Join(baseDir, gcRemovedFilename)
@@ -449,7 +449,7 @@ func appendGcRemovedUUID(baseDir, uuid string) error {
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}

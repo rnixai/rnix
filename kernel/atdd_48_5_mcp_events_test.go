@@ -159,9 +159,6 @@ func TestATDD_48_5_070_McpError_EmittedOnDeviceDisconnected(t *testing.T) {
 	// Boundary sees the sentinel; the Write itself returns an error (expected).
 	_ = driveMCPToolCall(t, k, proc, path)
 
-	if err := proc.eventWriter.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
 
 	rows, err := ReadAllEvents(filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl"))
 	if err != nil {
@@ -205,9 +202,6 @@ func TestATDD_48_5_071_McpReconnect_EmittedOnReconnectDelta(t *testing.T) {
 		t.Fatalf("call 2: %v", err)
 	}
 
-	if err := proc.eventWriter.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
 
 	if n := countEventsBySyscall(t, baseDir, proc.UUID, "mcp.reconnect"); n != 1 {
 		t.Errorf("mcp.reconnect event count = %d, want exactly 1 (one per ReconnectCount delta)", n)
@@ -226,9 +220,6 @@ func TestATDD_48_5_072_McpEvents_NoNoiseOnHealthy(t *testing.T) {
 		if err := driveMCPToolCall(t, k, proc, path); err != nil {
 			t.Fatalf("healthy call #%d: %v", i, err)
 		}
-	}
-	if err := proc.eventWriter.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
 	}
 
 	if n := countEventsBySyscall(t, baseDir, proc.UUID, "mcp.error"); n != 0 {

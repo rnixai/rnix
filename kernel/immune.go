@@ -152,12 +152,12 @@ func (s *ImmuneStore) RecordSample(sample BehaviorSample) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := os.MkdirAll(s.baseDir, 0o755); err != nil {
+	if err := os.MkdirAll(s.baseDir, 0o700); err != nil {
 		return err
 	}
 
 	filePath := filepath.Join(s.baseDir, sample.AgentTemplate+".jsonl")
-	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -213,7 +213,7 @@ func (s *ImmuneStore) SaveProfile(profile *NormalProfile) error {
 	defer s.mu.Unlock()
 
 	profileDir := filepath.Join(s.baseDir, "profiles")
-	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		return err
 	}
 
@@ -222,7 +222,7 @@ func (s *ImmuneStore) SaveProfile(profile *NormalProfile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filePath, data, 0o644)
+	return os.WriteFile(filePath, data, 0o600)
 }
 
 // LoadProfile loads a NormalProfile from disk.
@@ -256,7 +256,7 @@ func (s *ImmuneStore) RewriteThreats(threats []ThreatSignature) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := os.MkdirAll(s.baseDir, 0o755); err != nil {
+	if err := os.MkdirAll(s.baseDir, 0o700); err != nil {
 		return err
 	}
 
@@ -292,7 +292,7 @@ func (s *ImmuneStore) RewriteThreats(threats []ThreatSignature) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, target)

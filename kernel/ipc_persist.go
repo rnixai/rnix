@@ -33,11 +33,11 @@ func enablePersistence(q *MessageQueue, baseDir, uuid string) error {
 		return fmt.Errorf("enablePersistence: empty uuid")
 	}
 	dir := ipcPersistDir(baseDir, uuid)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create ipc persist dir: %w", err)
 	}
 	path := filepath.Join(dir, "inbox.jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("open ipc persist file: %w", err)
 	}

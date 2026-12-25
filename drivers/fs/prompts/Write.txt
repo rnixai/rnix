@@ -1,8 +1,9 @@
 Writes a file to the local filesystem within the process sandbox.
 
 Usage:
-- If this is an existing file, you MUST use Read first to read the file's contents. This tool will fail if you did not read the file first
+- If this is an existing file, you MUST use Read first to read the file's contents. This tool will fail if you did not read the file first, or if the file was changed by something else since you read it
 - The path must be relative to the process working directory
+- Files in .rnix (except compose files), .git/hooks and .git/config cannot be written
 - Creates parent directories automatically if they don't exist
 - This operation will overwrite the existing file if there is one at the provided path
 - Prefer Edit for modifying existing files — it only sends the diff. Only use Write to create new files or for complete rewrites

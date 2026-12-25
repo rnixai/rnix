@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rnixai/rnix/internal/childenv"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
@@ -133,11 +134,13 @@ func TestATDD_48_5_010b_L1_ChildDead_RestartFails(t *testing.T) {
 func TestStdioTransport_EnvKeepsInheritedVariables(t *testing.T) {
 	t.Setenv("MCP_TEST_INHERITED", "kept")
 	t.Setenv("MCP_TEST_OVERRIDE", "old")
+	t.Setenv("MCP_TEST_KEY", "s3cret")
+	childenv.Hide("MCP_TEST_KEY")
 	out := filepath.Join(t.TempDir(), "env")
 	tr := NewStdioTransport(TransportConfig{
 		Command:       "bash",
 		Args:          []string{"-c", "env > " + out + "\n" + mockMCPWithTools},
-		Env:           []string{"MCP_TEST_OVERRIDE=new"},
+		Env:           []string{"MCP_TEST_OVERRIDE=new", "MCP_TEST_REF=${MCP_TEST_KEY}", "MCP_TEST_PLAIN=pa$MCP_TEST_KEY"},
 		TimeoutMillis: 3000,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -150,10 +153,13 @@ func TestStdioTransport_EnvKeepsInheritedVariables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"MCP_TEST_INHERITED=kept\n", "MCP_TEST_OVERRIDE=new\n", "PATH=" + os.Getenv("PATH") + "\n"} {
+	for _, want := range []string{"MCP_TEST_INHERITED=kept\n", "MCP_TEST_OVERRIDE=new\n", "MCP_TEST_REF=s3cret\n", "MCP_TEST_PLAIN=pa$MCP_TEST_KEY\n", "PATH=" + os.Getenv("PATH") + "\n"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("server environment lacks %q", want)
 		}
+	}
+	if strings.Contains("\n"+string(data), "\nMCP_TEST_KEY=") {
+		t.Error("the server got an API key it was not configured with")
 	}
 }
 

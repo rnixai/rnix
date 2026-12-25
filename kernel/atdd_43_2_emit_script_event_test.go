@@ -77,9 +77,6 @@ func TestKernel_EmitScriptEvent_WritesToDisk(t *testing.T) {
 	// Force buffer flush so the read below sees the bytes — Close also
 	// flushes, but in production EventWriter.WriteEvent already calls
 	// Flush per write. Either way we want the on-disk state.
-	if err := ew.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
 
 	path := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	if _, err := os.Stat(path); err != nil {

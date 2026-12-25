@@ -736,7 +736,7 @@ func (ri *RecallIndex) SaveIndex(path string) error {
 		return fmt.Errorf("marshal index: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("mkdir for index: %w", err)
 	}
 
@@ -746,7 +746,7 @@ func (ri *RecallIndex) SaveIndex(path string) error {
 	// back to a cold scan — but that fallback costs a full rescan on the
 	// next startup. Rename leaves either the old or the new file, never a
 	// partial one.
-	if err := atomicfile.WriteFile(path, b, 0o644); err != nil {
+	if err := atomicfile.WriteFile(path, b, 0o600); err != nil {
 		return fmt.Errorf("write index: %w", err)
 	}
 	return nil

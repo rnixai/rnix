@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 )
 
@@ -74,11 +75,11 @@ func writeProcessMeta(baseDir string, proc *Process) error {
 	}
 
 	dir := filepath.Join(baseDir, "steps", proc.UUID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir process-meta target: %w", err)
 	}
 	path := filepath.Join(dir, processMetaFilename)
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
 		return fmt.Errorf("write process-meta: %w", err)
 	}
 	return nil

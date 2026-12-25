@@ -88,7 +88,7 @@ func (k *KernelImpl) attachStepObservation(proc *Process) {
 	scratch := proc.scratchDir
 	proc.mu.Unlock()
 
-	_ = os.MkdirAll(scratch, 0o755)
+	_ = os.MkdirAll(scratch, 0o700)
 }
 
 // releaseMCPMounts gives up the process's reference on each of its MCP mounts.

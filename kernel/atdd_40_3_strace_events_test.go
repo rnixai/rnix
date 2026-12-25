@@ -150,9 +150,6 @@ func TestATDD_40_3_AC2_Spawn_EmitsResolveEvent(t *testing.T) {
 
 	_, proc, baseDir := newDriverMetaTestKernelWithMeta(t, meta)
 
-	if proc.eventWriter != nil {
-		_ = proc.eventWriter.Flush()
-	}
 
 	eventsPath := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	if _, err := os.Stat(eventsPath); err != nil {
@@ -206,9 +203,6 @@ func TestATDD_40_3_AC3_Spawn_EmitsCapabilitiesEvent(t *testing.T) {
 
 	_, proc, baseDir := newDriverMetaTestKernelWithMeta(t, meta)
 
-	if proc.eventWriter != nil {
-		_ = proc.eventWriter.Flush()
-	}
 
 	eventsPath := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	if _, err := os.Stat(eventsPath); err != nil {
@@ -245,9 +239,6 @@ func TestATDD_40_3_AC3_Spawn_EmitsCapabilitiesEvent(t *testing.T) {
 func TestATDD_40_3_AC1_NonClaudeDriver_NoDriverEvents(t *testing.T) {
 	_, proc, baseDir := newDriverMetaTestKernel(t)
 
-	if proc.eventWriter != nil {
-		_ = proc.eventWriter.Flush()
-	}
 
 	eventsPath := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	if _, err := os.Stat(eventsPath); err != nil {

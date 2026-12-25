@@ -518,8 +518,8 @@ func (k *KernelImpl) saveCtxProfile(proc *Process, baseDir string) {
 		return
 	}
 	dir := filepath.Join(baseDir, "steps", proc.UUID)
-	_ = os.MkdirAll(dir, 0o755)
-	if err := os.WriteFile(filepath.Join(dir, "ctx-profile.json"), data, 0o644); err != nil {
+	_ = os.MkdirAll(dir, 0o700)
+	if err := os.WriteFile(filepath.Join(dir, "ctx-profile.json"), data, 0o600); err != nil {
 		log.Printf("[reaper] ctx-profile.json write error pid=%d: %v", proc.PID, err)
 	}
 }

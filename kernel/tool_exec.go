@@ -609,9 +609,14 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		}
 
 		// Read-before-write safety check (Story 32.1 AC#3)
-		warning, rbwErr := k.checkReadBeforeWrite(proc, pathStr)
+		drifted, rbwErr := k.checkReadBeforeWrite(proc, pathStr)
 		if rbwErr != nil {
 			return "", rbwErr
+		}
+		if drifted {
+			// Write replaces everything, so it would discard the other change. Edit
+			// works on the current content and only warns.
+			return "", fmt.Errorf("file %q was modified on disk after you last read it, and Write would discard those changes. Nothing was written. Read the file again, then write", pathStr)
 		}
 		vfsPath := mapping.VFSPath + "/" + pathStr
 		fd, err := k.vfsOpenWithEvent(proc, vfsPath, vfs.O_WRONLY)
@@ -628,12 +633,8 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		if err != nil {
 			return "", fmt.Errorf("read result failed: %w", err)
 		}
-		result := string(data)
-		if warning != "" {
-			result = warning + "\n" + result
-		}
 		k.refreshReadFile(proc, pathStr)
-		return result, nil
+		return string(data), nil
 
 	case "Edit":
 		pathStr, _ := tc.Input["path"].(string)
@@ -643,7 +644,7 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 		}
 
 		// Read-before-write safety check (Story 32.1 AC#3)
-		warning, rbwErr := k.checkReadBeforeWrite(proc, pathStr)
+		drifted, rbwErr := k.checkReadBeforeWrite(proc, pathStr)
 		if rbwErr != nil {
 			return "", rbwErr
 		}
@@ -674,8 +675,8 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 			return "", fmt.Errorf("read result failed: %w", err)
 		}
 		result := string(data)
-		if warning != "" {
-			result = warning + "\n" + result
+		if drifted {
+			result = fmt.Sprintf("⚠️  WARNING: %q has been modified on disk since you last read it. The edit was applied to the current content. Read the file again to see the other changes.", pathStr) + "\n" + result
 		}
 		k.refreshReadFile(proc, pathStr)
 		return result, nil
@@ -806,15 +807,15 @@ func (k *KernelImpl) buildLLMOpener(proc *Process) func(provider string) (vfs.VF
 	}
 }
 
-// checkReadBeforeWrite validates that the file was read before writing (Story 32.1 AC#3).
-// Returns (warning, nil) for mtime drift, ("", error) to block writes to unread files,
-// and ("", nil) when all clear. Allows writes to new files (file doesn't exist on disk).
-func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (string, error) {
+// checkReadBeforeWrite returns an error if an existing file was not read before
+// writing (Story 32.1 AC#3), and reports whether the file changed on disk since it
+// was last read.
+func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (drifted bool, err error) {
 	absPath := drivefs.ResolvePath(pathStr, k.vfs.GetWorkDir(proc.PID))
 
-	// Allow writing new files without prior read
-	if _, err := os.Stat(absPath); os.IsNotExist(err) {
-		return "", nil
+	info, statErr := os.Stat(absPath)
+	if os.IsNotExist(statErr) {
+		return false, nil // a new file
 	}
 
 	proc.mu.Lock()
@@ -822,21 +823,9 @@ func (k *KernelImpl) checkReadBeforeWrite(proc *Process, pathStr string) (string
 	proc.mu.Unlock()
 
 	if !hasRead {
-		return "", fmt.Errorf("file %q must be read before writing — read the file first to avoid data loss", pathStr)
+		return false, fmt.Errorf("file %q must be read before writing — read the file first to avoid data loss", pathStr)
 	}
-
-	// Check mtime drift: file changed on disk since last read
-	if !entry.Mtime.IsZero() {
-		if info, err := os.Stat(absPath); err == nil {
-			currentMtime := info.ModTime()
-			if !currentMtime.Equal(entry.Mtime) {
-				return fmt.Sprintf("⚠️  WARNING: %q has been modified on disk since last read (read mtime: %s, current mtime: %s). Re-read the file to see latest changes.",
-					pathStr, entry.Mtime.Format(time.RFC3339Nano), currentMtime.Format(time.RFC3339Nano)), nil
-			}
-		}
-	}
-
-	return "", nil
+	return statErr == nil && !entry.Mtime.IsZero() && !info.ModTime().Equal(entry.Mtime), nil
 }
 
 // refreshReadFile updates the read state after a successful write or edit: the new

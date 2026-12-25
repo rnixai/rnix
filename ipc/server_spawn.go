@@ -353,7 +353,15 @@ func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.Proj
 	if mergedProvidersCfg != nil {
 		factories := make(map[string]vfs.VFSFileFactory)
 		var projectOnlyProviders []ProviderStatusWire
+		globalProviders, _ := gc.Providers.(*llm.ProvidersConfig)
 		for _, pc := range mergedProvidersCfg.Providers {
+			if err := llm.CheckKeyScope(pc, globalProviders, dotenvVars); err != nil {
+				log.Printf("[ipc] warning: %v", err)
+				factories[pc.Name] = func(string, vfs.OpenFlag, string) (vfs.VFSFile, error) {
+					return nil, types.NewDriverError("Open", "/dev/llm/"+pc.Name, err, types.ErrPermission)
+				}
+				continue
+			}
 			driver, driverErr := llm.CreateDriverWithEnv(pc, envLookup)
 			if driverErr != nil {
 				log.Printf("[ipc] warning: project provider %q: %v", pc.Name, driverErr)

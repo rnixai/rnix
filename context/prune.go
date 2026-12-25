@@ -403,6 +403,7 @@ func (m *Manager) DropOldestRounds(cid types.CtxID, opts DropOpts) (*DropResult,
 	}
 
 	ctx.Messages = flattenGroups(groups[dropUpTo:])
+	ctx.rewrites++
 
 	// Provider safety: Anthropic requires messages[0].role == "user". Dropping
 	// group 0 (the user prefix before the first assistant) leaves the context

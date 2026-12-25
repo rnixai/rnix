@@ -161,6 +161,11 @@ Two-tier configuration: global (`~/.config/rnix/`) + project (`.rnix/`). Run `rn
 - Environment: `RNIX_ENV` selects .env file set (default: `development`); CLI passes to daemon via IPC
 - Environment: `RNIX_FEATURE_PROFILE` overrides the feature profile — **read once at daemon startup**（daemon 进程内 `os.Getenv`）；对已运行的 daemon 无效（CLI 侧检测到不匹配会打 stderr 警告），需 `rnix daemon stop` 后重跑生效；CLI 自启动 daemon 时因 env 继承而生效
 - Project `.env` files: loaded per-spawn from project root (`.env` → `.env.local` → `.env.{RNIX_ENV}` → `.env.{RNIX_ENV}.local`); API keys resolved via env snapshot, not `os.Getenv`; a configured but unset `api_key_env` fails locally with an auth error, and third-party `base_url`s never get the SDKs' own `OPENAI_*` / `ANTHROPIC_*` defaults
+- `.env` 中无法解析的行跳过并告警；告警只写行号和变量名，绝不带原文
+- 全局 key 的去向：`llm.CheckKeyScope` 拒绝项目配置把全局 `providers.yaml` 用过的 key 变量发往全局没有配置过的地址（项目 `.env` 自带的 key 不受限）
+- agent 启动的程序（Bash、MCP 服务器）一律用 `internal/childenv.Environ()`，不要直接用 `os.Environ()`：它去掉了 rnix 自己用的 API key。MCP 需要 key 时在 `mcp.yaml` 的 `env` 里写 `${NAME}`
+- 运行数据的文件 0600、目录 0700；steps / events / raw 的 jsonl 用 `internal/jsonl.Appender` 追加（启动时截掉半行，写失败后可继续）
+- 改写用户文件用 `atomicfile.Rewrite`；`Write` / `Edit` 不能写 `.rnix/`（compose 文件除外）、`.git/hooks`、`.git/config`，也不能经符号链接写到工作目录外
 
 ### Prompt Design Convention (Architecture Decision 33)
 

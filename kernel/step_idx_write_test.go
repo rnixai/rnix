@@ -3,7 +3,6 @@ package kernel
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -226,10 +225,6 @@ func TestStepWriter_WriteStep_HasError(t *testing.T) {
 // failWriter always fails Write. A bufio.Writer.Flush flushes its buffered
 // bytes via the underlying Write, so once any data is buffered, Flush fails —
 // simulating a jsonl that cannot be flushed to disk (ENOSPC / I/O error).
-type failWriter struct{}
-
-func (failWriter) Write(p []byte) (int, error) { return 0, errors.New("injected write failure") }
-
 // Story 72.2 AC10-2 / F8 red light: when the jsonl Flush fails, NO idx entry may
 // be written — the idx must never run ahead of the jsonl. Without the guard in
 // WriteStep (jsonl Flush checked before any idx write), this test fails because
@@ -247,10 +242,9 @@ func TestStepWriter_WriteStep_JSONLFlushFailure_NoIdxWrite(t *testing.T) {
 		t.Fatalf("baseline WriteStep: %v", err)
 	}
 
-	// Sabotage the jsonl writer: buffered Writes succeed, but Flush fails
-	// because the underlying Write rejects the buffered bytes.
+	// Closing the file underneath makes the jsonl write fail.
 	sw.mu.Lock()
-	sw.writer = bufio.NewWriterSize(failWriter{}, 64*1024)
+	_ = sw.steps.Close()
 	sw.mu.Unlock()
 
 	// This write must fail at the jsonl Flush and write no idx entry.

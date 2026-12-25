@@ -104,9 +104,6 @@ func TestATDD_48_2_007_UnmountEvent_ForcedKill_AnnotatesArgs(t *testing.T) {
 			elapsed)
 	}
 
-	if err := ew.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
 
 	eventsPath := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	if _, err := os.Stat(eventsPath); err != nil {
@@ -213,9 +210,6 @@ func TestATDD_48_2_007b_UnmountEvent_GracefulPath_NoForcedFlag(t *testing.T) {
 	proc.AttachEventWriter(ew)
 
 	k.finishProcess(proc, ExitStatus{Code: 0, Reason: "complete"})
-	if err := ew.Flush(); err != nil {
-		t.Fatalf("Flush: %v", err)
-	}
 
 	rows, err := ReadAllEvents(filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl"))
 	if err != nil {

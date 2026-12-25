@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Write refuses to replace a file that changed since the agent last read it.** The agent has to read it again first. Before, the other change was overwritten and only a warning given. Edit still only warns.
+- **Agents cannot write rnix and git configuration that starts programs or widens access**: anything in `.rnix/` except compose files, `.git/hooks` and `.git/config`, and the credential stores that Read already refuses. This applies to the Write and Edit tools.
+- **Commands run by agents and MCP servers no longer get the API keys rnix uses** (every `api_key_env` of an API provider or search backend). An MCP server that needs one names it in `mcp.yaml`: `env: { OPENAI_API_KEY: "${OPENAI_API_KEY}" }`. `${NAME}` in `env` is now replaced by the daemon's variable.
+- **A project cannot send a key from the global configuration to an address the global `providers.yaml` does not use it for.** Put the key in the project's `.env`, or add a provider with that `base_url` globally.
+- Process records are readable only by their owner; the daemon restricts an existing data directory when it starts.
+
+### Fixed
+
+- Write and Edit no longer follow symlinks out of the working directory.
+- A crash or full disk while Write or Edit saves a file leaves the old file intact.
+- Messages that arrive while the conversation is being compacted are kept.
+- Half a line left in `steps.jsonl` by a crash no longer keeps the process from being resumed, and one failed write no longer stops the recording of steps, events and raw requests.
+- A line in `.env` that cannot be parsed is skipped with a warning instead of keeping every process in the project from starting. The message no longer contains the line. Quoted values may span lines, and a byte order mark is accepted.
+
 ## [0.16.0] - 2026-12-24
 
 Theme: **Reliability & Safety** — a full review of the code base followed by nine batches of fixes: processes resume with the same prompt, conversation and limits; interrupted answers and lost connections are no longer reported as success; only one daemon runs per data directory; tool restrictions reach sub-tasks and scheduled jobs; and the Dashboard shows complete, current data. Provider behaviour was tested against local servers, not the live APIs.

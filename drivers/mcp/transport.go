@@ -9,12 +9,14 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/rnixai/rnix/internal/childenv"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/xsync"
 	"github.com/rnixai/rnix/vfs"
@@ -201,6 +203,16 @@ func (t *StdioTransport) Connect(ctx context.Context) error {
 	return nil
 }
 
+var envRef = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// expandEnvRefs replaces ${NAME} with the daemon's variable of that name. A bare
+// $NAME is left alone: it occurs in passwords.
+func expandEnvRefs(s string) string {
+	return envRef.ReplaceAllStringFunc(s, func(ref string) string {
+		return os.Getenv(ref[2 : len(ref)-1])
+	})
+}
+
 // startProcessLocked launches the child, wires stdin/stdout/stderr, starts the
 // single-reader stdout pump, and runs the MCP initialize handshake. Caller MUST
 // hold t.mu.
@@ -217,10 +229,12 @@ func (t *StdioTransport) Connect(ctx context.Context) error {
 // decide closed vs reconnectable, keeping it reusable by Connect and reconnect.
 func (t *StdioTransport) startProcessLocked(ctx context.Context) error {
 	cmd := exec.Command(t.config.Command, t.config.Args...)
-	if len(t.config.Env) > 0 {
-		// The configured variables come on top: without PATH and HOME most servers
-		// (npx, uvx) do not even start.
-		cmd.Env = append(os.Environ(), t.config.Env...)
+	// The configured variables come on top: without PATH and HOME most servers
+	// (npx, uvx) do not even start. rnix's own API keys are not passed on; a server
+	// that needs one names it in its env, as in OPENAI_API_KEY: ${OPENAI_API_KEY}.
+	cmd.Env = childenv.Environ()
+	for _, kv := range t.config.Env {
+		cmd.Env = append(cmd.Env, expandEnvRefs(kv))
 	}
 	if t.config.WorkDir != "" {
 		cmd.Dir = t.config.WorkDir

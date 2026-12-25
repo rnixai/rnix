@@ -221,9 +221,6 @@ func TestATDD_56_1_INT006_WriteEvent_NormalizationLayerUnchanged(t *testing.T) {
 	llm := &mockLLMFile{readData: makeLLMResponse("done", 5)}
 	_, proc, baseDir := newRawCaptureTestKernel(t, llm, RawCaptureConfig{Enabled: true, MaxOutputBytes: 4 << 20})
 
-	if proc.eventWriter != nil {
-		_ = proc.eventWriter.Flush()
-	}
 	eventsPath := filepath.Join(baseDir, "steps", proc.UUID, "events.jsonl")
 	f, err := os.Open(eventsPath)
 	if err != nil {

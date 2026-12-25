@@ -158,8 +158,21 @@ func TestReadBeforeWrite_AnySpellingOfThePath(t *testing.T) {
 	f.must("Write", map[string]any{"path": "a.txt", "content": "new"})
 	time.Sleep(10 * time.Millisecond)
 	f.write("a.txt", "changed by someone else")
-	if out := f.must("Write", map[string]any{"path": abs, "content": "x"}); !strings.Contains(out, "modified on disk") {
-		t.Errorf("no warning about the outside change: %q", out)
+	if _, err := f.call("Write", map[string]any{"path": abs, "content": "x"}); err == nil || !strings.Contains(err.Error(), "modified on disk") {
+		t.Errorf("Write over an outside change: err = %v", err)
+	}
+	if got := f.content("a.txt"); got != "changed by someone else" {
+		t.Fatalf("the other change is lost: %q", got)
+	}
+	if out := f.must("Edit", map[string]any{"path": abs, "old_string": "someone", "new_string": "somebody"}); !strings.Contains(out, "modified on disk") {
+		t.Errorf("Edit gave no warning: %q", out)
+	}
+	f.write("a.txt", "changed again")
+	_ = os.Chtimes(abs, time.Now(), time.Now().Add(time.Hour))
+	f.must("Read", map[string]any{"path": abs})
+	f.must("Write", map[string]any{"path": abs, "content": "x"})
+	if got := f.content("a.txt"); got != "x" {
+		t.Errorf("Write after reading again: %q", got)
 	}
 }
 

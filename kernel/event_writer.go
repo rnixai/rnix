@@ -1,7 +1,6 @@
 package kernel
 
 import (
-	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -44,26 +43,21 @@ func syscallEventToDisk(ev types.SyscallEvent) SyscallEventDisk {
 
 // EventWriter writes SyscallEvent entries as NDJSON to disk.
 type EventWriter struct {
-	file   *os.File
-	writer *bufio.Writer
-	mu     sync.Mutex
+	out *jsonl.Appender
+	mu  sync.Mutex
 }
 
 // NewEventWriter creates an EventWriter that writes to .rnix/data/steps/<uuid>/events.jsonl.
 func NewEventWriter(baseDir string, procUUID string) (*EventWriter, error) {
 	dir := filepath.Join(baseDir, "steps", procUUID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "events.jsonl"),
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	out, err := jsonl.OpenAppend(filepath.Join(dir, "events.jsonl"), 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &EventWriter{
-		file:   f,
-		writer: bufio.NewWriterSize(f, 64*1024),
-	}, nil
+	return &EventWriter{out: out}, nil
 }
 
 // WriteEvent marshals and appends a SyscallEvent as a single NDJSON line.
@@ -75,34 +69,15 @@ func (ew *EventWriter) WriteEvent(ev types.SyscallEvent) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ew.writer.Write(data); err != nil {
-		return err
-	}
-	if err := ew.writer.WriteByte('\n'); err != nil {
-		return err
-	}
-	// Flush immediately so events are available on disk for historical reads
-	// (e.g., debug panel reload on PID switch). The 64KB buffer provides no
-	// benefit for NDJSON line-by-line writes at syscall frequency.
-	return ew.writer.Flush()
+	_, err = ew.out.Append(data)
+	return err
 }
 
-// Flush flushes the buffered writer to disk.
-func (ew *EventWriter) Flush() error {
-	ew.mu.Lock()
-	defer ew.mu.Unlock()
-	return ew.writer.Flush()
-}
-
-// Close flushes and closes the underlying file.
+// Close closes the underlying file.
 func (ew *EventWriter) Close() error {
 	ew.mu.Lock()
 	defer ew.mu.Unlock()
-
-	if err := ew.writer.Flush(); err != nil {
-		return err
-	}
-	return ew.file.Close()
+	return ew.out.Close()
 }
 
 // ReadAllEvents reads all syscall events from an events.jsonl file.

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	rnixctx "github.com/rnixai/rnix/context"
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
@@ -315,18 +316,18 @@ func (f *HostFSFile) Write(_ context.Context, data []byte) error {
 func (f *HostFSFile) execWrite(content string) error {
 	device := "/dev/fs"
 
-	// Sandbox check: path must stay within workDir.
-	if err := f.checkSandbox(); err != nil {
+	path, err := f.checkWritable()
+	if err != nil {
 		return err
 	}
 
 	// Auto-create parent directories.
-	dir := filepath.Dir(f.path)
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return mapOSError("Write", device, err)
 	}
 
-	if err := os.WriteFile(f.path, []byte(content), 0o644); err != nil {
+	if err := atomicfile.Rewrite(path, []byte(content)); err != nil {
 		return mapOSError("Write", device, err)
 	}
 
@@ -342,7 +343,8 @@ func (f *HostFSFile) execEdit(req writeRequest) error {
 		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("edit requires \"old_string\" and \"new_string\" fields"), Code: types.ErrDriver}
 	}
 
-	if err := f.checkSandbox(); err != nil {
+	path, err := f.checkWritable()
+	if err != nil {
 		return err
 	}
 
@@ -382,13 +384,7 @@ func (f *HostFSFile) execEdit(req writeRequest) error {
 		result = strings.Replace(content, oldStr, newStr, 1)
 	}
 
-	info, _ := os.Stat(f.path)
-	perm := os.FileMode(0o644)
-	if info != nil {
-		perm = info.Mode().Perm()
-	}
-
-	if err := os.WriteFile(f.path, []byte(result), perm); err != nil {
+	if err := atomicfile.Rewrite(path, []byte(result)); err != nil {
 		return mapOSError("Write", device, err)
 	}
 
@@ -795,27 +791,40 @@ func matchLines(path string, re *regexp.Regexp, contextLines int) []matchedLine 
 	return results
 }
 
-// checkSandbox ensures f.path does not escape the workDir sandbox.
-func (f *HostFSFile) checkSandbox() error {
-	if f.workDir == "" {
-		return nil // no sandbox when workDir is unset
-	}
+// checkWritable returns the path to write to, with symlinks resolved, or an error
+// if it lies outside the working directory or is protected.
+func (f *HostFSFile) checkWritable() (string, error) {
 	absPath, err := filepath.Abs(f.path)
 	if err != nil {
-		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("cannot resolve path: %w", err), Code: types.ErrDriver}
+		return "", &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("cannot resolve path: %w", err), Code: types.ErrDriver}
 	}
-	absWorkDir, err := filepath.Abs(f.workDir)
-	if err != nil {
-		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("cannot resolve workDir: %w", err), Code: types.ErrDriver}
-	}
-	if !isWithin(absPath, absWorkDir) {
-		return &types.DriverError{
-			Op: "Write", Device: "/dev/fs",
-			Err:  fmt.Errorf("path outside sandbox: %s is not within %s", absPath, absWorkDir),
-			Code: types.ErrPermission,
+	realPath := followSymlinks(absPath)
+	root, realRoot := string(filepath.Separator), string(filepath.Separator)
+	if f.workDir != "" { // no sandbox when workDir is unset
+		root, err = filepath.Abs(f.workDir)
+		if err != nil {
+			return "", &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("cannot resolve workDir: %w", err), Code: types.ErrDriver}
+		}
+		realRoot = followSymlinks(root)
+		if !isWithin(absPath, root) {
+			return "", &types.DriverError{
+				Op: "Write", Device: "/dev/fs",
+				Err:  fmt.Errorf("path outside sandbox: %s is not within %s", absPath, root),
+				Code: types.ErrPermission,
+			}
+		}
+		if !isWithin(realPath, realRoot) {
+			return "", &types.DriverError{
+				Op: "Write", Device: "/dev/fs",
+				Err:  fmt.Errorf("path outside sandbox: %s links to %s, which is not within %s", absPath, realPath, realRoot),
+				Code: types.ErrPermission,
+			}
 		}
 	}
-	return nil
+	if err := checkWriteProtection(f.workDir, root, absPath, realRoot, realPath); err != nil {
+		return "", err
+	}
+	return realPath, nil
 }
 
 // Close closes the underlying os.File (read mode) or releases buffers (command mode).

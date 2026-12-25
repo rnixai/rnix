@@ -49,8 +49,15 @@ func (l *DataDirLock) Release() {
 // answers on its socket it returns DaemonRunningError; otherwise the holder is
 // starting up or shutting down, and LockDataDir waits up to wait for it.
 func LockDataDir(dataDir, socketPath string, wait time.Duration) (*DataDirLock, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	// Conversations and tool output are stored here. Older versions created the
+	// directory readable for everyone on the machine.
+	if info, err := os.Stat(dataDir); err == nil && info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			log.Printf("[daemon] warn: %s is accessible to other users and cannot be restricted: %v", dataDir, err)
+		}
 	}
 	path := filepath.Join(dataDir, dataLockName)
 	deadline := time.Now().Add(wait)

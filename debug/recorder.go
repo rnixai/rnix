@@ -30,12 +30,12 @@ func NewRecorder(baseDir string, pid types.PID, intent string) (*Recorder, error
 	recordID := fmt.Sprintf("%d-%d", pid, time.Now().Unix())
 	dir := filepath.Join(baseDir, recordID)
 
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("record: create dir %s: %w", dir, err)
 	}
 
 	eventsPath := filepath.Join(dir, "events.jsonl")
-	f, err := os.Create(eventsPath)
+	f, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("record: create events file: %w", err)
 	}
@@ -158,5 +158,5 @@ func (r *Recorder) writeMetadataLocked() error {
 	if err != nil {
 		return fmt.Errorf("record: marshal metadata: %w", err)
 	}
-	return os.WriteFile(metaPath, data, 0644)
+	return os.WriteFile(metaPath, data, 0600)
 }

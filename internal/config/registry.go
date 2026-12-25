@@ -112,9 +112,9 @@ func (r *ProjectRegistry) persistLocked() error {
 	}
 
 	dir := filepath.Dir(r.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 
-	return atomicfile.WriteFile(r.path, data, 0o644)
+	return atomicfile.WriteFile(r.path, data, 0o600)
 }

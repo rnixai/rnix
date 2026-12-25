@@ -178,10 +178,10 @@ func (dm *DiffMemory) Record(intent string, skills []string, availableCount int)
 // Mirrors ReputationStore.RecordResult / SynergyMatrix.RecordCombo exactly.
 // Caller must hold dm.mu.
 func (dm *DiffMemory) appendEntry(e *DiffMemoryEntry) error {
-	if err := os.MkdirAll(filepath.Dir(dm.filePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dm.filePath), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(dm.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(dm.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

@@ -79,6 +79,7 @@ type Context struct {
 	// here.
 	MaxSize    int
 	TokenLimit int // Max token budget for this context; 0 = DefaultTokenLimit
+	rewrites   int // times older messages were removed; a snapshot taken before is no longer a prefix
 	mu         sync.RWMutex
 }
 

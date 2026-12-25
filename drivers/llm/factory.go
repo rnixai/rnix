@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rnixai/rnix/internal/childenv"
 	"github.com/rnixai/rnix/vfs"
 )
 
@@ -27,6 +28,7 @@ func CreateDriver(cfg ProviderConfig) (LLMDriver, error) {
 // using the provided envLookup function to resolve environment variables.
 // This allows project-level .env overrides without polluting os.Environ.
 func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLMDriver, error) {
+	childenv.Hide(cfg.keyEnv()) // programs started by agents do not get the key
 	if cfg.SandboxMode != "" && cfg.Driver != DriverCodexCLI {
 		log.Printf("[llm] warning: provider %q (%s): sandbox_mode=%q ignored — "+
 			"sandbox_mode applies only to codex-cli",

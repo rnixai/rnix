@@ -311,7 +311,7 @@ func RebuildIdx(jsonlPath string, procAlive bool) {
 		return
 	}
 
-	tmp, err := atomicfile.Create(idxPath, 0o644)
+	tmp, err := atomicfile.Create(idxPath, 0o600)
 	if err != nil {
 		return
 	}

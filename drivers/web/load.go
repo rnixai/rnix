@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 
 	"github.com/goccy/go-yaml"
+
+	"github.com/rnixai/rnix/internal/childenv"
 )
 
 const (
@@ -182,13 +184,13 @@ func BuildRegistryAuto(opts BuildOpts) *SearchBackendRegistry {
 		client = defaultHTTPClient()
 	}
 
-	if key := envLookup(EnvTavilyAPIKey); key != "" {
+	if key := resolveAPIKey("", EnvTavilyAPIKey, envLookup); key != "" {
 		registry.Register(BackendDriverTavily, NewTavilyBackend(client, key, DefaultMaxResults, ""))
 		_ = registry.SetDefault(BackendDriverTavily)
 		log.Printf("[web] search backend auto-detected: %s", BackendDriverTavily)
 		return registry
 	}
-	if key := envLookup(EnvExaAPIKey); key != "" {
+	if key := resolveAPIKey("", EnvExaAPIKey, envLookup); key != "" {
 		registry.Register(BackendDriverExa, NewExaBackend(client, key, DefaultMaxResults))
 		_ = registry.SetDefault(BackendDriverExa)
 		log.Printf("[web] search backend auto-detected: %s", BackendDriverExa)
@@ -208,6 +210,7 @@ func resolveAPIKey(configEnv, defaultEnv string, envLookup func(string) string) 
 	if envName == "" {
 		return ""
 	}
+	childenv.Hide(envName)
 	return envLookup(envName)
 }
 

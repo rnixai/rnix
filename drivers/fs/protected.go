@@ -87,3 +87,86 @@ func (p protection) check(op, hostPath string) error {
 func isWithin(p, dir string) bool {
 	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator))
 }
+
+// checkWriteProtection returns an error if the file must not be written although
+// it is inside the working directory. Both spellings of the path are checked: as
+// given (absPath under root) and with symlinks resolved.
+func checkWriteProtection(workDir, root, absPath, realRoot, realPath string) error {
+	p := newProtection(workDir)
+	if p.covers(absPath) || p.covers(realPath) {
+		return types.NewDriverError("Write", "/dev/fs",
+			fmt.Errorf("%s is protected: credential stores and the rnix configuration cannot be written with this tool", absPath), types.ErrPermission)
+	}
+	if configuresExecution(root, absPath) || configuresExecution(realRoot, realPath) {
+		return types.NewDriverError("Write", "/dev/fs",
+			fmt.Errorf("%s is protected: files in .rnix (except compose files), .git/hooks and .git/config decide which programs run and with what access. Tell the user what to change instead", absPath), types.ErrPermission)
+	}
+	return nil
+}
+
+// configuresExecution reports whether the file below root is rnix or git
+// configuration that can start programs or widen an agent's access. Compose files
+// are the exception: agents are asked to write them, and only the user runs them.
+func configuresExecution(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	// Some filesystems ignore case.
+	parts := strings.Split(strings.ToLower(rel), string(filepath.Separator))
+	for i, part := range parts {
+		rest := parts[i+1:]
+		switch part {
+		case ".rnix":
+			compose := len(rest) == 1 && strings.HasPrefix(rest[0], "compose") &&
+				(strings.HasSuffix(rest[0], ".yaml") || strings.HasSuffix(rest[0], ".yml"))
+			if !compose {
+				return true
+			}
+		case ".git":
+			if len(rest) > 0 && (rest[0] == "hooks" || rest[0] == "config") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// followSymlinks resolves the symlinks in abs, including those of a path whose
+// last parts, or whose link target, do not exist yet.
+func followSymlinks(abs string) string {
+	for range 40 { // limit for links that form a loop
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			return real
+		}
+		// Split off the parts that do not exist.
+		existing, rest := abs, ""
+		for {
+			if _, err := os.Lstat(existing); err == nil {
+				break
+			}
+			parent := filepath.Dir(existing)
+			if parent == existing {
+				return abs
+			}
+			rest = filepath.Join(filepath.Base(existing), rest)
+			existing = parent
+		}
+		if real, err := filepath.EvalSymlinks(existing); err == nil {
+			return filepath.Join(real, rest)
+		}
+		target, err := os.Readlink(existing)
+		if err != nil {
+			return abs
+		}
+		if !filepath.IsAbs(target) {
+			dir := filepath.Dir(existing)
+			if real, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = real
+			}
+			target = filepath.Join(dir, target)
+		}
+		abs = filepath.Join(target, rest)
+	}
+	return abs
+}

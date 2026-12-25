@@ -3,6 +3,7 @@ package context
 import (
 	"fmt"
 	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -204,6 +205,8 @@ func (m *Manager) Compact(cid types.CtxID, opts CompactOpts) (*CompactResult, er
 	messages := make([]Message, len(ctx.Messages))
 	copy(messages, ctx.Messages)
 	preTokens := m.estimateMessagesTokens(ctx)
+	rewrites := ctx.rewrites
+	keepFrom := openTurnStart(messages)
 	ctx.mu.RUnlock()
 
 	// Story 71.2 AC4 — the summariser does not need full tool payloads, so the
@@ -294,7 +297,19 @@ func (m *Manager) Compact(cid types.CtxID, opts CompactOpts) (*CompactResult, er
 
 	// Replace messages under write lock
 	ctx.mu.Lock()
-	ctx.Messages = newMessages
+	if ctx.rewrites != rewrites {
+		ctx.mu.Unlock()
+		return nil, &ContextError{
+			Op:   "Compact",
+			CID:  cid,
+			Err:  fmt.Errorf("the conversation was shortened by something else while it was being summarized"),
+			Code: types.ErrInternal,
+		}
+	}
+	// The process may have continued during the LLM call. Messages added since are
+	// not in the summary, so they stay, together with the tool calls they answer.
+	ctx.Messages = append(newMessages, ctx.Messages[keepFrom:]...)
+	ctx.rewrites++
 	// Invalidate section caches so dynamic sections recompute after compact
 	if ctx.Sections != nil {
 		ctx.Sections.Invalidate()
@@ -315,6 +330,27 @@ func (m *Manager) Compact(cid types.CtxID, opts CompactOpts) (*CompactResult, er
 		ItemsRestored: restored,
 		Duration:      time.Since(start),
 	}, nil
+}
+
+// openTurnStart returns the index of the last assistant message if some of its tool
+// calls have no result yet, else len(messages). Results that arrive later are only
+// valid after that message.
+func openTurnStart(messages []Message) int {
+	answered := make(map[string]bool)
+	for i, msg := range slices.Backward(messages) {
+		switch msg.Role {
+		case RoleTool:
+			answered[msg.ToolCallID] = true
+		case RoleAssistant:
+			for _, tc := range msg.ToolCalls {
+				if !answered[tc.ID] {
+					return i
+				}
+			}
+			return len(messages)
+		}
+	}
+	return len(messages)
 }
 
 // estimateMessagesTokens estimates total tokens across all messages (caller must hold at least RLock).

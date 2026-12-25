@@ -36,12 +36,12 @@ func (rs *ReputationStore) RecordResult(agentName string, result *SLAResult) err
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
-	if err := os.MkdirAll(rs.baseDir, 0o755); err != nil {
+	if err := os.MkdirAll(rs.baseDir, 0o700); err != nil {
 		return err
 	}
 
 	filePath := filepath.Join(rs.baseDir, agentName+".json")
-	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

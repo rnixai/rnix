@@ -588,7 +588,7 @@ func SaveProcInfo(baseDir string, info vfs.ProcInfo) error {
 		return nil
 	}
 	dir := filepath.Join(baseDir, "steps", info.UUID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 
@@ -598,7 +598,7 @@ func SaveProcInfo(baseDir string, info vfs.ProcInfo) error {
 	}
 
 	target := filepath.Join(dir, procInfoFilename)
-	if err := atomicfile.WriteFile(target, data, 0o644); err != nil {
+	if err := atomicfile.WriteFile(target, data, 0o600); err != nil {
 		return fmt.Errorf("write %s: %w", target, err)
 	}
 	return nil

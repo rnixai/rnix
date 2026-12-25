@@ -1,9 +1,10 @@
 package config
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,146 +24,117 @@ func ValidateEnvName(name string) bool {
 	return name != "" && validEnvNameRe.MatchString(name)
 }
 
+// envKeyRe matches variable names. Anything else on the left of '=' may be part of
+// a secret and is never repeated in a message.
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+
 // ParseDotenv parses a .env file from the given reader.
 // Supported syntax:
 //   - KEY=VALUE (unquoted — value trimmed)
 //   - KEY="VALUE" (double-quoted — supports \n, \", \\ escapes)
 //   - KEY='VALUE' (single-quoted — literal, no escapes)
+//   - quoted values may span lines
 //   - KEY= (empty value)
-//   - # comment lines and inline comments (unquoted values only)
+//   - # comment lines and inline comments (outside quotes)
 //   - export KEY=VALUE (optional export prefix)
 //   - blank lines ignored
 //
 // Variable interpolation ($VAR) is NOT supported.
 // The reader is limited to maxDotenvSize bytes.
-func ParseDotenv(r io.Reader) (map[string]string, error) {
-	limited := io.LimitReader(r, maxDotenvSize)
-	scanner := bufio.NewScanner(limited)
-	vars := make(map[string]string)
+//
+// A line it cannot read is skipped and reported in problems, which never contain
+// file content other than variable names.
+func ParseDotenv(r io.Reader) (vars map[string]string, problems []string, err error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxDotenvSize))
+	if err != nil {
+		return nil, nil, fmt.Errorf("dotenv read: %w", err)
+	}
+	text := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	vars = make(map[string]string)
 
-	lineNum := 0
-	for scanner.Scan() {
+	for lineNum := 1; text != ""; {
+		line, after, _ := strings.Cut(text, "\n")
+		start := lineNum
 		lineNum++
-		line := scanner.Text()
 
-		// Strip leading/trailing whitespace
-		line = strings.TrimSpace(line)
-
-		// Skip blank lines and comments
-		if line == "" || strings.HasPrefix(line, "#") {
+		entry := strings.TrimSpace(line)
+		if entry == "" || strings.HasPrefix(entry, "#") {
+			text = after
+			continue
+		}
+		key, raw, ok := strings.Cut(line, "=")
+		if !ok {
+			problems = append(problems, fmt.Sprintf("line %d: no '='", start))
+			text = after
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if name, ok := strings.CutPrefix(key, "export "); ok {
+			key = strings.TrimSpace(name)
+		}
+		if !envKeyRe.MatchString(key) {
+			problems = append(problems, fmt.Sprintf("line %d: no valid variable name before '='", start))
+			text = after
 			continue
 		}
 
-		// Strip optional "export " prefix
-		if after, ok := strings.CutPrefix(line, "export "); ok {
-			line = strings.TrimSpace(after)
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw[0] != '"' && raw[0] != '\'' {
+			vars[key] = parseUnquoted(raw)
+			text = after
+			continue
 		}
-
-		// Split on first '='
-		key, rawVal, ok := strings.Cut(line, "=")
-		if !ok {
-			return nil, fmt.Errorf("dotenv line %d: missing '=' in %q", lineNum, line)
+		// A quoted value may end on a later line.
+		quoted := text[strings.IndexByte(text, '=')+1:]
+		quoted = quoted[strings.IndexByte(quoted, raw[0]):]
+		val, n, perr := parseQuoted(quoted)
+		if perr != nil {
+			problems = append(problems, fmt.Sprintf("line %d (%s): %v", start, key, perr))
+			text = after
+			continue
 		}
-
-		key = strings.TrimSpace(key)
-		if key == "" {
-			return nil, fmt.Errorf("dotenv line %d: empty key", lineNum)
-		}
-
-		val, err := parseDotenvValue(rawVal)
-		if err != nil {
-			return nil, fmt.Errorf("dotenv line %d: %w", lineNum, err)
-		}
-
 		vars[key] = val
+		lineNum += strings.Count(quoted[:n], "\n")
+		_, text, _ = strings.Cut(quoted[n:], "\n")
 	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("dotenv read: %w", err)
-	}
-
-	return vars, nil
+	return vars, problems, nil
 }
 
-// parseDotenvValue parses the value portion after '='.
-func parseDotenvValue(raw string) (string, error) {
-	raw = strings.TrimLeft(raw, " \t")
-
-	if raw == "" {
-		return "", nil
-	}
-
-	switch raw[0] {
-	case '"':
-		return parseDoubleQuoted(raw)
-	case '\'':
-		return parseSingleQuoted(raw)
-	default:
-		return parseUnquoted(raw), nil
-	}
-}
-
-// parseDoubleQuoted handles "..." with escape sequences.
-func parseDoubleQuoted(raw string) (string, error) {
-	if len(raw) < 2 || raw[0] != '"' {
-		return "", fmt.Errorf("invalid double-quoted value")
-	}
-
+// parseQuoted parses the quoted value that s starts with and returns it with the
+// length it takes up, quotes included. Double quotes support escape sequences,
+// single quotes are literal.
+func parseQuoted(s string) (string, int, error) {
+	quote := s[0]
 	var sb strings.Builder
-	i := 1 // skip opening quote
-	for i < len(raw) {
-		ch := raw[i]
-		if ch == '"' {
-			// closing quote found — verify only whitespace/comment follows
-			tail := strings.TrimSpace(raw[i+1:])
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if ch == quote {
+			tail, _, _ := strings.Cut(s[i+1:], "\n")
+			tail = strings.TrimSpace(tail)
 			if tail != "" && !strings.HasPrefix(tail, "#") {
-				return "", fmt.Errorf("unexpected content after closing quote: %q", raw[i+1:])
+				return "", 0, errors.New("unexpected content after the closing quote")
 			}
-			return sb.String(), nil
+			return sb.String(), i + 1, nil
 		}
-		if ch == '\\' && i+1 < len(raw) {
-			next := raw[i+1]
-			switch next {
+		if quote == '"' && ch == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
 			case 'n':
 				sb.WriteByte('\n')
 			case 't':
 				sb.WriteByte('\t')
-			case '"':
-				sb.WriteByte('"')
-			case '\\':
-				sb.WriteByte('\\')
+			case '"', '\\':
+				sb.WriteByte(s[i])
 			default:
 				sb.WriteByte('\\')
-				sb.WriteByte(next)
+				sb.WriteByte(s[i])
 			}
-			i += 2
 			continue
 		}
 		sb.WriteByte(ch)
-		i++
 	}
-
-	return "", fmt.Errorf("unterminated double-quoted value")
-}
-
-// parseSingleQuoted handles '...' (literal, no escapes).
-func parseSingleQuoted(raw string) (string, error) {
-	if len(raw) < 2 || raw[0] != '\'' {
-		return "", fmt.Errorf("invalid single-quoted value")
-	}
-
-	end := strings.IndexByte(raw[1:], '\'')
-	if end < 0 {
-		return "", fmt.Errorf("unterminated single-quoted value")
-	}
-
-	// Verify only whitespace/comment follows closing quote
-	tail := strings.TrimSpace(raw[1+end+1:])
-	if tail != "" && !strings.HasPrefix(tail, "#") {
-		return "", fmt.Errorf("unexpected content after closing quote: %q", raw[1+end+1:])
-	}
-
-	return raw[1 : 1+end], nil
+	return "", 0, errors.New("the closing quote is missing")
 }
 
 // parseUnquoted returns the value with trailing comments and whitespace stripped.
@@ -174,7 +146,8 @@ func parseUnquoted(raw string) string {
 	return strings.TrimRight(raw, " \t")
 }
 
-// LoadDotenvFile reads and parses a .env file.
+// LoadDotenvFile reads and parses a .env file. Lines it cannot read are logged and
+// skipped: one of them must not keep a whole project from working.
 // Returns (nil, nil) if the file does not exist.
 func LoadDotenvFile(path string) (map[string]string, error) {
 	f, err := os.Open(path)
@@ -186,7 +159,11 @@ func LoadDotenvFile(path string) (map[string]string, error) {
 	}
 	defer f.Close()
 
-	return ParseDotenv(f)
+	vars, problems, err := ParseDotenv(f)
+	for _, p := range problems {
+		log.Printf("[config] warning: %s: %s; skipped", path, p)
+	}
+	return vars, err
 }
 
 // LoadDotenvDir loads .env files from dir in priority order:

@@ -224,7 +224,7 @@ func (s *JobStore) persist() error {
 		return true
 	})
 
-	if err := os.MkdirAll(s.dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
 		return err
 	}
 
@@ -234,5 +234,5 @@ func (s *JobStore) persist() error {
 	}
 
 	path := filepath.Join(s.dataDir, "jobs.json")
-	return atomicfile.WriteFile(path, data, 0o644)
+	return atomicfile.WriteFile(path, data, 0o600)
 }

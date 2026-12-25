@@ -144,11 +144,11 @@ func NewSpanWriter(baseDir string) *SpanWriter {
 // WriteSpan appends a span as a single JSON line to baseDir/<trace-id>/spans.jsonl.
 func (w *SpanWriter) WriteSpan(span *Span) error {
 	dir := filepath.Join(w.baseDir, string(span.TraceID))
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("trace: create dir %s: %w", dir, err)
 	}
 	path := filepath.Join(dir, "spans.jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("trace: open %s: %w", path, err)
 	}

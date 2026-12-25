@@ -11,10 +11,10 @@ func TestParseDotenv(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		input   string
-		want    map[string]string
-		wantErr bool
+		name        string
+		input       string
+		want        map[string]string
+		wantProblem bool
 	}{
 		{
 			name:  "basic key=value",
@@ -82,29 +82,45 @@ func TestParseDotenv(t *testing.T) {
 			want:  map[string]string{"FOO": "bar"},
 		},
 		{
-			name:    "missing equals",
-			input:   "FOOBAR",
-			wantErr: true,
+			name:        "missing equals",
+			input:       "FOOBAR",
+			wantProblem: true,
 		},
 		{
-			name:    "empty key",
-			input:   "=value",
-			wantErr: true,
+			name:        "empty key",
+			input:       "=value",
+			wantProblem: true,
 		},
 		{
-			name:    "unterminated double quote",
-			input:   `FOO="unterminated`,
-			wantErr: true,
+			name:        "unterminated double quote",
+			input:       `FOO="unterminated`,
+			wantProblem: true,
 		},
 		{
-			name:    "unterminated single quote",
-			input:   `FOO='unterminated`,
-			wantErr: true,
+			name:        "unterminated single quote",
+			input:       `FOO='unterminated`,
+			wantProblem: true,
 		},
 		{
 			name:  "double quoted with inline hash",
 			input: `FOO="value # not a comment"`,
 			want:  map[string]string{"FOO": "value # not a comment"},
+		},
+		{
+			name:  "byte order mark and CRLF",
+			input: "\xef\xbb\xbfA=1\r\nB=\"x\"\r\n",
+			want:  map[string]string{"A": "1", "B": "x"},
+		},
+		{
+			name:  "quoted values over several lines",
+			input: "KEY=\"-----BEGIN\nabc=\n-----END\" # pem\nB='1\n2'\nC=3",
+			want:  map[string]string{"KEY": "-----BEGIN\nabc=\n-----END", "B": "1\n2", "C": "3"},
+		},
+		{
+			name:        "a bad line does not affect the others",
+			input:       "A='x\nB='y'\nsk-secret\nC=3",
+			want:        map[string]string{"B": "y", "C": "3"},
+			wantProblem: true,
 		},
 		{
 			name:  "empty input",
@@ -126,15 +142,12 @@ func TestParseDotenv(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := ParseDotenv(strings.NewReader(tt.input))
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			}
+			got, problems, err := ParseDotenv(strings.NewReader(tt.input))
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if (len(problems) > 0) != tt.wantProblem {
+				t.Errorf("problems = %q, want any: %v", problems, tt.wantProblem)
 			}
 			if len(got) != len(tt.want) {
 				t.Fatalf("got %d entries, want %d: %v", len(got), len(tt.want), got)
@@ -180,16 +193,15 @@ func TestLoadDotenvFile(t *testing.T) {
 		}
 	})
 
-	t.Run("parse error", func(t *testing.T) {
+	t.Run("bad line is skipped", func(t *testing.T) {
 		t.Parallel()
-		dir := t.TempDir()
-		p := filepath.Join(dir, ".env")
-		if err := os.WriteFile(p, []byte("INVALID_LINE_NO_EQUALS\n"), 0o644); err != nil {
+		p := filepath.Join(t.TempDir(), ".env")
+		if err := os.WriteFile(p, []byte("INVALID_LINE_NO_EQUALS\nA=1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		_, err := LoadDotenvFile(p)
-		if err == nil {
-			t.Fatal("expected error for invalid file")
+		got, err := LoadDotenvFile(p)
+		if err != nil || got["A"] != "1" {
+			t.Fatalf("got %v, %v", got, err)
 		}
 	})
 }
@@ -332,5 +344,21 @@ func writeFile(t *testing.T, dir, name, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestParseDotenv_ProblemsHoldNoContent(t *testing.T) {
+	const secret = "sk-s3cret"
+	for _, input := range []string{
+		secret, "KEY " + secret, "A B " + secret + "=x", "=" + secret,
+		`KEY="x" ` + secret, "KEY='x' " + secret, `KEY="` + secret, "KEY='" + secret,
+	} {
+		_, problems, err := ParseDotenv(strings.NewReader(input))
+		if err != nil || len(problems) == 0 {
+			t.Errorf("%q: problems = %q, err = %v", input, problems, err)
+		}
+		if strings.Contains(strings.Join(problems, " "), secret) {
+			t.Errorf("%q: the report contains the secret: %q", input, problems)
+		}
 	}
 }

@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"time"
 
 	rnixctx "github.com/rnixai/rnix/context"
+	"github.com/rnixai/rnix/internal/childenv"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
@@ -178,16 +178,14 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 		cmd.Dir = f.workDir
 	}
 
-	if f.callerPID > 0 || f.callerDepth > 0 {
-		if cmd.Env == nil {
-			cmd.Env = os.Environ()
-		}
-		if f.callerPID > 0 {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("RNIX_PARENT_PID=%d", f.callerPID))
-		}
-		if f.callerDepth > 0 {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("RNIX_SPAWN_DEPTH=%d", f.callerDepth))
-		}
+	if cmd.Env == nil {
+		cmd.Env = childenv.Environ()
+	}
+	if f.callerPID > 0 {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("RNIX_PARENT_PID=%d", f.callerPID))
+	}
+	if f.callerDepth > 0 {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("RNIX_SPAWN_DEPTH=%d", f.callerDepth))
 	}
 
 	// Isolate the child into its own process group so cmd.Cancel can kill

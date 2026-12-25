@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 )
 
 // Create opens a new temporary file next to target. Every call gets its own
@@ -46,4 +47,52 @@ func WriteFile(target string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(f.Name())
 	}
 	return err
+}
+
+// Rewrite replaces the content of a user's file. Unlike WriteFile it keeps the
+// permissions of an existing file and writes through a symlink. Where the file
+// cannot be replaced (its directory is read-only, or it is a mount point or a
+// device), it is written in place, without the all-or-nothing guarantee.
+func Rewrite(target string, data []byte) error {
+	if real, err := filepath.EvalSymlinks(target); err == nil {
+		target = real
+	}
+	info, statErr := os.Stat(target)
+	if statErr == nil && !info.Mode().IsRegular() {
+		return os.WriteFile(target, data, 0o644)
+	}
+	if statErr == nil {
+		// Replacing a file takes no write permission on the file itself.
+		f, err := os.OpenFile(target, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		f.Close()
+	}
+	// A short name of its own: target's may already be as long as names can get.
+	f, err := Create(filepath.Join(filepath.Dir(target), ".rnix"), 0o644)
+	if err != nil {
+		if statErr == nil && errors.Is(err, fs.ErrPermission) {
+			return os.WriteFile(target, data, 0o644)
+		}
+		return err
+	}
+	defer os.Remove(f.Name()) // no-op once renamed
+	_, err = f.Write(data)
+	if err == nil && statErr == nil {
+		err = f.Chmod(info.Mode().Perm())
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), target); err != nil {
+		if statErr == nil {
+			return os.WriteFile(target, data, 0o644)
+		}
+		return err
+	}
+	return nil
 }
