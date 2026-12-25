@@ -91,6 +91,27 @@ jobs:
             exit 1
           fi
 
+  # Stage 2a: Vulnerabilities - fails when rnix calls code with a known
+  # vulnerability. The weekly schedule catches those published between pushes.
+  # Usual fix: raise GO_VERSION (here, release.yml, mise.toml, go.mod toolchain)
+  # or the module named in the report.
+  vulncheck:
+    name: Vulnerability Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+
+      - name: Run govulncheck
+        run: make vulncheck
+
   # Stage 2b: Agtest - Tier1 deterministic agent-behavior regression (PR gate)
   # Story 68.3: replay-driven, fully offline (zero API keys, zero network),
   # so it runs in parallel with lint/vet instead of `needs`-ing them — this

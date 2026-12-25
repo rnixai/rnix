@@ -20,6 +20,7 @@ make test           # Run all tests with race detection
 make lint           # golangci-lint
 make vet            # go vet
 make all            # lint + vet + modernize-check + test + build
+make vulncheck      # govulncheck: known vulnerabilities in called code (needs network; own CI job, not part of `all`)
 make agtest         # Tier1 agent-behavior regression suite, isolated daemon (PR gate; not part of `all`)
 make agtest-live    # Tier2 advisory suite against your ambient daemon + real provider/API key
 

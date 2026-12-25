@@ -10,7 +10,7 @@ LDFLAGS := -X main.ldVersion=$(GIT_VERSION) -X main.ldGitCommit=$(GIT_COMMIT) -X
 # A global proxy breaks direct `gh` calls; clear proxy vars for every gh invocation.
 GH := NO_PROXY="*" HTTP_PROXY="" HTTPS_PROXY="" gh
 
-.PHONY: build install test test-cover lint vet modernize modernize-check clean cache-clean all \
+.PHONY: build install test test-cover lint vet modernize modernize-check vulncheck clean cache-clean all \
 	agtest agtest-live \
 	changelog-check release-notes release publish release-watch help \
 	gh-status gh-view gh-repo-edit gh-pr gh-pr-list gh-issue gh-issue-list gh-push
@@ -60,6 +60,13 @@ modernize-check:
 		echo "Run 'make modernize' to apply fixes"; \
 		exit 1; \
 	fi
+
+# Known vulnerabilities in code that rnix actually calls (standard library and
+# modules). Not part of `all`: it needs the network, and its result changes when
+# a vulnerability is published, not only when the code does.
+GOVULNCHECK_VERSION := v1.9.0
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 clean:
 	rm -f $(BINARY)
@@ -207,6 +214,7 @@ help: ## Show this help
 	@printf "  \033[36m%-18s\033[0m %s\n" "vet"             "Run go vet"
 	@printf "  \033[36m%-18s\033[0m %s\n" "modernize"       "Apply go fix modernizations"
 	@printf "  \033[36m%-18s\033[0m %s\n" "modernize-check" "Check for pending modernizations"
+	@printf "  \033[36m%-18s\033[0m %s\n" "vulncheck"       "Scan for known vulnerabilities (needs network)"
 	@printf "  \033[36m%-18s\033[0m %s\n" "all"             "lint + vet + modernize-check + test + build"
 	@printf "  \033[36m%-18s\033[0m %s\n" "clean"           "Remove build artifacts"
 	@printf "  \033[36m%-18s\033[0m %s\n" "cache-clean"     "Clean lint and Go caches"
