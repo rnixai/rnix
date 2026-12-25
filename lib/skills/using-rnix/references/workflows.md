@@ -87,8 +87,9 @@ When you have a broad goal and want rnix to break it into sub-tasks itself, use
 the intent system. The method is **decompose → confirm → execute**.
 
 ```bash
-# Declare an intent. rnix decomposes it into a sub-task DAG and (by default)
-# waits for your confirmation before executing.
+# Declare an intent. rnix decomposes it into a sub-task DAG and, in a terminal,
+# waits for your confirmation before executing. Without a terminal, or with
+# --json, it starts at once.
 rnix apply "build a REST API for a todo app with tests"
 
 # Skip the confirmation gate and start executing immediately:

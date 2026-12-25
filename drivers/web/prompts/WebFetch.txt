@@ -15,5 +15,6 @@ Notes:
 - Returns markdown content truncated to 100K characters
 - Results may be summarized if the content is very large
 - Cross-domain redirects are reported but not followed automatically
+- Addresses on this machine and in private networks are refused by default
 - Use this for reading documentation, blog posts, API specs, or any web content
 - For searching the web, use WebSearch instead

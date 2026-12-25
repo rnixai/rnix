@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -59,6 +60,11 @@ func prepareClaudeSkillsBundle(projectDir string, skills []Skill) (string, error
 	for _, s := range skills {
 		if s.Dir == "" {
 			continue // skip skills with no on-disk source
+		}
+		// The name comes from the skill's own file and must not lead out of here.
+		if s.Name != filepath.Base(s.Name) || s.Name == "." || s.Name == ".." {
+			log.Printf("[llm] warning: claude-cli: skipping skill with invalid name %q", s.Name)
+			continue
 		}
 		target := filepath.Join(tmpSkills, s.Name)
 		if err := os.Symlink(s.Dir, target); err != nil {

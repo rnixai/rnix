@@ -29,6 +29,9 @@ func Dial(socketPath string) (*Client, error) {
 
 // DialTimeout connects to the daemon with a timeout.
 func DialTimeout(socketPath string, timeout time.Duration) (*Client, error) {
+	if err := checkSocketDir(filepath.Dir(socketPath)); err != nil {
+		return nil, fmt.Errorf("ipc: %w", err)
+	}
 	conn, err := net.DialTimeout("unix", socketPath, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("ipc: dial %s: %w", socketPath, err)

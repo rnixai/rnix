@@ -170,6 +170,9 @@ Two-tier configuration: global (`~/.config/rnix/`) + project (`.rnix/`). Run `rn
 - 全局 key 的去向：`llm.CheckKeyScope` 拒绝项目配置把全局 `providers.yaml` 用过的 key 变量发往全局没有配置过的地址（项目 `.env` 自带的 key 不受限）
 - agent 启动的程序（Bash、MCP 服务器）一律用 `internal/childenv.Environ()`，不要直接用 `os.Environ()`：它去掉了 rnix 自己用的 API key。MCP 需要 key 时在 `mcp.yaml` 的 `env` 里写 `${NAME}`
 - 运行数据的文件 0600、目录 0700；steps / events / raw 的 jsonl 用 `internal/jsonl.Appender` 追加（启动时截掉半行，写失败后可继续）
+- `WebFetch` 默认拒绝本机和内网地址（`web.allow_private_network`，只认全局 `config.yaml`），在建立连接时检查真实 IP；`198.18.0.0/15` 必须放行（fake-IP 代理）。搜索后端用另一个 client，不受限
+- `[CONFIRM_PLAN]` 前缀（`rnix apply` 在终端里、不带 `--yes`）：由 `/dev/intent` 驱动在确认和执行前询问用户，不依赖 LLM 照做
+- `Bash` 的危险命令检查（`drivers/shell/danger.go`）只防误操作，不是安全边界
 - 改写用户文件用 `atomicfile.Rewrite`；`Write` / `Edit` 不能写 `.rnix/`（compose 文件除外）、`.git/hooks`、`.git/config`，也不能经符号链接写到工作目录外
 
 ### Prompt Design Convention (Architecture Decision 33)

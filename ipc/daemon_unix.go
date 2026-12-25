@@ -16,6 +16,12 @@ func setDaemonSysProcAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
 
+// ownedByUser reports whether the file belongs to the current user.
+func ownedByUser(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Getuid()
+}
+
 // processAlive reports whether pid is still running. A zombie has already
 // released everything it held, so it counts as gone.
 func processAlive(pid int) bool {

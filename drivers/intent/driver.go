@@ -26,7 +26,15 @@ type IntentDriver struct {
 	// CallerUUID resolves the UUID of a calling process. Optional: without it an
 	// interrupted intent is only continued through its ID.
 	CallerUUID func(pid types.PID) string
+
+	// ApprovePlan is asked before a decomposed intent is confirmed. An error means
+	// that the user did not agree. Optional: without it every plan is approved.
+	ApprovePlan func(ctx context.Context, caller types.PID, tree *intent.IntentTree) error
 }
+
+// ConfirmPlanPrefix marks the intent of a process whose plans the user wants to
+// approve ('rnix apply' in a terminal, without --yes).
+const ConfirmPlanPrefix = "[CONFIRM_PLAN]"
 
 func NewDriver(mgr *intent.Manager) *IntentDriver {
 	return &IntentDriver{manager: mgr}
@@ -183,7 +191,7 @@ func (f *IntentFile) Write(ctx context.Context, data []byte) error {
 	case "/status":
 		result, opErr = f.handleStatus(data)
 	case "/confirm":
-		result, opErr = f.handleConfirm(data)
+		result, opErr = f.handleConfirm(ctx, data)
 	case "/execute":
 		result, opErr = f.handleExecute(ctx, data)
 	default:
@@ -235,6 +243,7 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 	if req.ResumeIntentID != "" {
 		return f.executeTree(f.withCallerContext(ctx), intent.IntentID(req.ResumeIntentID))
 	}
+	req.Intent = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(req.Intent), ConfirmPlanPrefix))
 	if req.Intent == "" {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent is required"), Code: types.ErrInvalid}
 	}
@@ -286,6 +295,9 @@ func (f *IntentFile) handleDecompose(ctx context.Context, data []byte) (*intent.
 			}
 			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Code: types.ErrInvalid,
 				Err: fmt.Errorf("auto_start intercepted, on a best-effort basis, sub-tasks that restart the daemon (%s): orchestration runs synchronously inside the daemon, and such sub-tasks may interrupt the orchestration itself. Note this is a literal, text-based reminder, not exhaustive interception — sub-tasks can still bypass it via Bash (kill/pkill/socat, etc.); the reliable approach is to move daemon restarts outside the orchestration, or switch to a step-by-step decompose→confirm→execute", strings.Join(parts, "; "))}
+		}
+		if err := f.approve(ctx, tree); err != nil {
+			return nil, err
 		}
 		if err := f.driver.manager.Confirm(tree.ID); err != nil {
 			return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("auto_start confirm: %w", err), Code: types.ErrDriver}
@@ -360,7 +372,23 @@ func (f *IntentFile) handleStatus(data []byte) (*intent.IntentTree, error) {
 	return tree, nil
 }
 
-func (f *IntentFile) handleConfirm(data []byte) (any, error) {
+// approve lets the user decide about a plan that has not been confirmed yet. The
+// decision is made here and not left to the calling agent. A plan that was not
+// approved fails the caller, so that 'rnix apply' does not report success.
+func (f *IntentFile) approve(ctx context.Context, tree *intent.IntentTree) error {
+	if f.driver.ApprovePlan == nil || tree.State != intent.IntentAwaitConfirm {
+		return nil
+	}
+	err := f.driver.ApprovePlan(ctx, f.callerPID, tree)
+	if err == nil {
+		return nil
+	}
+	return &types.DriverError{Op: "Write", Device: f.devicePath, Code: types.ErrPermission,
+		FailsParent: ctx.Err() == nil, // else the caller was paused and will ask again
+		Err:         fmt.Errorf("the plan was not approved and nothing was executed: %w. Do not decompose or execute it again; report this and finish", err)}
+}
+
+func (f *IntentFile) handleConfirm(ctx context.Context, data []byte) (any, error) {
 	var req struct {
 		IntentID string `json:"intent_id"`
 	}
@@ -371,6 +399,11 @@ func (f *IntentFile) handleConfirm(data []byte) (any, error) {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent_id is required"), Code: types.ErrInvalid}
 	}
 
+	if tree, err := f.driver.manager.Status(intent.IntentID(req.IntentID)); err == nil {
+		if err := f.approve(ctx, tree); err != nil {
+			return nil, err
+		}
+	}
 	if err := f.driver.manager.Confirm(intent.IntentID(req.IntentID)); err != nil {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrDriver}
 	}
@@ -388,6 +421,12 @@ func (f *IntentFile) handleExecute(ctx context.Context, data []byte) (any, error
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("intent_id is required"), Code: types.ErrInvalid}
 	}
 
+	// Executing a plan without confirming it first works, so ask here too.
+	if tree, err := f.driver.manager.Status(intent.IntentID(req.IntentID)); err == nil {
+		if err := f.approve(ctx, tree); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := f.executeTree(f.withCallerContext(ctx), intent.IntentID(req.IntentID)); err != nil {
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var flagAutoStart bool
@@ -22,7 +23,7 @@ var flagUpdateIntent string
 var applyCmd = &cobra.Command{
 	Use:   "apply <intent>",
 	Short: "Declare intent and auto-decompose into sub-tasks",
-	Long:  "Declare a high-level intent. The system decomposes it into a sub-intent tree (Intent Tree), each sub-intent maps to one or more agent processes.",
+	Long:  "Declare a high-level intent. The system decomposes it into a sub-intent tree (Intent Tree), each sub-intent maps to one or more agent processes.\n\nIn a terminal you are shown the sub-tasks and asked before they run. With --yes or --json, or without a terminal, they run at once.",
 	Example: `  rnix apply "I want a complete blog system"
   rnix apply "build a REST API for user management" --yes
   rnix apply "create a CLI tool" --model claude-opus --json
@@ -61,10 +62,8 @@ func runApply(cmd *cobra.Command, args []string) error {
 	progress := ui.NewProgressReporter(renderer)
 	start := time.Now()
 
-	intent := intentStr
-	if flagAutoStart {
-		intent = "[AUTO_CONFIRM] " + intent
-	}
+	interactive := mode != ui.ModeJSON && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+	intent := orchestratorIntent(intentStr, flagAutoStart, interactive)
 
 	cwd, err := os.Getwd()
 	if err != nil {

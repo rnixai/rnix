@@ -913,7 +913,10 @@ func (d *ClaudeCliDriver) buildArgs(req LLMRequest, outputFormat string) ([]stri
 	// paths across reasonSteps (prompt cache prefix).
 	bundleRoot, err := prepareClaudeSkillsBundle(req.ProjectDir, req.Skills)
 	if err != nil {
-		return nil, sysPromptFile, fmt.Errorf("prepare skills bundle: %w", err)
+		if sysPromptFile != "" {
+			_ = os.Remove(sysPromptFile)
+		}
+		return nil, "", fmt.Errorf("prepare skills bundle: %w", err)
 	}
 	if bundleRoot != "" {
 		if caps.addDir {

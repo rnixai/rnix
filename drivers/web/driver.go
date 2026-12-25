@@ -3,7 +3,6 @@ package web
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -186,13 +185,12 @@ type DriverOpts struct {
 // Falls back to BuildRegistryAuto so a daemon that wires NewDriver() instead
 // of NewDriverWithOptions still gets the zero-config TAVILY/EXA/SEARXNG path.
 func NewDriver() *WebDriver {
-	client := defaultHTTPClient()
 	registry := BuildRegistryAuto(BuildOpts{
-		HTTPClient: client,
+		HTTPClient: defaultHTTPClient(),
 		EnvLookup:  os.Getenv,
 	})
 	return &WebDriver{
-		httpClient:     client,
+		httpClient:     stopAtOtherSites(NewFetchClient(false)),
 		converter:      &simpleHTMLConverter{},
 		searchRegistry: registry,
 		cache:          make(map[string]cacheEntry),
@@ -210,8 +208,9 @@ func NewDriverWithOptions(opts DriverOpts) *WebDriver {
 		cache:          make(map[string]cacheEntry),
 	}
 	if d.httpClient == nil {
-		d.httpClient = defaultHTTPClient()
+		d.httpClient = NewFetchClient(false)
 	}
+	d.httpClient = stopAtOtherSites(d.httpClient)
 	if d.converter == nil {
 		d.converter = &simpleHTMLConverter{}
 	}
@@ -219,22 +218,6 @@ func NewDriverWithOptions(opts DriverOpts) *WebDriver {
 		log.Printf("[web] both Search and SearchRegistry set; using SearchRegistry default")
 	}
 	return d
-}
-
-func defaultHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: httpTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// Allow up to 10 redirects but track cross-domain
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
-		},
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
-	}
 }
 
 // getCached returns cached content for a URL if still valid.
@@ -319,14 +302,20 @@ func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, e
 		if err == nil {
 			break
 		}
+		if errors.Is(err, errPrivateAddress) {
+			return "", &types.DriverError{Op: "Fetch", Device: "/dev/web", Err: err, Code: types.ErrPermission}
+		}
 		if i == len(urls)-1 || ctx.Err() != nil {
 			return "", fmt.Errorf("fetch failed: %w", err)
 		}
 	}
 	defer resp.Body.Close()
 
-	// Check for cross-domain redirect
+	// A redirect to another site was not followed (see stopAtOtherSites).
 	finalURL := resp.Request.URL.String()
+	if loc, err := resp.Location(); err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		finalURL = loc.String()
+	}
 	if isCrossDomainRedirect(fetchURL, finalURL) {
 		return fmt.Sprintf("Cross-domain redirect detected.\nOriginal: %s\nRedirected to: %s\n\nTo access the redirected content, call web_fetch with the new URL.", fetchURL, finalURL), nil
 	}
@@ -415,7 +404,7 @@ func isCrossDomainRedirect(originalURL, finalURL string) bool {
 	if orig.Host == "" || final.Host == "" {
 		return false
 	}
-	return orig.Host != final.Host
+	return !sameSite(orig, final)
 }
 
 // looksLikeHTML does a simple check for HTML content.

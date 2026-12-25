@@ -7,7 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`rnix apply` in a terminal shows the sub-tasks and asks before it runs them**,
+  as its help always said. With `--yes` or `--json`, or without a terminal, they
+  run at once as before.
+- **WebFetch no longer opens addresses on this machine and in private networks.**
+  Set `web.allow_private_network: true` in the global `config.yaml` to allow it.
+  Link-local addresses are always refused. Search backends are not affected.
+- Task lists (`TaskCreate`, `TaskList`, ...) are kept per project instead of one
+  for all.
+- An HTTP MCP server with configured headers that redirects to another host is an
+  error. Use the final address as its `url`.
+
+### Security
+
+- WebFetch reports a redirect to another site without contacting it.
+- A process can no longer call the MCP servers of an unrelated process.
+- Without `XDG_RUNTIME_DIR`, rnix refuses a socket directory in `/tmp` that
+  another user created or can write to.
+- A skill name with path separators can no longer place a link outside the skill
+  bundle of the Claude CLI.
+
 ### Fixed
+
+- The check for dangerous `Bash` commands looks at the commands that would run. It
+  catches more forms of deleting `/` or the home directory, and no longer blocks
+  words such as `reboot` in file names, commit messages and searches. It guards
+  against accidents only; it does not contain an agent.
 
 - **Supervisor**: pausing a supervised process no longer starts a second one next
   to it, and its supervisor waits until it is resumed. Pausing a supervisor pauses

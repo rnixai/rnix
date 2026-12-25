@@ -105,8 +105,8 @@ func daemonEnv() []string {
 func startDaemon() (<-chan struct{}, error) {
 	sockPath := SocketPath()
 	sockDir := filepath.Dir(sockPath)
-	if err := os.MkdirAll(sockDir, 0700); err != nil {
-		return nil, fmt.Errorf("create socket dir: %w", err)
+	if err := makeSocketDir(sockDir); err != nil {
+		return nil, err
 	}
 
 	logPath := stderrLogPath()
@@ -200,12 +200,12 @@ func writePIDFile(dir string, pid int) {
 // PrepareSocket removes the socket file a dead daemon left behind and records
 // this process as the daemon. The caller must hold the data directory lock.
 func PrepareSocket(sockPath string) error {
+	if err := makeSocketDir(filepath.Dir(sockPath)); err != nil {
+		return err
+	}
 	if client, err := tryConnect(sockPath); err == nil {
 		client.Close()
 		return fmt.Errorf("another daemon is already serving %s", sockPath)
-	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0700); err != nil {
-		return fmt.Errorf("create socket dir: %w", err)
 	}
 	cleanStaleSocket(sockPath)
 	writePIDFile(filepath.Dir(sockPath), os.Getpid())

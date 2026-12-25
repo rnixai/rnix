@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/rnixai/rnix/internal/types"
@@ -1618,7 +1619,41 @@ func SocketPath() string {
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
 		return filepath.Join(dir, "rnix", "rnix.sock")
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("rnix-%d", os.Getuid()), "rnix.sock")
+	return filepath.Join(sharedSocketDir(), "rnix.sock")
+}
+
+// sharedSocketDir is the socket directory used without XDG_RUNTIME_DIR. Its
+// parent is usually writable by everyone, so another user can create it first.
+func sharedSocketDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("rnix-%d", os.Getuid()))
+}
+
+// makeSocketDir creates the directory of a socket, and refuses to use the shared
+// one if it belongs to somebody else.
+func makeSocketDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	return checkSocketDir(dir)
+}
+
+// checkSocketDir reports an error if dir is the shared socket directory and
+// another user controls it: they could pose as the daemon.
+func checkSocketDir(dir string) error {
+	if dir != sharedSocketDir() {
+		return nil
+	}
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || !ownedByUser(info) || runtime.GOOS != "windows" && info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("socket directory %s is not a directory that only you can write to; remove it or set XDG_RUNTIME_DIR", dir)
+	}
+	return nil
 }
 
 // --- MCP CLI Wire Types (Story 48.3) ---

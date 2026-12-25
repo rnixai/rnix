@@ -189,8 +189,8 @@ func (s *Server) ListenAndServe(socketPath string) error {
 // Listen binds the socket. Clients can connect from now on, but are only
 // answered once Serve is called.
 func (s *Server) Listen(socketPath string) error {
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
-		return fmt.Errorf("ipc: create socket dir: %w", err)
+	if err := makeSocketDir(filepath.Dir(socketPath)); err != nil {
+		return fmt.Errorf("ipc: %w", err)
 	}
 
 	ln, err := net.Listen("unix", socketPath)

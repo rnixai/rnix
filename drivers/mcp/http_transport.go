@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -155,9 +156,34 @@ func NewHTTPTransport(cfg vfs.MCPConfig, opts ...HTTPTransportOption) *HTTPTrans
 			})
 		}
 	}
+	if len(t.resolvedHeaders) > 0 {
+		t.client = keepHeadersAtOrigin(t.client)
+	}
 	t.lastEventID.Store("")
 	t.status.Store(int32(vfs.MCPStatusDisconnected))
 	return t
+}
+
+// keepHeadersAtOrigin returns a copy of client that does not follow redirects to
+// another origin. net/http would send the configured headers along, and they
+// usually hold a token (it only drops Authorization and Cookie).
+func keepHeadersAtOrigin(client *http.Client) *http.Client {
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		from, to := via[0].URL, req.URL
+		upgrade := from.Scheme == "http" && to.Scheme == "https" && from.Port() == "" && to.Port() == ""
+		if !strings.EqualFold(from.Hostname(), to.Hostname()) || (from.Scheme != to.Scheme || from.Port() != to.Port()) && !upgrade {
+			return fmt.Errorf("refusing to send the configured headers to %s://%s; if that is the server's address, use it as the url in mcp.yaml", to.Scheme, to.Host)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(req, via)
+		}
+		return nil
+	}
+	return &c
 }
 
 // diag pushes a one-line diagnostic into the ring (surfaced by `rnix mcp logs`).

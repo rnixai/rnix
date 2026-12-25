@@ -1644,9 +1644,13 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 	shellDriver := drivershell.NewDriverWithOptions(drivershell.DriverOpts{Timeout: shellTimeout})
 	_ = devReg.RegisterWithDriver("/dev/shell", drivershell.FileFactory(shellDriver, "/dev/shell"), shellDriver)
-	webSearchRegistry, webHTTPClient := buildWebSearchRegistry(globalDir)
+	webSearchRegistry := buildWebSearchRegistry(globalDir)
+	allowPrivate, webWarn := config.ResolveWebAllowPrivateNetwork(filepath.Join(globalDir, "config.yaml"))
+	if webWarn != "" {
+		fmt.Fprintf(os.Stderr, "[config] warn: %s\n", webWarn)
+	}
 	webDriver := web.NewDriverWithOptions(web.DriverOpts{
-		HTTPClient:     webHTTPClient,
+		HTTPClient:     web.NewFetchClient(allowPrivate),
 		Extractor:      newLLMExtractor(driverReg, providersCfg),
 		SearchRegistry: webSearchRegistry,
 	})
@@ -1655,7 +1659,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	_ = devReg.RegisterWithDriver("/dev/lsp", lsp.FileFactory(lspDriver), lspDriver)
 	defer lspDriver.CloseAll()
 
-	// /dev/tasks (Story 33-2) — session-level task store, shared across processes
+	// /dev/tasks (Story 33-2) — session-level task lists, one per project
 	tasksDriver := tasks.NewDriver()
 	_ = devReg.RegisterWithDriver("/dev/tasks", tasks.FileFactory(tasksDriver), tasksDriver)
 
@@ -2321,7 +2325,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	// /dev/tty (Story 33-2) — user interaction via ask_user callback through IPC
-	ttyDriver := tty.NewDriver(func(ctx context.Context, questions []tty.Question) ([]tty.Answer, error) {
+	askUser := func(ctx context.Context, questions []tty.Question) ([]tty.Answer, error) {
 		questionsJSON, err := json.Marshal(questions)
 		if err != nil {
 			return nil, fmt.Errorf("marshal questions: %w", err)
@@ -2356,7 +2360,14 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("process cancelled while waiting for user response: %w", ctx.Err())
 		}
-	})
+	}
+	ttyDriver := tty.NewDriver(askUser)
+	intentDrv.ApprovePlan = func(ctx context.Context, caller types.PID, tree *intent.IntentTree) error {
+		if info, err := k.GetProcInfo(caller); err != nil || !strings.HasPrefix(info.Intent, intentdriver.ConfirmPlanPrefix) {
+			return nil
+		}
+		return approvePlan(ctx, tree, askUser)
+	}
 	_ = devReg.RegisterWithDriver("/dev/tty", tty.FileFactory(ttyDriver), ttyDriver)
 
 	// /dev/cron (Story 33-2) — scheduled recurring jobs
@@ -2664,7 +2675,7 @@ func (a *llmExtractorAdapter) Extract(ctx context.Context, content, prompt strin
 // API keys are resolved through .env-aware envLookup so project-level secrets
 // in .env files (not exported to the daemon's os.Environ) still work, matching
 // the LLM driver factory pattern.
-func buildWebSearchRegistry(globalDir string) (*web.SearchBackendRegistry, *http.Client) {
+func buildWebSearchRegistry(globalDir string) *web.SearchBackendRegistry {
 	daemonCwd, err := os.Getwd()
 	if err != nil {
 		log.Printf("[web] warning: os.Getwd failed: %v", err)
@@ -2695,9 +2706,9 @@ func buildWebSearchRegistry(globalDir string) (*web.SearchBackendRegistry, *http
 		if name, ok := registry.DefaultName(); ok {
 			log.Printf("[web] search backend configured from web-search.yaml: %s", name)
 		}
-		return registry, sharedClient
+		return registry
 	}
-	return web.BuildRegistryAuto(opts), sharedClient
+	return web.BuildRegistryAuto(opts)
 }
 
 // newLLMExtractor creates a ContentExtractor from the default LLM provider.

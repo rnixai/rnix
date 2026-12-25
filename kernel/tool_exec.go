@@ -531,10 +531,11 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 	targetIsMCP := strings.HasPrefix(cleanPath, mcpPathPrefix)
 	switch {
 	case targetIsMCP:
-		// MCP mounts stay path-gated (additive permit). Enforce the AllowedDevices
-		// whitelist so a process reaches only its own mounts.
-		if len(proc.AllowedDevices) > 0 && !deviceAllowed(cleanPath, proc.AllowedDevices) {
-			return "", fmt.Errorf("permission denied: device %s not in allowed list %v. "+
+		// MCP mounts stay path-gated (additive permit): a process reaches only its
+		// own mounts and those inherited through AllowedDevices, also when it is
+		// not restricted otherwise.
+		if !deviceAllowed(cleanPath, proc.AllowedDevices) && !deviceAllowed(cleanPath, proc.MCPMounts) {
+			return "", fmt.Errorf("permission denied: MCP server %s is not available to this process (allowed: %v). "+
 				"Child processes inherit the same device restrictions, so spawning a child will NOT grant access to this device. "+
 				"If you cannot finish the task with the devices you have, use complete to report what you accomplished and which capability was missing",
 				mapping.VFSPath, proc.AllowedDevices)

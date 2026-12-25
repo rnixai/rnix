@@ -7,25 +7,28 @@ import (
 	"fmt"
 
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/rnixai/rnix/internal/xsync"
 	"github.com/rnixai/rnix/vfs"
 )
 
-// TasksDriver implements the /dev/tasks VFS device.
+// TasksDriver implements the /dev/tasks VFS device. Each project has its own
+// task list, shared by the processes that work in it.
 type TasksDriver struct {
-	store *TaskStore
+	stores *xsync.SyncMap[string, *TaskStore] // by working directory
 }
 
 // compile-time interface check
 var _ vfs.ToolDescriptor = (*TasksDriver)(nil)
 
-// NewDriver creates a TasksDriver with a shared TaskStore.
+// NewDriver creates a TasksDriver.
 func NewDriver() *TasksDriver {
-	return &TasksDriver{store: NewTaskStore()}
+	return &TasksDriver{stores: xsync.NewSyncMap[string, *TaskStore]()}
 }
 
-// NewDriverWithStore creates a TasksDriver with an explicit TaskStore (for testing).
-func NewDriverWithStore(store *TaskStore) *TasksDriver {
-	return &TasksDriver{store: store}
+// storeFor returns the task list of the project at workDir.
+func (d *TasksDriver) storeFor(workDir string) *TaskStore {
+	store, _ := d.stores.LoadOrStore(workDir, NewTaskStore())
+	return store
 }
 
 // ToolDefs returns the tool definitions for the tasks device.
@@ -162,7 +165,7 @@ func (d *TasksDriver) ToolDefs() []vfs.ToolDef {
 
 // TasksFile implements vfs.VFSFile for /dev/tasks via write-then-read semantics.
 type TasksFile struct {
-	driver     *TasksDriver
+	store      *TaskStore
 	devicePath string
 	response   []byte
 	offset     int
@@ -245,13 +248,13 @@ func (f *TasksFile) handleCreate(data []byte) (*Task, error) {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("invalid status %q", req.Status), Code: types.ErrInvalid}
 	}
 
-	task := f.driver.store.Create(req.Subject, req.Description, status, req.Owner)
+	task := f.store.Create(req.Subject, req.Description, status, req.Owner)
 
 	for _, blockedID := range req.AddBlocks {
-		_ = f.driver.store.AddBlocks(task.ID, blockedID) // non-fatal: target may not exist yet
+		_ = f.store.AddBlocks(task.ID, blockedID) // non-fatal: target may not exist yet
 	}
 	for _, blockerID := range req.AddBlockedBy {
-		_ = f.driver.store.AddBlockedBy(task.ID, blockerID) // non-fatal
+		_ = f.store.AddBlockedBy(task.ID, blockerID) // non-fatal
 	}
 
 	return task, nil
@@ -277,7 +280,7 @@ func (f *TasksFile) handleUpdate(data []byte) (*Task, error) {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("invalid status %q", req.Status), Code: types.ErrInvalid}
 	}
 
-	task := f.driver.store.Update(req.ID, func(t *Task) {
+	task := f.store.Update(req.ID, func(t *Task) {
 		if req.Subject != "" {
 			t.Subject = req.Subject
 		}
@@ -296,10 +299,10 @@ func (f *TasksFile) handleUpdate(data []byte) (*Task, error) {
 	}
 
 	for _, blockedID := range req.AddBlocks {
-		_ = f.driver.store.AddBlocks(task.ID, blockedID)
+		_ = f.store.AddBlocks(task.ID, blockedID)
 	}
 	for _, blockerID := range req.AddBlockedBy {
-		_ = f.driver.store.AddBlockedBy(task.ID, blockerID)
+		_ = f.store.AddBlockedBy(task.ID, blockerID)
 	}
 
 	return task, nil
@@ -315,7 +318,7 @@ func (f *TasksFile) handleList(data []byte) ([]*Task, error) {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("invalid status filter %q", req.Status), Code: types.ErrInvalid}
 	}
 
-	tasks := f.driver.store.List(TaskStatus(req.Status))
+	tasks := f.store.List(TaskStatus(req.Status))
 	if tasks == nil {
 		tasks = []*Task{}
 	}
@@ -333,7 +336,7 @@ func (f *TasksFile) handleGet(data []byte) (*Task, error) {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("id is required"), Code: types.ErrInvalid}
 	}
 
-	task := f.driver.store.Get(req.ID)
+	task := f.store.Get(req.ID)
 	if task == nil {
 		return nil, &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("task %q not found", req.ID), Code: types.ErrNotFound}
 	}
@@ -394,7 +397,7 @@ func (f *TasksFile) Stat() (vfs.FileStat, error) {
 func FileFactory(driver *TasksDriver) vfs.VFSFileFactory {
 	return func(subpath string, flags vfs.OpenFlag, workDir string) (vfs.VFSFile, error) {
 		return &TasksFile{
-			driver:     driver,
+			store:      driver.storeFor(workDir),
 			devicePath: "/dev/tasks" + subpath,
 		}, nil
 	}

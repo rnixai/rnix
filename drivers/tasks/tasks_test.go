@@ -214,7 +214,7 @@ func writeAndRead(t *testing.T, f *TasksFile, data []byte) json.RawMessage {
 
 func TestTasksFile_Create(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	data, _ := json.Marshal(map[string]any{
 		"subject":     "New task",
@@ -238,7 +238,7 @@ func TestTasksFile_Create(t *testing.T) {
 
 func TestTasksFile_Update(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	// Create first
 	createData, _ := json.Marshal(map[string]any{"subject": "Original"})
@@ -262,7 +262,7 @@ func TestTasksFile_Update(t *testing.T) {
 
 func TestTasksFile_Get(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	// Create
 	createData, _ := json.Marshal(map[string]any{"subject": "My task"})
@@ -283,7 +283,7 @@ func TestTasksFile_Get(t *testing.T) {
 
 func TestTasksFile_Get_NotFound(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	data, _ := json.Marshal(map[string]any{"id": "nonexistent"})
 	err := f.Write(context.Background(), data)
@@ -298,7 +298,7 @@ func TestTasksFile_Get_NotFound(t *testing.T) {
 
 func TestTasksFile_List(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	// Create tasks
 	for _, subj := range []string{"A", "B", "C"} {
@@ -318,7 +318,7 @@ func TestTasksFile_List(t *testing.T) {
 
 func TestTasksFile_List_FilteredByStatus(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	// Create mixed status tasks
 	for _, subj := range []string{"A", "B"} {
@@ -340,7 +340,7 @@ func TestTasksFile_List_FilteredByStatus(t *testing.T) {
 
 func TestTasksFile_InvalidJSON(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	err := f.Write(context.Background(), []byte("not json"))
 	if err == nil {
@@ -354,7 +354,7 @@ func TestTasksFile_InvalidJSON(t *testing.T) {
 
 func TestTasksFile_Close(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
@@ -369,7 +369,7 @@ func TestTasksFile_Close(t *testing.T) {
 
 func TestTasksFile_Stat(t *testing.T) {
 	d := NewDriver()
-	f := &TasksFile{driver: d, devicePath: "/dev/tasks"}
+	f := &TasksFile{store: d.storeFor(""), devicePath: "/dev/tasks"}
 
 	stat, err := f.Stat()
 	if err != nil {
