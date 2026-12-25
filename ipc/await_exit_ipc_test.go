@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/kernel"
 )
 
@@ -87,6 +88,11 @@ func TestGdbDisconnect_LetsProcessRunOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	proc, _ := k.GetProcess(pid)
+	for deadline := time.Now().Add(5 * time.Second); proc.GetState() != types.StateRunning; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("process did not start")
+		}
+	}
 	g := dialClient(t, sock)
 	if _, err := g.AttachGdb(pid, func(GdbEvent) {}); err != nil {
 		t.Fatal(err)
