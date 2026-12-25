@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-25
+
+Theme: **Pick Up Where You Left Off** — processes on CLI providers continue their session, finished processes take a fraction of the disk space, and agents reach less by default.
+
+### Before You Upgrade
+
+- **Records of finished processes are compressed, and older versions of rnix cannot read them.** To keep them as they are, set this in `~/.config/rnix/config.yaml` before the new daemon starts:
+  ```yaml
+  gc:
+    compress_after_days: 0
+  ```
+  The first run works through all existing records in the background and can take several minutes.
+- **WebFetch refuses addresses on this machine and in private networks.** If your agents open a local server, set `web.allow_private_network: true` in the global `config.yaml`.
+- **`rnix apply` asks before it runs the sub-tasks when started in a terminal.** Pass `--yes` to skip the question.
+- **HTTP MCP servers with configured headers** must not redirect to another host. Configure the final address.
+- Coming from 0.17.0 or earlier, read the notes of the versions in between too. From 0.15.0 or earlier: old `raw.jsonl` files are deleted when the new daemon starts, unless you turn that off.
+- Restart the daemon after upgrading (`rnix daemon stop`).
+
 ### Added
 
 - **Resuming a process on a CLI provider continues its session** instead of
@@ -54,7 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catches more forms of deleting `/` or the home directory, and no longer blocks
   words such as `reboot` in file names, commit messages and searches. It guards
   against accidents only; it does not contain an agent.
-
 - **Supervisor**: pausing a supervised process no longer starts a second one next
   to it, and its supervisor waits until it is resumed. Pausing a supervisor pauses
   its children instead of ending them; `rnix resume` continues the tree.
