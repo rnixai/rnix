@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -1149,6 +1150,11 @@ func toInt(v any) (int, bool) {
 		return x, true
 	case int64:
 		return int(x), true
+	case uint64: // what the YAML decoder returns for non-negative integers
+		if x > math.MaxInt {
+			return 0, false
+		}
+		return int(x), true
 	case float64:
 		if x != float64(int(x)) {
 			return 0, false
@@ -1677,14 +1683,17 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	gcCfg := kernel.DefaultGcConfig()
 	intentCfg := defaultIntentLimits()
 	rawCaptureCfg := kernel.DefaultRawCaptureConfig()
+	memoryCfg := kernelmemory.DefaultMemoryConfig()
 	globalConfigPath := filepath.Join(globalDir, "config.yaml")
 	if _, err := os.Stat(globalConfigPath); err == nil {
 		data, err := os.ReadFile(globalConfigPath)
 		if err != nil {
+			gcCfg.RawRetentionDays, gcCfg.RawMaxTotalBytes = 0, 0 // the user may have turned them off
 			fmt.Fprintf(os.Stderr, "[kernel] warn: failed to read %s: %v\n", globalConfigPath, err)
 		} else if len(data) > 0 {
 			var parsed map[string]any
 			if err := yaml.Unmarshal(data, &parsed); err != nil {
+				gcCfg.RawRetentionDays, gcCfg.RawMaxTotalBytes = 0, 0
 				fmt.Fprintf(os.Stderr, "[kernel] warn: failed to parse %s: %v\n", globalConfigPath, err)
 			} else {
 				if immuneRaw, ok := parsed["immune"].(map[string]any); ok {
@@ -1717,8 +1726,15 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 						fmt.Fprintf(os.Stderr, "[kernel] warn: %s\n", w)
 					}
 				}
-				// Story 42.5 — gc retention policy. Zero / missing values keep
-				// gc disabled (AC#8: 全零 = 关闭). Invalid types log a warning and
+				if memoryRaw, ok := parsed["memory"]; ok && memoryRaw != nil {
+					var err error
+					if memoryCfg, err = kernelmemory.ParseMemorySection(memoryRaw); err != nil {
+						fmt.Fprintf(os.Stderr, "[kernel] warn: memory section of %s ignored: %v\n", globalConfigPath, err)
+					}
+				}
+				// Story 42.5 — gc retention policy. Zero / missing retention_days
+				// and max_entries keep process data (AC#8); the raw_* limits are
+				// on unless set to 0. Invalid types log a warning and
 				// fall through to the existing default.
 				if gcRaw, ok := parsed["gc"].(map[string]any); ok {
 					if v, ok := gcRaw["retention_days"]; ok {
@@ -1740,6 +1756,22 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 							gcCfg.IntervalSeconds = n
 						} else {
 							fmt.Fprintf(os.Stderr, "[kernel] warn: gc.interval_seconds invalid (%T %v), using default %d\n", v, v, gcCfg.IntervalSeconds)
+						}
+					}
+					if v, ok := gcRaw["raw_retention_days"]; ok {
+						if n, ok := toInt(v); ok {
+							gcCfg.RawRetentionDays = n
+						} else {
+							gcCfg.RawRetentionDays = 0 // deleting is final: do not guess
+							fmt.Fprintf(os.Stderr, "[kernel] warn: gc.raw_retention_days invalid (%T %v), limit is off\n", v, v)
+						}
+					}
+					if v, ok := gcRaw["raw_max_total_mb"]; ok {
+						if n, ok := toInt(v); ok {
+							gcCfg.RawMaxTotalBytes = int64(n) << 20
+						} else {
+							gcCfg.RawMaxTotalBytes = 0
+							fmt.Fprintf(os.Stderr, "[kernel] warn: gc.raw_max_total_mb invalid (%T %v), limit is off\n", v, v)
 						}
 					}
 				}
@@ -1774,7 +1806,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// (Fix H — same per-project root as steps/events); global memory and user
 	// profile stay under {globalDir}/memory, independent of daemon CWD.
 	var memStore *kernelmemory.MemoryStore
-	memoryCfg := kernelmemory.DefaultMemoryConfig()
 	if memoryCfg.Enabled {
 		globalMemDir := filepath.Join(globalDir, "memory")
 		memStore = kernelmemory.NewMemoryStore(globalMemDir, dataDir, memoryCfg)
@@ -1949,11 +1980,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		if providersCfg != nil {
 			defaultProv = providersCfg.DefaultProvider
 		}
-		wbCaller := &writebackLLMAdapter{
-			driverReg:       driverReg,
-			model:           memoryCfg.Writeback.Model,
-			defaultProvider: defaultProv,
-		}
+		wbCaller := newMemoryLLMCaller(driverReg, providersCfg, memoryCfg.Writeback.Model)
 		wbWorker := kernelmemory.NewWritebackWorker(memStore, wbCaller, memoryCfg.Writeback, defaultProv)
 		k.SetWritebackWorker(wbWorker)
 	}
@@ -2036,15 +2063,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		var recallCaller kernelmemory.LLMCaller
 		if memoryCfg.Writeback.Enabled {
 			// Reuse the writeback LLM adapter for recall summarization
-			defaultProv := ""
-			if providersCfg != nil {
-				defaultProv = providersCfg.DefaultProvider
-			}
-			recallCaller = &writebackLLMAdapter{
-				driverReg:       driverReg,
-				model:           memoryCfg.Writeback.Model,
-				defaultProvider: defaultProv,
-			}
+			recallCaller = newMemoryLLMCaller(driverReg, providersCfg, memoryCfg.Writeback.Model)
 		}
 		recallDriver := driversmemory.NewRecallDriver(recallIdx, recallCaller)
 		_ = devReg.RegisterWithDriver("/dev/memory/recall", driversmemory.RecallFileFactory(recallDriver), recallDriver)
@@ -2675,6 +2694,23 @@ func newLLMExtractor(driverReg *llm.DriverRegistry, cfg *llm.ProvidersConfig) we
 	return &llmExtractorAdapter{driver: driver, model: driver.Info().DefaultModel}
 }
 
+// newMemoryLLMCaller returns the LLM used to extract and summarize memories: the
+// default provider, with model if one is configured. It returns nil if there is
+// none or if it is a CLI provider, which is a full agent with its own tools and
+// must not be started on recorded conversations (see newLLMExtractor).
+func newMemoryLLMCaller(driverReg *llm.DriverRegistry, cfg *llm.ProvidersConfig, model string) kernelmemory.LLMCaller {
+	if cfg == nil {
+		return nil
+	}
+	name := cfg.ResolveDefaultProvider()
+	for _, p := range cfg.Providers {
+		if p.Name == name && llm.IsCLIDriver(p.Driver) {
+			return nil
+		}
+	}
+	return &writebackLLMAdapter{driverReg: driverReg, model: model, defaultProvider: name}
+}
+
 // writebackLLMAdapter adapts an llm.DriverRegistry to the kernelmemory.LLMCaller
 // interface for async writeback knowledge extraction (Story 35.3).
 type writebackLLMAdapter struct {
@@ -2684,15 +2720,12 @@ type writebackLLMAdapter struct {
 }
 
 func (a *writebackLLMAdapter) Call(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
-	providerName := a.model
-	if providerName == "" {
-		providerName = a.defaultProvider
-	}
-	driver, ok := a.driverReg.Get(providerName)
+	driver, ok := a.driverReg.Get(a.defaultProvider)
 	if !ok {
-		return "", fmt.Errorf("LLM provider %q not found for writeback", providerName)
+		return "", fmt.Errorf("LLM provider %q not found for writeback", a.defaultProvider)
 	}
 	resp, err := driver.Call(ctx, llm.LLMRequest{
+		Model:        a.model, // "" = the provider's default model
 		Intent:       userPrompt,
 		SystemPrompt: systemPrompt,
 		MaxTokens:    maxTokens,

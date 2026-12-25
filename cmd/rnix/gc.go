@@ -30,6 +30,15 @@ exceed the retention policy declared in ~/.config/rnix/config.yaml:
       max_entries: 500     # keep at most 500 historical entries
       interval_seconds: 3600
 
+Without retention_days and max_entries, process data is kept forever.
+
+The raw request captures (raw.jsonl), the largest file of a process, have
+limits of their own that are active by default. Resuming does not need them:
+
+    gc:
+      raw_retention_days: 30   # delete raw.jsonl older than 30 days; 0 = off
+      raw_max_total_mb: 10240  # delete the oldest beyond 10 GB in total; 0 = off
+
 Running and Suspended processes are NEVER eligible. Use --dry-run to preview
 before deletion. Bulk operations (>100 candidates) prompt for confirmation
 unless --force or --json is provided.`,
@@ -124,9 +133,9 @@ func runGcWithClient(client gcClient, out io.Writer, in io.Reader, dryRun, force
 			return fmt.Errorf("gc_dry_run: %w", err)
 		}
 		if jsonOut {
-			renderGcDryRunJSON(out, resp.Candidates)
+			renderGcDryRunJSON(out, resp)
 		} else {
-			renderGcDryRunTable(out, resp.Candidates)
+			renderGcDryRunTable(out, resp)
 		}
 		return nil
 	}
@@ -164,8 +173,14 @@ func runGcWithClient(client gcClient, out io.Writer, in io.Reader, dryRun, force
 // renderGcDryRunTable formats the candidate list as a UTF-friendly table for
 // the terminal (AC#4 output schema). RED PHASE: emits the header so tests can
 // detect the column ordering, but candidate rows are stubbed.
-func renderGcDryRunTable(w io.Writer, candidates []ipc.GcCandidateWire) {
-	if w == nil {
+func renderGcDryRunTable(w io.Writer, resp *ipc.GcDryRunResponse) {
+	if w == nil || resp == nil {
+		return
+	}
+	candidates := resp.Candidates
+	if resp.KeepsProcesses {
+		fmt.Fprintln(w, "Process data is kept forever: neither gc.retention_days nor gc.max_entries is set in config.yaml.")
+		renderGcRaw(w, resp)
 		return
 	}
 	// DEAD_AT holds RFC3339Nano timestamps (~30 chars). Reserve 32 to keep
@@ -185,16 +200,26 @@ func renderGcDryRunTable(w io.Writer, candidates []ipc.GcCandidateWire) {
 	} else {
 		fmt.Fprintln(w, "No candidates match the active retention policy.")
 	}
+	renderGcRaw(w, resp)
+}
+
+// renderGcRaw prints what a dry run found among the raw request captures.
+func renderGcRaw(w io.Writer, resp *ipc.GcDryRunResponse) {
+	if resp.RawFiles > 0 {
+		fmt.Fprintf(w, "%d raw request captures (raw.jsonl), %s, exceed gc.raw_retention_days or gc.raw_max_total_mb and are deleted automatically.\n",
+			resp.RawFiles, formatBytesIEC(resp.RawBytes))
+	}
 }
 
 // renderGcDryRunJSON emits the AC#4 JSON schema:
 //
 //	{"ok": true, "dry_run": true, "candidates": [{"uuid":"...","dead_at":"...",
 //	 "size_bytes":N,"reason":"age"}, ...]}
-func renderGcDryRunJSON(w io.Writer, candidates []ipc.GcCandidateWire) {
-	if w == nil {
+func renderGcDryRunJSON(w io.Writer, resp *ipc.GcDryRunResponse) {
+	if w == nil || resp == nil {
 		return
 	}
+	candidates := resp.Candidates
 	if candidates == nil {
 		candidates = []ipc.GcCandidateWire{}
 	}
@@ -202,6 +227,10 @@ func renderGcDryRunJSON(w io.Writer, candidates []ipc.GcCandidateWire) {
 		"ok":         true,
 		"dry_run":    true,
 		"candidates": candidates,
+
+		"keeps_processes": resp.KeepsProcesses,
+		"raw_files":       resp.RawFiles,
+		"raw_bytes":       resp.RawBytes,
 	}
 	data, _ := json.Marshal(payload)
 	fmt.Fprintln(w, string(data))
@@ -216,6 +245,10 @@ func renderGcStats(w io.Writer, resp *ipc.GcResponse) {
 	prefix := ui.KernelStyle.Render("[gc]")
 	fmt.Fprintf(w, "%s Removed %d processes, freed %s\n",
 		prefix, resp.RemovedCount, formatBytesIEC(resp.FreedBytes))
+	if resp.RawFiles > 0 {
+		fmt.Fprintf(w, "%s Removed %d raw request captures, freed %s\n",
+			prefix, resp.RawFiles, formatBytesIEC(resp.RawBytes))
+	}
 }
 
 // renderGcStatsJSON emits the AC#5 JSON schema:
@@ -234,6 +267,8 @@ func renderGcStatsJSON(w io.Writer, resp *ipc.GcResponse) {
 		"removed_count": resp.RemovedCount,
 		"freed_bytes":   resp.FreedBytes,
 		"removed_uuids": uuids,
+		"raw_files":     resp.RawFiles,
+		"raw_bytes":     resp.RawBytes,
 	}
 	data, _ := json.Marshal(payload)
 	fmt.Fprintln(w, string(data))

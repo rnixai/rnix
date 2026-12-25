@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **raw.jsonl files are deleted automatically**: those not written to for 30 days, and the oldest beyond 10 GB in total. To keep them, set `gc.raw_retention_days` and `gc.raw_max_total_mb` to 0 before starting the new daemon. Other process data is still kept, and `rnix gc --dry-run` says so.
+- Skills that the default agent picks by itself no longer restrict its tools. Limits set by the parent process still apply.
+- Memory extraction and recall summaries are not run on CLI providers.
 - An agent or skill whose declared tools are **all** unrecognised now fails to start with an explicit error; unknown names are logged. Previously they were dropped silently. (Skills that rnix auto-selects for an agent with no tool list of its own only log a warning.)
 - A provider whose `api_key_env` is configured but unset now fails with an authentication error naming the variable, without sending a request. Remove `api_key_env` for endpoints that need no key.
 - Resuming a process on a CLI provider (`claude-cli`, `codex-cli`, `cursor-cli`, `qwen-cli`) now prints a warning: the external session cannot be continued, so the task starts over. The input given with `--new-input` and the previous result are passed along, and these processes are no longer auto-compacted.
@@ -40,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The default agent no longer adds most installed skills to its system prompt: common words are ignored, and at most 3 matching skills (40 KB) are loaded. Chinese intents can match skills described in Chinese.
+- Memory extraction sends the end of the conversation, at most about 64 KB, instead of the complete step and event files, and uses `memory.writeback.model` as a model name.
+- The `memory` section of `config.yaml` takes effect; `memory.writeback.enabled: false` turns extraction off.
+- Whole numbers in the `gc`, `checkpoint`, `raw_capture` and `intent` sections of `config.yaml` were ignored.
+- The immune system counts only calls made by the process itself, reports a repeated anomaly once until its count doubles, and leaves failed runs out of the baseline. False positives recorded by earlier versions are removed at startup.
 - Stopping and immediately starting the daemon, or several commands starting it at once, no longer resumes a task twice or leaves two daemons running.
 - The daemon reliably exits on SIGTERM; previously the signal was sometimes ignored.
 - The daemon accepts requests only after all devices are registered, so tasks resumed at startup keep their full tool set.

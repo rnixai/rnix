@@ -267,7 +267,7 @@ func TestATDD_50_2_SynergyDrivenSelectionFlip(t *testing.T) {
 	flk.llmMode.Store(0)
 	k.SetStemEpsilon(0)
 
-	proc := spawnStemAndWait502(t, k, "analyze code deeply", 5*time.Second)
+	proc := spawnStemAndWait502(t, k, "code analysis deeply", 5*time.Second)
 
 	if len(proc.Skills) < 2 {
 		t.Fatalf("expected ≥2 skills, got %d: %v", len(proc.Skills), proc.Skills)
@@ -378,7 +378,7 @@ func TestATDD_50_2_ProgressiveConvergence(t *testing.T) {
 	flk.llmMode.Store(0)
 	k.SetStemEpsilon(0)
 
-	proc0 := spawnStemAndWait502(t, k, "analyze code deeply", 5*time.Second)
+	proc0 := spawnStemAndWait502(t, k, "code analysis deeply", 5*time.Second)
 
 	if len(proc0.Skills) < 2 {
 		t.Fatalf("phase 0: expected ≥2 skills, got %d: %v", len(proc0.Skills), proc0.Skills)
@@ -399,7 +399,7 @@ func TestATDD_50_2_ProgressiveConvergence(t *testing.T) {
 
 	// --- Phase 3: 累积后翻转 ---
 	flk.llmMode.Store(0)
-	proc3 := spawnStemAndWait502(t, k, "analyze code deeply", 5*time.Second)
+	proc3 := spawnStemAndWait502(t, k, "code analysis deeply", 5*time.Second)
 
 	if len(proc3.Skills) < 2 {
 		t.Fatalf("phase 3: expected ≥2 skills, got %d: %v", len(proc3.Skills), proc3.Skills)
@@ -430,7 +430,7 @@ func TestATDD_50_2_ControlGroup_EpsilonPureExploration(t *testing.T) {
 	// --- ε=0: 翻转发生（正组）---
 	flk.llmMode.Store(0)
 	k.SetStemEpsilon(0)
-	procGreedy := spawnStemAndWait502(t, k, "analyze code deeply", 5*time.Second)
+	procGreedy := spawnStemAndWait502(t, k, "code analysis deeply", 5*time.Second)
 
 	if len(procGreedy.Skills) < 2 {
 		t.Fatalf("greedy: expected ≥2 skills, got %v", procGreedy.Skills)
@@ -441,7 +441,7 @@ func TestATDD_50_2_ControlGroup_EpsilonPureExploration(t *testing.T) {
 
 	// --- ε=1: 原序保持（对照组）---
 	k.SetStemEpsilon(1.0)
-	procExplore := spawnStemAndWait502(t, k, "analyze code deeply", 5*time.Second)
+	procExplore := spawnStemAndWait502(t, k, "code analysis deeply", 5*time.Second)
 
 	if len(procExplore.Skills) < 2 {
 		t.Fatalf("explore: expected ≥2 skills, got %v", procExplore.Skills)

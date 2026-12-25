@@ -283,7 +283,7 @@ func TestATDD_51_4_INT_006_ReRankSkillOrder(t *testing.T) {
 	k.SetStemEpsilon(0) // pure greedy
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestATDD_51_4_INT_002_EpsilonPureGreedy(t *testing.T) {
 	k.SetStemEpsilon(0)
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -373,7 +373,7 @@ func TestATDD_51_4_INT_002_EpsilonPureExplore(t *testing.T) {
 	k.SetStemEpsilon(1.0) // pure explore — skip rerank
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -500,7 +500,7 @@ func TestATDD_51_4_INT_004_FinishProcessRecordCombo(t *testing.T) {
 	k.SetStemEpsilon(1.0) // skip rerank — we only care about RecordCombo
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code and run tests", agent, SpawnOpts{})
+	pid, err := k.Spawn("run the code analysis tool", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -624,7 +624,7 @@ func TestATDD_51_4_INT_008_ConcurrentSpawnReRank(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			agent := testStemAgentForReRank()
-			pid, err := k.Spawn("analyze code", agent, SpawnOpts{})
+			pid, err := k.Spawn("code analysis", agent, SpawnOpts{})
 			if err != nil {
 				t.Errorf("goroutine %d: Spawn failed: %v", idx, err)
 				return
@@ -674,7 +674,7 @@ func TestATDD_51_4_INT_009_ReRankNoDataNeutral(t *testing.T) {
 	k.SetStemEpsilon(0)
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -762,7 +762,7 @@ func TestATDD_51_4_INT_011_NilGuardNoPanic(t *testing.T) {
 	// Deliberately NOT setting reputationStore/synergyMatrix
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn should succeed without reputation/synergy: %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -370,6 +371,54 @@ func (s *ImmuneStore) LoadAllProfiles() (map[string]*NormalProfile, error) {
 	return profiles, nil
 }
 
+// immuneSyscalls are the calls a process makes itself, the only events that
+// describe its behavior. Everything else on the event stream is left out:
+// driver events (Driver*), whose number depends on how the model chunks its
+// output, and events the kernel emits about a process (HeartbeatMonitor, Kill,
+// Suspend, Compact, ...).
+var immuneSyscalls = map[string]struct{}{
+	"Open": {}, "Read": {}, "Write": {}, "Close": {},
+	"Mount": {}, "Unmount": {},
+	"CtxAlloc": {}, "CtxRead": {}, "CtxWrite": {},
+	"Spawn": {}, "SpawnSupervisor": {}, "SpawnThread": {}, "JoinThread": {},
+	"SpawnCoroutine": {}, "ResumeCoroutine": {}, "Yield": {},
+	"Signal": {}, "SignalTree": {}, "SigBlock": {}, "SigUnblock": {}, "Recv": {},
+}
+
+func isImmuneSyscall(name string) bool {
+	_, ok := immuneSyscalls[name]
+	return ok
+}
+
+// baselineSamples returns the samples that describe normal behavior: runs that
+// ended normally and took measurable time (replayed and test runs take none).
+// Counts recorded before immuneSyscalls existed are reduced to it.
+func baselineSamples(samples []BehaviorSample) []BehaviorSample {
+	out := make([]BehaviorSample, 0, len(samples))
+	for _, s := range samples {
+		if !s.ExitNormal || s.DurationMs <= 0 {
+			continue
+		}
+		counts := make(map[string]int, len(s.SyscallCounts))
+		for name, n := range s.SyscallCounts {
+			if isImmuneSyscall(name) {
+				counts[name] = n
+			}
+		}
+		s.SyscallCounts = counts
+		out = append(out, s)
+	}
+	return out
+}
+
+// dropForeignMetrics removes statistics of events that are not syscalls from a
+// profile saved by an earlier version.
+func dropForeignMetrics(p *NormalProfile) {
+	for _, m := range []map[string]float64{p.SyscallMean, p.SyscallStdDev, p.SyscallMax} {
+		maps.DeleteFunc(m, func(name string, _ float64) bool { return !isImmuneSyscall(name) })
+	}
+}
+
 // --- BehaviorCollector: runtime behavior aggregation ---
 
 // BehaviorCollector monitors a single process and aggregates SyscallEvent data.
@@ -381,6 +430,26 @@ type BehaviorCollector struct {
 	startTime     time.Time
 	syscallCounts map[string]int
 	deviceAccess  map[string]struct{}
+	reported      map[string]int // syscall → count at the last alert
+}
+
+// realertFactor is how far a count must grow past the last alert before the
+// same syscall of the same process is reported again.
+const realertFactor = 2
+
+// shouldReport records an alert for syscall at count and reports whether it is
+// new: the first for this syscall, or a clear escalation of the last one.
+func (c *BehaviorCollector) shouldReport(syscall string, count int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if last, ok := c.reported[syscall]; ok && count < last*realertFactor {
+		return false
+	}
+	if c.reported == nil {
+		c.reported = make(map[string]int)
+	}
+	c.reported[syscall] = count
+	return true
 }
 
 // NewBehaviorCollector creates a new BehaviorCollector for the given process.
@@ -895,6 +964,7 @@ func (d *ImmuneDaemon) Start() error {
 			return err
 		}
 		for tpl, p := range profiles {
+			dropForeignMetrics(p)
 			d.profiles[immuneScopedKey(projectID, tpl)] = p
 		}
 
@@ -904,7 +974,15 @@ func (d *ImmuneDaemon) Start() error {
 			threats = []ThreatSignature{}
 		}
 		// One-time hygiene pass (IN-3 F3): dedup + TTL + cap, rewrite on change.
+		// Signatures of events that are not syscalls are false positives of
+		// earlier versions and go too.
+		loaded := len(threats)
+		threats = slices.DeleteFunc(threats, func(t ThreatSignature) bool {
+			return t.Type == AnomalySyscallFreq && !isImmuneSyscall(t.Metric)
+		})
+		foreign := len(threats) != loaded
 		cleaned, changed := cleanThreats(threats, d.config.ThreatTTLDays, d.config.MaxThreats, now)
+		changed = changed || foreign
 		d.threats[projectID] = cleaned
 		if changed {
 			if err := sub.RewriteThreats(cleaned); err != nil {
@@ -986,8 +1064,12 @@ func (d *ImmuneDaemon) AgentTemplateForPID(pid types.PID) string {
 // signature. This kills the "first call hits a known threat" determinstic
 // false positive (signatures used to short-circuit before any count check)
 // and keeps Alert.Deviation an actual current measurement (provenance).
+//
+// Only calls made by the process itself count (immuneSyscalls), and a syscall
+// that stays above its limit is reported once, then again each time its count
+// doubles.
 func (d *ImmuneDaemon) OnSyscallEvent(pid types.PID, event types.SyscallEvent) {
-	if d == nil {
+	if d == nil || !isImmuneSyscall(event.Syscall) {
 		return
 	}
 
@@ -1023,7 +1105,7 @@ func (d *ImmuneDaemon) OnSyscallEvent(pid types.PID, event types.SyscallEvent) {
 	// Statistical anomaly detection: lifetime syscall count vs baseline.
 	currentCount := collector.GetSyscallCount(event.Syscall)
 	alert := detector.CheckSyscallAnomaly(pid, agentTpl, event.Syscall, currentCount, profile)
-	if alert == nil {
+	if alert == nil || !collector.shouldReport(event.Syscall, currentCount) {
 		return
 	}
 
@@ -1130,7 +1212,7 @@ func (d *ImmuneDaemon) updateProfile(projectID, agentTemplate string) {
 		return
 	}
 
-	profile := ComputeProfile(agentTemplate, samples, d.config.MinSamples)
+	profile := ComputeProfile(agentTemplate, baselineSamples(samples), d.config.MinSamples)
 	if profile == nil {
 		return
 	}

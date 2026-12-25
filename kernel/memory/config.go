@@ -79,6 +79,28 @@ func DefaultMemoryConfig() MemoryConfig {
 	}
 }
 
+// ParseMemorySection applies the memory section of config.yaml to the defaults.
+// Fields that are absent keep their default. A section that cannot be read is
+// reported and leaves all defaults in place.
+func ParseMemorySection(section any) (MemoryConfig, error) {
+	cfg := DefaultMemoryConfig()
+	data, err := yaml.Marshal(section)
+	if err != nil {
+		return cfg, err
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return DefaultMemoryConfig(), err
+	}
+	def := DefaultMemoryConfig()
+	if cfg.Store.MemoryCharLimit <= 0 {
+		cfg.Store.MemoryCharLimit = def.Store.MemoryCharLimit
+	}
+	if cfg.Store.UserCharLimit <= 0 {
+		cfg.Store.UserCharLimit = def.Store.UserCharLimit
+	}
+	return cfg, nil
+}
+
 // ParseMemoryConfig parses YAML bytes into a MemoryConfig.
 // Missing fields retain their zero values; callers should merge with DefaultMemoryConfig
 // if they want defaults for unset fields.

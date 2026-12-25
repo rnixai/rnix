@@ -8,7 +8,7 @@ Rnix 自 Epic 56 起为每个进程的 LLM 调用记录原始请求与响应（H
 
 - **默认开启**（CAP-4 红线）。`raw_capture.enabled: true`。
 - 每次 `reasonStep` 内一次成功的 LLM 读响应后，kernel 把当次原始请求 / 响应追加为 **一行 NDJSON** 到 `<dataDir>/steps/<uuid>/raw.jsonl`。
-- `raw.jsonl` 与 `steps.jsonl` / `events.jsonl` / `ctx-profile.json` / `process-meta.json` 同目录、同生命周期，受现有 gc 策略统一清理。
+- `raw.jsonl` 与 `steps.jsonl` / `events.jsonl` / `ctx-profile.json` / `process-meta.json` 同目录，但有自己的保留期和总体积上限，默认生效（见「留存」）。
 - 56.2 / 56.3 完成后 7 个 driver（3 个 API + 4 个 CLI）的 Call 与 Stream 路径都会产生 `raw.jsonl`。`raw.jsonl` 文件采用 **lazy creation**——首次成功写入才 `O_CREATE`；driver 一次都没产生 capture 时该文件不会出现，避免在 `<uuid>/` 目录留空文件。
 
 ## 配置（`~/.config/rnix/config.yaml`）
@@ -20,7 +20,7 @@ raw_capture:
 ```
 
 - `enabled: false` → 全局关闭，所有进程不再写 `raw.jsonl`。
-- `max_output_bytes` 上限只截断**单条记录内的字段**（如某次响应 body），不截断累计写入量；累计上限走 gc。
+- `max_output_bytes` 上限只截断**单条记录内的字段**（如某次响应 body），不截断累计写入量；累计上限见「留存」。
 - 配置是 **kernel 级正交配置**，与 `features` profile 完全独立——baseline profile 不会让 raw 记录关闭。
 
 ## 落盘格式
@@ -92,9 +92,22 @@ raw_capture:
 
 进程不会因截断中断；语义对齐 `drivers/mcp/transport.go::truncateResultLocked`。`max_output_bytes` 与 `ReadAllRaw` 内 `bufio.Scanner` 上限是一致语义（per-record 行长度），不会出现「截断后仍读不回来」的内部矛盾。
 
-## 留存（gc 复用）
+## 留存
 
-`raw.jsonl` 落在 `.rnix/data/steps/<uuid>/` 内，受 `kernel/gc.go` 的 `retention_days` + `max_entries` 整目录清理覆盖；Running / Suspended 进程永久豁免。本 story 不新增 gc 代码。
+`raw.jsonl` 通常是一个进程最大的文件，恢复进程时用不到，所以单独限制，**默认生效**：
+
+```yaml
+# ~/.config/rnix/config.yaml
+gc:
+  raw_retention_days: 30   # 删除 30 天没有写入的 raw.jsonl；0 = 关闭
+  raw_max_total_mb: 10240  # 所有项目合计超过 10 GB 时从最旧的开始删；0 = 关闭
+```
+
+- daemon 启动时和之后每 `gc.interval_seconds` 检查一次，只删 `raw.jsonl`，同目录的其他文件不动。删除不可恢复；要保留历史记录，请在升级后首次启动 daemon 之前把两项设为 0。
+- 进程表里的进程（运行中、挂起）不删，但计入总体积。
+- 这两项的值写错，或 `config.yaml` 无法读取、无法解析时，不删除任何 `raw.jsonl`。
+- `rnix gc --dry-run` 会显示将被删除的数量和体积。
+- 整个进程目录的清理（`retention_days` / `max_entries`）仍默认关闭，见 [process-resumption.md](process-resumption.md)。
 
 ## 故障容忍
 

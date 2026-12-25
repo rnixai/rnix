@@ -96,8 +96,8 @@ func TestSpawn_StemAgentDifferentiation(t *testing.T) {
 	}
 
 	// Verify skills were loaded via differentiation
-	if len(proc.AllowedDevices) == 0 {
-		t.Error("expected AllowedDevices to be populated after stem differentiation")
+	if len(proc.StemSelected) == 0 {
+		t.Error("expected skills to be selected after stem differentiation")
 	}
 
 }

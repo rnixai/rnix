@@ -150,8 +150,7 @@ func TestWritebackWorker_AnalyzeForSkill_Diverse(t *testing.T) {
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
-	stepsData, _ := os.ReadFile(filepath.Join(stepsDir, "steps.jsonl"))
-	suggestion := w.analyzeForSkill(stepsData)
+	suggestion := w.analyzeForSkill(filepath.Join(stepsDir, "steps.jsonl"))
 	if suggestion == nil {
 		t.Error("expected analyzeForSkill to return non-nil suggestion for diverse tool calls")
 	}
@@ -180,8 +179,7 @@ func TestWritebackWorker_AnalyzeForSkill_TooFewUnique(t *testing.T) {
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
-	stepsData, _ := os.ReadFile(filepath.Join(stepsDir, "steps.jsonl"))
-	suggestion := w.analyzeForSkill(stepsData)
+	suggestion := w.analyzeForSkill(filepath.Join(stepsDir, "steps.jsonl"))
 	if suggestion != nil {
 		t.Error("expected analyzeForSkill to return nil when < 3 unique tools")
 	}
@@ -208,8 +206,7 @@ func TestWritebackWorker_AnalyzeForSkill_TooFewTotal(t *testing.T) {
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
-	stepsData, _ := os.ReadFile(filepath.Join(stepsDir, "steps.jsonl"))
-	suggestion := w.analyzeForSkill(stepsData)
+	suggestion := w.analyzeForSkill(filepath.Join(stepsDir, "steps.jsonl"))
 	if suggestion != nil {
 		t.Error("expected analyzeForSkill to return nil when total tool calls < 5")
 	}
@@ -235,8 +232,7 @@ func TestWritebackWorker_AnalyzeForSkill_NoToolCalls(t *testing.T) {
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
-	stepsData, _ := os.ReadFile(filepath.Join(stepsDir, "steps.jsonl"))
-	suggestion := w.analyzeForSkill(stepsData)
+	suggestion := w.analyzeForSkill(filepath.Join(stepsDir, "steps.jsonl"))
 	if suggestion != nil {
 		t.Error("expected analyzeForSkill to return nil when no tool_call actions")
 	}

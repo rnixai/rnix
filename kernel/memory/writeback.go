@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -184,29 +185,29 @@ func (w *WritebackWorker) getCaller() LLMCaller {
 
 // processJob performs the full knowledge extraction pipeline for one job.
 func (w *WritebackWorker) processJob(job writebackJob) {
-	// 1. Read steps.jsonl
+	// 1. Incremental recall index update (Story 35.4), which needs no LLM
+	if w.recallIndex != nil {
+		if err := w.recallIndex.IndexProcess(job.UUID, job.StepsDir); err != nil {
+			log.Printf("[writeback] recall index update failed uuid=%s: %v", job.UUID, err)
+		}
+	}
+
+	// 2. Build the extraction prompt from the end of the conversation
 	stepsPath := filepath.Join(job.StepsDir, "steps.jsonl")
-	stepsData, err := os.ReadFile(stepsPath)
+	userPrompt, err := buildExtractionPrompt(stepsPath)
 	if err != nil {
 		log.Printf("[writeback] failed to read steps uuid=%s: %v", job.UUID, err)
 		return
 	}
 
-	// 2. Read events.jsonl (best effort)
-	eventsPath := filepath.Join(job.StepsDir, "events.jsonl")
-	eventsData, _ := os.ReadFile(eventsPath)
-
-	// 3. Build extraction prompt
-	userPrompt := w.buildExtractionPrompt(stepsData, eventsData)
-
-	// 4. Get LLM caller
+	// 3. Get LLM caller
 	caller := w.getCaller()
 	if caller == nil {
 		log.Printf("[writeback] no LLM caller available, skipping uuid=%s", job.UUID)
 		return
 	}
 
-	// 5. Call auxiliary LLM
+	// 4. Call auxiliary LLM
 	ctx, cancel := context.WithTimeout(context.Background(), writebackLLMTimeout)
 	defer cancel()
 
@@ -217,14 +218,14 @@ func (w *WritebackWorker) processJob(job writebackJob) {
 		return
 	}
 
-	// 6. Parse structured knowledge entries
+	// 5. Parse structured knowledge entries
 	entries, err := parseExtractionResponse(resp)
 	if err != nil {
 		log.Printf("[writeback] failed to parse LLM response uuid=%s: %v", job.UUID, err)
 		return
 	}
 
-	// 7. Write each entry to MemoryStore
+	// 6. Write each entry to MemoryStore
 	written := 0
 	for _, entry := range entries {
 		target := entry.Target
@@ -242,35 +243,23 @@ func (w *WritebackWorker) processJob(job writebackJob) {
 		log.Printf("[writeback] extracted %d knowledge entries from uuid=%s", written, job.UUID)
 	}
 
-	// 8. Incremental recall index update (Story 35.4)
-	if w.recallIndex != nil {
-		if err := w.recallIndex.IndexProcess(job.UUID, job.StepsDir); err != nil {
-			log.Printf("[writeback] recall index update failed uuid=%s: %v", job.UUID, err)
-		}
-	}
-
-	// 9. Skill suggestion (Story 35.5)
+	// 7. Skill suggestion (Story 35.5)
 	if w.skillWriter != nil {
-		suggestion := w.analyzeForSkill(stepsData)
+		suggestion := w.analyzeForSkill(stepsPath)
 		if suggestion != nil {
 			w.suggestSkill(suggestion, job.UUID)
 		}
 	}
 }
 
-// buildExtractionPrompt constructs the user prompt for the auxiliary LLM,
-// including the conversation steps data and optional events data.
-func (w *WritebackWorker) buildExtractionPrompt(stepsData []byte, eventsData []byte) string {
-	var b strings.Builder
-	b.WriteString("## Conversation Steps\n\n")
-	b.Write(stepsData)
-
-	if len(eventsData) > 0 {
-		b.WriteString("\n\n## Syscall Events\n\n")
-		b.Write(eventsData)
+// buildExtractionPrompt constructs the user prompt for the auxiliary LLM from
+// the recorded steps. Its size is bounded, see transcriptMaxBytes.
+func buildExtractionPrompt(stepsPath string) (string, error) {
+	transcript, err := readTranscript(stepsPath)
+	if err != nil {
+		return "", err
 	}
-
-	return b.String()
+	return "## Conversation\n\n" + transcript, nil
 }
 
 // parseExtractionResponse parses the LLM response into extraction entries.
@@ -324,18 +313,19 @@ func ShouldExtract(cfg WritebackConfig, exitCode int, exitReason string, stepsDi
 	}
 	// Quick scan: count tool_call actions in steps.jsonl
 	stepsPath := filepath.Join(stepsDir, "steps.jsonl")
-	toolCalls := countToolCalls(stepsPath)
-	return toolCalls >= cfg.TriggerThreshold
+	return countToolCalls(stepsPath, cfg.TriggerThreshold) >= cfg.TriggerThreshold
 }
 
-// countToolCalls scans steps.jsonl and counts entries with action == "tool_call".
+// countToolCalls scans steps.jsonl and counts entries with action == "tool_call",
+// stopping at limit: it runs while the process is being reaped, and the file
+// can be hundreds of megabytes.
 //
 // Story 72.1 AC2: the count feeds ShouldExtract's `toolCalls >= TriggerThreshold`
 // gate, so an undercount does not merely lose a log line — knowledge extraction
 // silently fails to trigger when it should. The former 1 MB scanner limit caused
 // exactly that, and the read error was not even checked. The count remains
 // best-effort (signature unchanged), but a read failure now leaves a breadcrumb.
-func countToolCalls(path string) int {
+func countToolCalls(path string, limit int) int {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0
@@ -343,17 +333,22 @@ func countToolCalls(path string) int {
 	defer f.Close()
 
 	count := 0
+	if limit <= 0 {
+		return 0
+	}
 	scanErr := jsonl.Scan(f, path, func(line []byte) error {
 		// Lightweight extraction: only parse the "action" field
 		var partial struct {
 			Action string `json:"action"`
 		}
 		if json.Unmarshal(line, &partial) == nil && partial.Action == "tool_call" {
-			count++
+			if count++; count >= limit {
+				return errEnough
+			}
 		}
 		return nil
 	})
-	if scanErr != nil {
+	if scanErr != nil && !errors.Is(scanErr, errEnough) {
 		log.Printf("[writeback] countToolCalls read error for %s: %v (count may be low: %d)", path, scanErr, count)
 	}
 	return count
@@ -376,21 +371,27 @@ type skillSuggestionResponse struct {
 
 // analyzeForSkill checks if a completed process has reusable workflow patterns.
 // Returns a skill suggestion if a pattern is detected, nil otherwise.
-func (w *WritebackWorker) analyzeForSkill(stepsData []byte) *skillSuggestion {
+func (w *WritebackWorker) analyzeForSkill(stepsPath string) *skillSuggestion {
+	f, err := os.Open(stepsPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
 	// Parse steps to extract tool call sequences
 	var toolCalls []string
-	for line := range strings.SplitSeq(string(stepsData), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
+	err = jsonl.Scan(f, stepsPath, func(line []byte) error {
 		var step struct {
 			Action string `json:"action"`
 			Tool   string `json:"tool"`
 		}
-		if json.Unmarshal([]byte(line), &step) == nil && step.Action == "tool_call" && step.Tool != "" {
+		if json.Unmarshal(line, &step) == nil && step.Action == "tool_call" && step.Tool != "" {
 			toolCalls = append(toolCalls, step.Tool)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil
 	}
 
 	// Check minimum diversity: >= 3 different tool paths

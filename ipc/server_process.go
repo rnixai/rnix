@@ -800,6 +800,8 @@ func (s *Server) handleGc(conn net.Conn, _ json.RawMessage) {
 		RemovedCount: result.RemovedCount,
 		FreedBytes:   result.FreedBytes,
 		RemovedUUIDs: result.RemovedUUIDs,
+		RawFiles:     result.RawFiles,
+		RawBytes:     result.RawBytes,
 	}
 	payload, err := json.Marshal(resp)
 	if err != nil {
@@ -826,7 +828,12 @@ func (s *Server) handleGcDryRun(conn net.Conn, _ json.RawMessage) {
 			Reason:    c.Reason,
 		})
 	}
-	resp := GcDryRunResponse{OK: true, DryRun: true, Candidates: cands}
+	cfg := s.kern.GcCfg()
+	resp := GcDryRunResponse{
+		OK: true, DryRun: true, Candidates: cands,
+		RawFiles: result.RawFiles, RawBytes: result.RawBytes,
+		KeepsProcesses: cfg.RetentionDays == 0 && cfg.MaxEntries == 0,
+	}
 	payload, err := json.Marshal(resp)
 	if err != nil {
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "internal", Message: fmt.Sprintf("marshal gc_dry_run: %v", err)}})

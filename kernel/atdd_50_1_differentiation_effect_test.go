@@ -2,7 +2,6 @@ package kernel
 
 import (
 	gocontext "context"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -173,8 +172,8 @@ func newDifferentiationKernel(t *testing.T, llmFactory func() vfs.VFSFile, withD
 // =============================================================================
 
 func TestATDD_50_1_DifferentiatedAgent_ToolCallSucceeds(t *testing.T) {
-	// Differentiated stem agent loads skill "code-analysis" → AllowedDevices
-	// includes /dev/fs → tool_call to /dev/fs succeeds → LLM returns complete.
+	// Differentiated stem agent loads skill "code-analysis" and stays
+	// unrestricted → tool_call to /dev/fs succeeds → LLM returns complete.
 	seqFile := &sequenceLLMFile{
 		responses: [][]byte{
 			makeToolCallResponse("/dev/fs", map[string]any{"path": "/test.go"}, 10),
@@ -209,9 +208,10 @@ func TestATDD_50_1_DifferentiatedAgent_ToolCallSucceeds(t *testing.T) {
 		t.Fatal("expected differentiated skills, got none")
 	}
 
-	// Verify AllowedDevices includes /dev/fs (capability was granted)
-	if !slices.Contains(proc.AllowedDevices, "/dev/fs") {
-		t.Errorf("differentiated agent AllowedDevices = %v, expected to contain /dev/fs", proc.AllowedDevices)
+	// Skills picked by keyword add instructions; they do not restrict an agent
+	// that declares no tools of its own.
+	if len(proc.AllowedDevices) != 0 {
+		t.Errorf("differentiated agent AllowedDevices = %v, want no restriction", proc.AllowedDevices)
 	}
 }
 
@@ -392,7 +392,7 @@ func TestATDD_50_1_ReRank_HighReputationSkillPromoted(t *testing.T) {
 	k.SetStemEpsilon(0) // pure greedy: deterministic rerank
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestATDD_50_1_ReRank_EpsilonExploration_PreservesOriginal(t *testing.T) {
 	k.SetStemEpsilon(1.0) // pure explore: skip rerank
 
 	agent := testStemAgentForReRank()
-	pid, err := k.Spawn("analyze code deeply", agent, SpawnOpts{})
+	pid, err := k.Spawn("code analysis deeply", agent, SpawnOpts{})
 	if err != nil {
 		t.Fatalf("Spawn failed: %v", err)
 	}

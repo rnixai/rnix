@@ -62,10 +62,10 @@ func TestATDD_42_5_CLI_002_DryRun_Table_Header(t *testing.T) {
 	// Use canonical 36-char UUIDs so gcTruncateUUID is a passthrough.
 	uuid1 := "11111111-aaaa-bbbb-cccc-000000000001"
 	uuid2 := "22222222-aaaa-bbbb-cccc-000000000002"
-	renderGcDryRunTable(&buf, []ipc.GcCandidateWire{
+	renderGcDryRunTable(&buf, &ipc.GcDryRunResponse{Candidates: []ipc.GcCandidateWire{
 		{UUID: uuid1, DeadAt: "2026-04-16T08:30:00Z", SizeBytes: 5 * 1024 * 1024, Reason: "age"},
 		{UUID: uuid2, DeadAt: "2026-04-17T14:20:33Z", SizeBytes: 12 * 1024 * 1024, Reason: "age,count"},
-	})
+	}})
 
 	out := buf.String()
 	mustContain := []string{
@@ -85,7 +85,7 @@ func TestATDD_42_5_CLI_002_DryRun_Table_Header(t *testing.T) {
 
 	// Empty candidates should render "No candidates" message.
 	buf.Reset()
-	renderGcDryRunTable(&buf, nil)
+	renderGcDryRunTable(&buf, &ipc.GcDryRunResponse{})
 	if !strings.Contains(buf.String(), "No candidates") {
 		t.Errorf("empty candidate list must mention \"No candidates\"; got %q", buf.String())
 	}
@@ -97,9 +97,9 @@ func TestATDD_42_5_CLI_002_DryRun_Table_Header(t *testing.T) {
 
 func TestATDD_42_5_CLI_003_DryRun_JSON_Schema(t *testing.T) {
 	var buf bytes.Buffer
-	renderGcDryRunJSON(&buf, []ipc.GcCandidateWire{
+	renderGcDryRunJSON(&buf, &ipc.GcDryRunResponse{Candidates: []ipc.GcCandidateWire{
 		{UUID: "uuid-1", DeadAt: "2026-04-16T08:30:00Z", SizeBytes: 1024, Reason: "age"},
-	})
+	}})
 
 	var parsed map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
@@ -127,7 +127,7 @@ func TestATDD_42_5_CLI_003_DryRun_JSON_Schema(t *testing.T) {
 
 	// Nil candidates → empty array, not null.
 	buf.Reset()
-	renderGcDryRunJSON(&buf, nil)
+	renderGcDryRunJSON(&buf, &ipc.GcDryRunResponse{})
 	var parsedNil map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &parsedNil); err != nil {
 		t.Fatalf("nil candidates not valid JSON: %v", err)
@@ -299,10 +299,10 @@ func TestATDD_42_5_CLI_008_JSON_Implies_Force(t *testing.T) {
 
 // mockGcClient implements the gcClient interface for CLI-008.
 type mockGcClient struct {
-	dryRun  *ipc.GcDryRunResponse
-	gc      *ipc.GcResponse
-	dryErr  error
-	gcErr   error
+	dryRun   *ipc.GcDryRunResponse
+	gc       *ipc.GcResponse
+	dryErr   error
+	gcErr    error
 	dryCalls int
 	gcCalls  int
 }
@@ -378,8 +378,8 @@ func TestATDD_42_5_CLI_StubSanity_RunGc(t *testing.T) {
 		flagGcJSON = prevJSON
 		flagGcDryRun = prevDryRun
 	}()
-	flagGcJSON = false   // do not pollute stdout in this stub-sanity check
-	flagGcDryRun = true  // prevent destructive client.Gc() if daemon is alive
+	flagGcJSON = false  // do not pollute stdout in this stub-sanity check
+	flagGcDryRun = true // prevent destructive client.Gc() if daemon is alive
 
 	err := runGc(gcCmd, nil)
 	// runGc returns nil even on error (it sets exitCode and lets cobra root

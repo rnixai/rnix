@@ -74,7 +74,7 @@ gc:
 
 边界：
 - `retention_days` 与 `max_entries` 同时配置时取并集（命中任一即清理）。
-- 全零关闭整个 gc daemon，magic 默认值。
+- 两项都为 0（默认）时不清理进程目录，`rnix gc --dry-run` 会直接说明。`raw.jsonl` 另有默认生效的上限，见 [raw-request-logging.md](raw-request-logging.md#留存)；它不影响恢复。
 - Running/Suspended 永远豁免（即使 `dead_at` 字段为空且 `created_at` 已超期）。
 - `proc-info.json` 损坏 / `dead_at` 字段为空 → 保守跳过，warning 日志。
 

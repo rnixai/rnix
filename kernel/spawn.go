@@ -208,7 +208,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			var fromMemory bool
 			var availableSkillCount int
 			if k.diffMemory != nil {
-				if remembered, ok := k.diffMemory.Lookup(intent, 0); ok {
+				if remembered, ok := k.diffMemory.Lookup(intent, 0); ok && len(remembered) <= maxRememberedStemSkills {
 					matchedNames = remembered
 					for _, name := range remembered {
 						matchResults = append(matchResults, StemMatchResult{Name: name, Score: -1})
@@ -270,13 +270,18 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 				}
 			}
 			if matchErr == nil && len(matchedNames) > 0 && effectiveSkillLoader != nil {
+				limit := maxStemSkills
+				if fromMemory {
+					limit = maxRememberedStemSkills
+				}
+				loaded, tooLarge := loadStemSkills(matchedNames, limit, effectiveSkillLoader)
+				agent.Skills = append(agent.Skills, loaded...)
 				var loadedNames []string
-				for _, skillName := range matchedNames {
-					skillInfo, loadErr := effectiveSkillLoader(skillName)
-					if loadErr == nil {
-						agent.Skills = append(agent.Skills, skillInfo)
-						loadedNames = append(loadedNames, skillName)
-					}
+				for _, info := range loaded {
+					loadedNames = append(loadedNames, info.Manifest.Name)
+				}
+				if len(tooLarge) > 0 {
+					k.emitLog(proc, 0, types.LogOutput, fmt.Sprintf("differentiating: too large to load automatically: %v", tooLarge), "")
 				}
 				if len(loadedNames) > 0 {
 					k.emitLog(proc, 0, types.LogOutput, fmt.Sprintf("differentiating: loading skills %v", loadedNames), "")
@@ -344,19 +349,19 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		// intersection) and the authoritative tool names (→ AllowedTools, set just
 		// below). Legacy device-path declarations still pass through unchanged.
 		agentAllowed := agent.AllowedTools()
+		if len(proc.StemSelected) > 0 && len(agent.Manifest.Tools) == 0 {
+			// These skills were picked by keyword for an agent that declares no
+			// tools. The guess adds instructions; it must not take tools away, or
+			// a word in the intent decides whether the agent can write files.
+			// Limits set by the parent still apply below.
+			agentAllowed = nil
+		}
 		agentTools, agentDevices := k.normalizeDeclaredAllowedTools(agentAllowed)
 		if len(agentAllowed) > 0 && len(agentTools) == 0 && len(agentDevices) == 0 {
 			// Something was declared but nothing resolved. Empty whitelists mean
 			// "unrestricted", so continuing would grant every tool.
-			if len(agent.Manifest.Tools) > 0 || len(proc.StemSelected) == 0 {
-				return 0, fmt.Errorf("spawn: agent %q declares allowed tools %v but none is a known tool name (use names such as Read, Bash; patterns like Bash(git:*) are not supported)",
-					agent.Manifest.Name, agentAllowed)
-			}
-			// The only declarations come from skills the kernel picked itself for
-			// an agent that declares no tools: that agent is unrestricted with or
-			// without them, so a foreign skill's syntax must not fail the spawn.
-			log.Printf("[kernel] pid=%d auto-selected skills %v declare no known tool in %v; not restricting tools",
-				proc.PID, proc.StemSelected, agentAllowed)
+			return 0, fmt.Errorf("spawn: agent %q declares allowed tools %v but none is a known tool name (use names such as Read, Bash; patterns like Bash(git:*) are not supported)",
+				agent.Manifest.Name, agentAllowed)
 		}
 		if len(opts.AllowedDevices) > 0 && len(agentDevices) > 0 {
 			inter := intersectDevices(opts.AllowedDevices, agentDevices)

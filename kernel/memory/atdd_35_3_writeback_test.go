@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -409,24 +410,15 @@ func TestWritebackWorker_ProcessJob_SecurityScanReject(t *testing.T) {
 
 // 35.3-UNIT-019: buildExtractionPrompt includes steps summary
 func TestWritebackWorker_BuildExtractionPrompt(t *testing.T) {
-	store := newTestStore(t)
-	caller := &mockLLMCaller{}
-	cfg := WritebackConfig{Enabled: true}
-
-	w := NewWritebackWorker(store, caller, cfg, "default")
-
-	dir := t.TempDir()
-	stepsDir := writeStepsJSONL(t, dir, []string{"tool_call", "plan", "tool_call", "complete"})
-
-	stepsPath := filepath.Join(stepsDir, "steps.jsonl")
-	stepsData, err := os.ReadFile(stepsPath)
+	stepsDir := writeStepsJSONL(t, t.TempDir(), []string{"tool_call", "plan", "tool_call", "complete"})
+	prompt, err := buildExtractionPrompt(filepath.Join(stepsDir, "steps.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	prompt := w.buildExtractionPrompt(stepsData, nil)
-	if prompt == "" {
-		t.Error("expected non-empty extraction prompt")
+	for _, want := range []string{"step 1: tool_call", "step 4: complete"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt lacks %q: %q", want, prompt)
+		}
 	}
 }
 

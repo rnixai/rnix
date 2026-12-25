@@ -207,7 +207,7 @@ func TestOnSyscallEvent_ConcurrentFlush_NoSignatureLoss(t *testing.T) {
 	stddev := map[string]float64{}
 	names := make([]string, 0, syscallCount)
 	for i := range syscallCount {
-		name := "Syscall" + string(rune('A'+i))
+		name := []string{"Open", "Read", "Write", "Close", "Spawn", "Signal", "CtxRead", "CtxWrite"}[i]
 		names = append(names, name)
 		mean[name] = 2.0
 		stddev[name] = 0.5
@@ -506,19 +506,21 @@ func TestIN3_DossierReproduction_NoFalsePositive(t *testing.T) {
 	dir := t.TempDir()
 	seed := NewImmuneStore(filepath.Join(dir, "global"))
 
+	// 卷宗里的 Shutdown 是内核事件，已不参与统计；换成仍被统计的 Unmount，
+	// 使三重门真正被走到。
 	// 卷宗形态：60x 签名（数周前铸）+ 已自愈 baseline
 	if err := seed.RewriteThreats([]ThreatSignature{{
 		ID: "threat-1783474043358057557", Type: AnomalySyscallFreq,
-		AgentTemplate: "sa-orchestrator", Metric: "Shutdown",
+		AgentTemplate: "sa-orchestrator", Metric: "Unmount",
 		Threshold: 60.0, CreatedAt: time.Now().AddDate(0, 0, -20),
 	}}); err != nil {
 		t.Fatalf("RewriteThreats: %v", err)
 	}
 	if err := seed.SaveProfile(&NormalProfile{
 		AgentTemplate: "sa-orchestrator", SampleCount: 81,
-		SyscallMean:   map[string]float64{"Shutdown": 0.148},
-		SyscallStdDev: map[string]float64{"Shutdown": 0.50},
-		SyscallMax:    map[string]float64{"Shutdown": 2},
+		SyscallMean:   map[string]float64{"Unmount": 0.148},
+		SyscallStdDev: map[string]float64{"Unmount": 0.50},
+		SyscallMax:    map[string]float64{"Unmount": 2},
 	}); err != nil {
 		t.Fatalf("SaveProfile: %v", err)
 	}
@@ -534,16 +536,16 @@ func TestIN3_DossierReproduction_NoFalsePositive(t *testing.T) {
 	suspended := false
 	daemon.SetSuspendFunc(func(pid types.PID) error { suspended = true; return nil })
 
-	// 新进程首次（正常）调用 Shutdown
+	// 新进程首次（正常）调用 Unmount
 	pid := types.PID(2389)
 	daemon.OnProcessStart(pid, "sa-orchestrator", "global")
-	daemon.OnSyscallEvent(pid, types.SyscallEvent{PID: pid, Syscall: "Shutdown"})
+	daemon.OnSyscallEvent(pid, types.SyscallEvent{PID: pid, Syscall: "Unmount"})
 
 	if suspended {
-		t.Error("P0: first normal Shutdown must NOT suspend in enforce mode")
+		t.Error("P0: first normal Unmount must NOT suspend in enforce mode")
 	}
 	if len(daemon.GetAlerts()) != 0 {
-		t.Error("first normal Shutdown must not produce an alert")
+		t.Error("first normal Unmount must not produce an alert")
 	}
 	if got := len(daemon.GetThreats()); got != 1 {
 		t.Errorf("no new signature must be minted, want 1 got %d", got)

@@ -17,6 +17,7 @@ import (
 )
 
 type scriptedRequest struct {
+	Model    string `json:"model"`
 	Messages []struct {
 		Role    string `json:"role"`
 		Content any    `json:"content"`

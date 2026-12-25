@@ -12,12 +12,28 @@ package kernel
 //     normalizeGcConfig; 0 uses the default (3600 = 1 hour).
 //
 // Both retention rules are AND-relaxed: a candidate matching either rule is
-// reaped. When both are zero, gc is fully disabled (AC#8).
+// reaped. When both are zero, process data is kept forever (AC#8).
+//
+// raw.jsonl has rules of its own, on by default. It is by far the largest file
+// of a process and only used to inspect old requests; resume does not need it.
+//
+//   - RawRetentionDays: raw.jsonl not written to for this many days is deleted.
+//     0 disables the rule.
+//   - RawMaxTotalBytes: when all raw.jsonl files together exceed this, the
+//     oldest are deleted until they fit. 0 disables the rule.
 type GcConfig struct {
-	RetentionDays   int
-	MaxEntries      int
-	IntervalSeconds int
+	RetentionDays    int
+	MaxEntries       int
+	IntervalSeconds  int
+	RawRetentionDays int
+	RawMaxTotalBytes int64
 }
+
+// retainsProcesses reports whether a rule for whole process directories is on.
+func (c GcConfig) retainsProcesses() bool { return c.RetentionDays > 0 || c.MaxEntries > 0 }
+
+// prunesRaw reports whether a rule for raw.jsonl is on.
+func (c GcConfig) prunesRaw() bool { return c.RawRetentionDays > 0 || c.RawMaxTotalBytes > 0 }
 
 const (
 	defaultGcIntervalSeconds = 3600
@@ -26,17 +42,23 @@ const (
 	// from overflowing int64 (~106752 days = 292 years). 36500 ≈ 100 years is
 	// well below the wrap point and any realistic retention horizon.
 	maxGcRetentionDays = 36500
+
+	defaultRawRetentionDays = 30
+	defaultRawMaxTotalBytes = 10 << 30
 )
 
-// DefaultGcConfig returns the policy default: gc disabled, scan period 1 hour.
+// DefaultGcConfig returns the policy default: process data is kept, raw
+// captures are limited, scan period 1 hour.
 //
-// Zero RetentionDays + zero MaxEntries means gc is OFF until the user opts in
-// via ~/.config/rnix/config.yaml (AC#8: 全零 = 关闭).
+// Zero RetentionDays + zero MaxEntries means process directories are not
+// collected until the user opts in via ~/.config/rnix/config.yaml (AC#8).
 func DefaultGcConfig() GcConfig {
 	return GcConfig{
-		RetentionDays:   0,
-		MaxEntries:      0,
-		IntervalSeconds: defaultGcIntervalSeconds,
+		RetentionDays:    0,
+		MaxEntries:       0,
+		IntervalSeconds:  defaultGcIntervalSeconds,
+		RawRetentionDays: defaultRawRetentionDays,
+		RawMaxTotalBytes: defaultRawMaxTotalBytes,
 	}
 }
 
@@ -56,6 +78,8 @@ func normalizeGcConfig(cfg GcConfig) GcConfig {
 	if cfg.MaxEntries < 0 {
 		cfg.MaxEntries = 0
 	}
+	cfg.RawRetentionDays = min(max(cfg.RawRetentionDays, 0), maxGcRetentionDays)
+	cfg.RawMaxTotalBytes = max(cfg.RawMaxTotalBytes, 0)
 	if cfg.IntervalSeconds == 0 {
 		cfg.IntervalSeconds = defaultGcIntervalSeconds
 	} else if cfg.IntervalSeconds < minGcIntervalSeconds {
@@ -71,12 +95,11 @@ func (k *KernelImpl) SetGcConfig(cfg GcConfig) {
 	k.gcCfg = normalizeGcConfig(cfg)
 }
 
-// GcCfg returns the active gc policy. If never set (zero-value KernelImpl),
-// returns DefaultGcConfig() which is "gc disabled, scan every 3600s" — safe
-// degradation matching AC#8.
+// GcCfg returns the active gc policy. If never set (zero-value KernelImpl), no
+// rule is active: a kernel nobody configured must not delete anything.
 func (k *KernelImpl) GcCfg() GcConfig {
 	if k.gcCfg.IntervalSeconds == 0 {
-		return DefaultGcConfig()
+		return normalizeGcConfig(GcConfig{})
 	}
 	return k.gcCfg
 }

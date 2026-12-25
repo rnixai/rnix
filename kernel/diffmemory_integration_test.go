@@ -82,11 +82,11 @@ func TestSpawn_StemAgentDifferentiationMemory_RecordAndReuse(t *testing.T) {
 	}
 
 	// Both spawns should produce processes with skills
-	if len(proc1.AllowedDevices) == 0 {
-		t.Error("first spawn: expected AllowedDevices to be populated")
+	if len(proc1.StemSelected) == 0 {
+		t.Error("first spawn: expected skills to be selected")
 	}
-	if len(proc2.AllowedDevices) == 0 {
-		t.Error("second spawn: expected AllowedDevices to be populated (from memory)")
+	if len(proc2.StemSelected) == 0 {
+		t.Error("second spawn: expected skills to be selected (from memory)")
 	}
 }
 
@@ -132,8 +132,8 @@ func TestSpawn_StemAgentDifferentiationMemory_FallbackToMatch(t *testing.T) {
 	}
 
 	// Should still have skills loaded (via keyword matching fallback)
-	if len(proc.AllowedDevices) == 0 {
-		t.Error("expected AllowedDevices to be populated via keyword matching fallback")
+	if len(proc.StemSelected) == 0 {
+		t.Error("expected skills to be selected via keyword matching fallback")
 	}
 
 	// Should now be recorded in memory for next time
@@ -261,8 +261,8 @@ func TestE2E_StemDifferentiation_MemoryReuse(t *testing.T) {
 	}
 
 	// Verify second process also has skills (loaded from memory path)
-	if len(proc2.AllowedDevices) == 0 {
-		t.Error("expected second spawn to have AllowedDevices (from memory reuse)")
+	if len(proc2.StemSelected) == 0 {
+		t.Error("expected second spawn to have skills (from memory reuse)")
 	}
 }
 
@@ -313,7 +313,7 @@ func TestE2E_StemDifferentiation_NormalizedIntentReuse(t *testing.T) {
 	}
 
 	// Verify both processes loaded skills
-	if len(proc2.AllowedDevices) == 0 {
+	if len(proc2.StemSelected) == 0 {
 		t.Error("expected second spawn with reordered intent to reuse memory path")
 	}
 }

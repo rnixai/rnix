@@ -47,6 +47,11 @@ type GcResult struct {
 	FreedBytes   int64
 	RemovedUUIDs []string
 	Candidates   []GcCandidate
+
+	// raw.jsonl files deleted, or to be deleted in a dry run. They are not part
+	// of the counts above: the processes they belong to stay.
+	RawFiles int
+	RawBytes int64
 }
 
 // RunGc scans .rnix/data/steps/ for terminated processes and removes those
@@ -58,14 +63,14 @@ type GcResult struct {
 // daemon callers always pass true.
 //
 // Returns a zero-value result + nil error when:
-//   - gc is disabled (both retention dials zero) — equivalent no-op
+//   - gc is disabled (no rule configured) — equivalent no-op
 //   - .rnix/data/steps/ does not exist — empty data dir
 //   - the scan yields zero candidates — nothing to reap today
 func (k *KernelImpl) RunGc(dryRun bool, force bool) (GcResult, error) {
 	_ = force // reserved for daemon vs CLI semantics; daemon always force=true
 
 	cfg := k.GcCfg()
-	if cfg.RetentionDays == 0 && cfg.MaxEntries == 0 {
+	if !cfg.retainsProcesses() && !cfg.prunesRaw() {
 		// AC#8:全零 = 关闭 → treat as success no-op
 		return GcResult{}, nil
 	}
@@ -75,7 +80,19 @@ func (k *KernelImpl) RunGc(dryRun bool, force bool) (GcResult, error) {
 	k.gcMu.Lock()
 	defer k.gcMu.Unlock()
 
-	// Collect live UUIDs from procTable to protect running processes.
+	var result GcResult
+	baseDirs := AllBaseDirs(k.dataDir)
+	if cfg.retainsProcesses() {
+		k.collectProcessDirs(baseDirs, cfg, dryRun, &result)
+	}
+	if cfg.prunesRaw() {
+		k.pruneRawCaptures(baseDirs, cfg, dryRun, &result)
+	}
+	return result, nil
+}
+
+// liveUUIDs returns the UUIDs in the process table, which gc must not touch.
+func (k *KernelImpl) liveUUIDs() map[string]bool {
 	live := make(map[string]bool)
 	if k.procTable != nil {
 		k.procTable.Range(func(_ types.PID, p *Process) bool {
@@ -85,11 +102,74 @@ func (k *KernelImpl) RunGc(dryRun bool, force bool) (GcResult, error) {
 			return true
 		})
 	}
+	return live
+}
 
-	var result GcResult
+// pruneRawCaptures applies the raw.jsonl rules over all projects together.
+//
+// Files of processes in the process table are kept but count toward the total.
+func (k *KernelImpl) pruneRawCaptures(baseDirs []string, cfg GcConfig, dryRun bool, result *GcResult) {
+	type rawFile struct {
+		uuid, path string
+		size       int64
+		modified   time.Time
+	}
+	var files []rawFile
+	var total int64
+	for _, baseDir := range baseDirs {
+		stepsDir := filepath.Join(baseDir, "steps")
+		entries, err := os.ReadDir(stepsDir)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[gc] warn: read %s: %v", stepsDir, err)
+			}
+			continue
+		}
+		for _, entry := range entries {
+			path := filepath.Join(stepsDir, entry.Name(), "raw.jsonl")
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			files = append(files, rawFile{entry.Name(), path, info.Size(), info.ModTime()})
+			total += info.Size()
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].modified.Before(files[j].modified) })
 
-	// GC each per-project data directory independently.
-	for _, baseDir := range AllBaseDirs(k.dataDir) {
+	var cutoff time.Time
+	if cfg.RawRetentionDays > 0 {
+		cutoff = time.Now().Add(-time.Duration(cfg.RawRetentionDays) * 24 * time.Hour)
+	}
+	for _, f := range files {
+		expired := f.modified.Before(cutoff)
+		tooMuch := cfg.RawMaxTotalBytes > 0 && total > cfg.RawMaxTotalBytes
+		if !expired && !tooMuch {
+			break // the rest is newer and the total only shrinks
+		}
+		// Checked per file: the process may have been resumed since the scan.
+		if k.liveUUIDs()[f.uuid] {
+			continue
+		}
+		if !dryRun {
+			if err := os.Remove(f.path); err != nil {
+				log.Printf("[gc] warn: remove %s: %v", f.path, err)
+				continue
+			}
+		}
+		total -= f.size
+		result.RawFiles++
+		result.RawBytes += f.size
+	}
+}
+
+// collectProcessDirs applies the retention rules for whole process directories
+// to each per-project data directory independently.
+func (k *KernelImpl) collectProcessDirs(baseDirs []string, cfg GcConfig, dryRun bool, result *GcResult) {
+	// Collect live UUIDs from procTable to protect running processes.
+	live := k.liveUUIDs()
+
+	for _, baseDir := range baseDirs {
 		stepsDir := filepath.Join(baseDir, "steps")
 		candidates, err := scanGcCandidates(stepsDir, cfg)
 		if err != nil {
@@ -132,13 +212,24 @@ func (k *KernelImpl) RunGc(dryRun bool, force bool) (GcResult, error) {
 			result.RemovedUUIDs = append(result.RemovedUUIDs, c.UUID)
 		}
 	}
-	return result, nil
+}
+
+// runGcLogged is one background run.
+func (k *KernelImpl) runGcLogged(kind string) {
+	result, err := k.RunGc(false, true)
+	if err != nil {
+		log.Printf("[gc] warn: %s run: %v", kind, err)
+	}
+	if result.RemovedCount > 0 || result.RawFiles > 0 {
+		log.Printf("[gc] removed %d processes (%d bytes) and %d raw captures (%d bytes)",
+			result.RemovedCount, result.FreedBytes, result.RawFiles, result.RawBytes)
+	}
 }
 
 // StartGcDaemon launches the background gc loop that periodically reaps
 // terminated process directories per the active GcCfg (Story 42.5 AC#7, #8).
 //
-// Disabled config (both RetentionDays and MaxEntries == 0) returns immediately
+// Disabled config (every rule 0) returns immediately
 // with a "[gc] disabled" log; otherwise it ticks every IntervalSeconds and
 // invokes RunGc(false, true). Ctx cancellation cleanly exits the goroutine.
 //
@@ -147,19 +238,17 @@ func (k *KernelImpl) RunGc(dryRun bool, force bool) (GcResult, error) {
 // first reap.
 func (k *KernelImpl) StartGcDaemon(ctx context.Context) {
 	cfg := k.GcCfg()
-	if cfg.RetentionDays == 0 && cfg.MaxEntries == 0 {
+	if !cfg.retainsProcesses() && !cfg.prunesRaw() {
 		log.Printf("[gc] disabled (no retention policy configured)")
 		return
 	}
 
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
-	log.Printf("[gc] enabled: retention_days=%d max_entries=%d interval=%s",
-		cfg.RetentionDays, cfg.MaxEntries, interval)
+	log.Printf("[gc] enabled: retention_days=%d max_entries=%d raw_retention_days=%d raw_max_total_bytes=%d interval=%s",
+		cfg.RetentionDays, cfg.MaxEntries, cfg.RawRetentionDays, cfg.RawMaxTotalBytes, interval)
 
 	// First run immediately (skip the warm-up wait for AC#7's "first-immediate-run").
-	if _, err := k.RunGc(false, true); err != nil {
-		log.Printf("[gc] warn: initial run: %v", err)
-	}
+	k.runGcLogged("initial")
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -169,9 +258,7 @@ func (k *KernelImpl) StartGcDaemon(ctx context.Context) {
 			log.Printf("[gc] daemon stopped")
 			return
 		case <-ticker.C:
-			if _, err := k.RunGc(false, true); err != nil {
-				log.Printf("[gc] warn: periodic run: %v", err)
-			}
+			k.runGcLogged("periodic")
 		}
 	}
 }

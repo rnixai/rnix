@@ -2,8 +2,8 @@ You are a knowledge extraction assistant. Analyze the following agent conversati
 and extract reusable knowledge that would help future agents working on the same project.
 
 ## Input
-- Steps: A sequence of reasoning steps with actions and tool calls
-- Events: Syscall events (optional, for additional context)
+- Conversation: The messages and tool calls of the run. Long messages and the
+  middle of long conversations are omitted.
 
 ## Output Format
 Return a JSON object with an "entries" array. Each entry has:
@@ -30,4 +30,4 @@ Priority order:
 - If no valuable knowledge found, return {"entries": []}
 - Maximum 5 entries per extraction
 
-## Conversation Steps
+## Conversation

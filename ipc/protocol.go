@@ -644,6 +644,8 @@ type GcResponse struct {
 	RemovedCount int      `json:"removed_count"`
 	FreedBytes   int64    `json:"freed_bytes"`
 	RemovedUUIDs []string `json:"removed_uuids"`
+	RawFiles     int      `json:"raw_files,omitempty"` // raw.jsonl files deleted from processes that stay
+	RawBytes     int64    `json:"raw_bytes,omitempty"`
 }
 
 // GcDryRunResponse is the response for MethodGcDryRun.
@@ -651,6 +653,11 @@ type GcDryRunResponse struct {
 	OK         bool              `json:"ok"`
 	DryRun     bool              `json:"dry_run"`
 	Candidates []GcCandidateWire `json:"candidates"`
+	RawFiles   int               `json:"raw_files,omitempty"` // raw.jsonl files to delete from processes that stay
+	RawBytes   int64             `json:"raw_bytes,omitempty"`
+	// KeepsProcesses is set when no retention rule is configured, so process
+	// data is never collected.
+	KeepsProcesses bool `json:"keeps_processes,omitempty"`
 }
 
 // MarshalJSON ensures RemovedUUIDs is `[]` instead of `null` when nil — JSON
