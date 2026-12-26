@@ -88,8 +88,10 @@ func TestCall_ServerThatDoesNotRead(t *testing.T) {
 			if tr.Status() != vfs.MCPStatusError {
 				t.Errorf("status = %v", tr.Status())
 			}
+			// Small on purpose: bash reads a pipe byte by byte, too slowly for
+			// a large request to fit into the short timeout on a busy machine.
 			inTime(t, "the next Call", func() {
-				if res, err := tr.Call(context.Background(), "tools/call", bigParams); err != nil || !strings.Contains(string(res), "ok") {
+				if res, err := tr.Call(context.Background(), "tools/call", json.RawMessage(`{}`)); err != nil || !strings.Contains(string(res), "ok") {
 					t.Errorf("next call: %s, %v", res, err)
 				}
 			})
