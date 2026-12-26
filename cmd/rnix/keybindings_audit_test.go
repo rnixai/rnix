@@ -71,6 +71,7 @@ func TestKeybindingsAudit_BindingsMatchDocs(t *testing.T) {
 		"n":         true, // confirmKill modal answer
 		"shift+L":   true, // alias for L
 		"shift+R":   true, // alias for R
+		"shift+A":   true, // alias for A
 		"ctrl+c":    true, // documented as ctrl+c
 		"shift+tab": true, // alias for tab
 		"!":         true, // eval sub-view alias

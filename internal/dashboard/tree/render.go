@@ -141,6 +141,10 @@ func Render(state TreeState, ctx RenderContext, innerW, innerH int) string {
 		dirLabel = SortDirLabelsASCII[clampSortMode(state.SortMode)][ascIdx]
 	}
 
+	if state.Follow {
+		dirLabel += "] [follow"
+	}
+
 	// Title line — show search state when in expanded mode
 	if ctx.IsExpanded {
 		pos := min(displayCursor+1, len(displayRows))

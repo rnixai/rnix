@@ -69,20 +69,20 @@ func TestATDD_36_5_AC2_KeySet(t *testing.T) {
 	}
 }
 
-// --- AC-4: Tree navigation — selectProcess + userManualSelect ---
+// --- AC-4: Tree navigation — selectProcess, ends following ---
 
 func TestATDD_36_5_AC4_TreeNavigation(t *testing.T) {
 	m := newTestDashboardModel(mockDashboardProcs())
 	m.activePane = paneTree
 	m.tree.Cursor = 0
 	m.selectedPID = m.tree.Rows[0].Proc.PID
-	m.tree.UserManualSelect = false
+	m.tree.Follow = true
 
 	// Ctrl-d half page
 	m2, _ := m.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	mm := m2.(dashboardModel)
-	if !mm.tree.UserManualSelect {
-		t.Error("userManualSelect should be true after Ctrl-d")
+	if mm.tree.Follow {
+		t.Error("Ctrl-d should end following")
 	}
 	if mm.tree.Cursor == 0 {
 		t.Error("treeCursor should have moved on Ctrl-d")

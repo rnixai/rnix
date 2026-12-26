@@ -1096,8 +1096,10 @@ func TestIntegration_ReapProcess_MCPUnmountOnExit(t *testing.T) {
 		mm := newMockMountManager()
 		k.mountMgr = mm
 
+		llmFile.mu.Lock() // keeps the process from ending before it has its mounts
 		pid, err := k.Spawn("mcp-cleanup-test", nil, SpawnOpts{})
 		if err != nil {
+			llmFile.mu.Unlock()
 			t.Fatalf("Spawn failed: %v", err)
 		}
 
@@ -1112,6 +1114,7 @@ func TestIntegration_ReapProcess_MCPUnmountOnExit(t *testing.T) {
 		proc.mu.Lock()
 		proc.MCPMounts = []string{mountPath1, mountPath2}
 		proc.mu.Unlock()
+		llmFile.mu.Unlock()
 
 		// When: Wait for process to complete (finishProcess + reapProcess)
 		exit, err := k.Wait(pid)

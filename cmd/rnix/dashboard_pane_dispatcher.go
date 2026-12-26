@@ -195,7 +195,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		navOpts := ui.ListNavOpts{
 			PageSize: max(visibleLines-1, 1),
 			OnCursorChange: func(newCursor int) {
-				m.tree.UserManualSelect = true // AC5
+				m.tree.Follow = false
 				if newCursor < len(m.tree.Rows) {
 					m = selectProcess(m, m.tree.Rows[newCursor])
 				}
@@ -208,7 +208,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			},
 		}
 		if ui.HandleListKey(key, nil, &m.tree.Cursor, len(m.tree.Rows), navOpts) {
-			m.tree.UserManualSelect = true // AC5
+			m.tree.Follow = false
 			// Story 34.8: scrolling to the bottom of the tree loads the next
 			// (older) page on the following tick. Most-recent-first paging means
 			// the newly loaded page is overwhelmingly historical, progressively
@@ -224,7 +224,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		}
 		switch key {
 		case "enter", " ":
-			m.tree.UserManualSelect = true // AC5
+			m.tree.Follow = false
 			// AC3: Toggle dead subtree collapse on Enter/Space
 			if m.tree.Cursor < len(m.tree.Rows) {
 				row := m.tree.Rows[m.tree.Cursor]
@@ -363,6 +363,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 						m.statusMsgTTL = statusMsgDefaultTTL
 						return m, nil
 					}
+					m.tree.Follow = false
 					m.selectedPID = targetPID
 					m.selectedUUID = targetUUID
 					m.activePane = paneTimeline
@@ -412,6 +413,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 					m.statusMsgTTL = statusMsgDefaultTTL
 					return m, nil
 				}
+				m.tree.Follow = false
 				m.selectedPID = targetPID
 				m.selectedUUID = targetUUID
 				m.activePane = paneTimeline
@@ -555,7 +557,7 @@ func (m dashboardModel) handleExpandedTreeKey(key string) (dashboardModel, tea.C
 			}
 		}
 		m = selectProcess(m, row)
-		m.tree.UserManualSelect = true
+		m.tree.Follow = false
 	}
 
 	switch key {

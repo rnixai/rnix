@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts as soon as the nodes it depends on are done.
 - Dashboard: `f` forks a process, the detail pane and the help scroll, and
   `RNIX_ASCII=1` applies everywhere.
+- Dashboard: `A` or `rnix dashboard --follow` selects the most active process until
+  you select one yourself. It is off by default.
 - `rnix skill update --force` allows a downgrade. Without it, an older version in the
   registry is not installed.
 

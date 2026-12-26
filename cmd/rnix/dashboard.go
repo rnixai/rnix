@@ -849,54 +849,20 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 			}
 		}
 	}
+	// The events above belong to the selected process only; the heartbeat covers all.
 	activePIDs := make(map[types.PID]struct{}, len(m.processes)) // prune stale entries
 	for _, p := range m.processes {
 		activePIDs[p.PID] = struct{}{}
+		if p.PID > 0 && p.LastHeartbeat.After(m.tree.LastEventByPID[p.PID]) {
+			m.tree.LastEventByPID[p.PID] = p.LastHeartbeat
+		}
 	}
 	for pid := range m.tree.LastEventByPID {
 		if _, ok := activePIDs[pid]; !ok {
 			delete(m.tree.LastEventByPID, pid)
 		}
 	}
-	// Auto-track: if user hasn't manually selected, follow most active process
-	if !m.tree.UserManualSelect {
-		var mostActivePID types.PID
-		var mostActiveTime time.Time
-		for pid, t := range m.tree.LastEventByPID {
-			if now.Sub(t) < 2*time.Second && t.After(mostActiveTime) {
-				// Only track running processes
-				for _, p := range m.processes {
-					if p.PID == pid && (p.State == types.StateRunning || p.State == types.StateCreated) {
-						mostActivePID = pid
-						mostActiveTime = t
-						break
-					}
-				}
-			}
-		}
-		if mostActivePID > 0 && mostActivePID != m.selectedPID {
-			for i, row := range m.tree.Rows {
-				if row.Proc.PID == mostActivePID {
-					m.tree.Cursor = i
-					m = selectProcess(m, row)
-					break
-				}
-			}
-		}
-	}
-	// Reset userManualSelect after 5s of all processes being silent
-	if m.tree.UserManualSelect && len(m.tree.LastEventByPID) > 0 {
-		allSilent := true
-		for _, t := range m.tree.LastEventByPID {
-			if now.Sub(t) < 5*time.Second {
-				allSilent = false
-				break
-			}
-		}
-		if allSilent {
-			m.tree.UserManualSelect = false
-		}
-	}
+	m = m.followActive(now)
 
 	cmds := []tea.Cmd{tickCmd()}
 
@@ -1588,6 +1554,7 @@ func runDashboard(cmd *cobra.Command, _ []string) error {
 			model.selectedPID = types.PID(focusPID)
 			model.initialPIDFocus = types.PID(focusPID)
 		}
+		model.tree.Follow, _ = cmd.Flags().GetBool("follow")
 	}
 	p := tea.NewProgram(model)
 	final, err := p.Run()

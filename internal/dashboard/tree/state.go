@@ -22,7 +22,7 @@ import (
 //   - 排序状态（SortMode/SortAsc）— 0=Time / 1=PID / 2=State；
 //   - Expanded-tree 搜索状态（SearchQuery/SearchMode/SearchCursor/SearchOffset）— viewExpanded+paneTree 才激活；
 //   - 跨 pane 联动（LastEventByPID）— Story 34.3 AC5 most-active 标记；
-//   - 选择粘性（UserManualSelect）— Story 34.3 AC5；
+//   - 自动跟随（Follow）— 默认关闭，手动选择进程时关闭；
 //   - 折叠状态（CollapsedDeadTrees）— Story 34.3 AC3，key=UUID；
 //   - 新进程高亮（ProcessFirstSeenAt）— Story 36-2 first-seen tracking。
 type TreeState struct {
@@ -43,7 +43,7 @@ type TreeState struct {
 
 	// Story 34.3: Process tree visual enhancement
 	LastEventByPID     map[types.PID]time.Time // AC5: most active tracking
-	UserManualSelect   bool                    // AC5: user manual select flag
+	Follow             bool                    // select the most active process on every tick
 	CollapsedDeadTrees map[string]bool         // AC3: dead subtree collapse state (key=UUID)
 
 	// Story 36-2: New process highlight

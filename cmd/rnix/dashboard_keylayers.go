@@ -220,6 +220,7 @@ func registerLayer0(d *ui.Dispatcher) {
 					break
 				}
 			}
+			m.tree.Follow = false
 			m.selectedPID = alert.PID
 			m.selectedUUID = targetUUID
 			m.activePane = targetPane
@@ -497,6 +498,7 @@ func registerLayer1Default(d *ui.Dispatcher) {
 	l.Bindings["R"] = recordToggleHandler
 	l.Bindings["shift+R"] = recordToggleHandler
 	l.Docs["R"] = ui.KeyDoc{Key: "R", Description: "Toggle strace recording"}
+	registerFollowKey(l)
 
 	// k / l / shift+K 不在此 Layer 注册：原 nav.go 把这些"全局进程操作"
 	// 放在 dispatchPaneKey 的末端（晚于 pane-specific 导航 j/k），避免 Tree 的
@@ -700,6 +702,7 @@ func registerLayer1Expanded(d *ui.Dispatcher) {
 	l.Bindings["R"] = recordToggleHandler
 	l.Bindings["shift+R"] = recordToggleHandler
 	l.Docs["R"] = ui.KeyDoc{Key: "R", Description: "Toggle strace recording"}
+	registerFollowKey(l)
 
 	// Same as in the default view.
 	l.Bindings["f"] = forkOrFilterHandler

@@ -113,6 +113,7 @@ func (m dashboardModel) handleTraceKey(key string) (tea.Model, tea.Cmd) {
 						m.statusMsgTTL = statusMsgDefaultTTL
 						return m, nil
 					}
+					m.tree.Follow = false
 					m.selectedPID = targetPID
 					m.selectedUUID = targetUUID
 					m.activePane = paneTimeline
