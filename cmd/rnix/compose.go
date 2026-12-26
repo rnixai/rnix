@@ -109,6 +109,7 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 		ProjectDir:      s.projectDir,
 		RnixEnv:         os.Getenv("RNIX_ENV"),
 		ComposeNode:     opts.ComposeNode,
+		JudgedByCaller:  opts.JudgedByCaller,
 		ComposeDeps:     opts.ComposeDeps,
 		ComposeFile:     s.file,
 		SystemPrompt:    opts.SystemPrompt,
@@ -336,6 +337,13 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 	ui.RenderComposeHeader(renderer, spec.Intent)
 
 	// 8. Execute orchestration
+	if mode != ui.ModeJSON {
+		done := 0
+		engine.SetOnNodeDone(func(res compose.ScheduleResult) {
+			done++
+			ui.RenderComposeProgress(renderer, res.Name, res.Status(), done, len(spec.Agents), res.ExitCode)
+		})
+	}
 	results, execErr := engine.Execute(ctx)
 
 	// 9. Output summary
@@ -361,14 +369,8 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// renderComposeResults outputs per-agent results and the summary table.
+// renderComposeResults outputs the summary table.
 func renderComposeResults(r *ui.Renderer, results []compose.ScheduleResult, spawner *ipcKernelSpawner) {
-	total := len(results)
-	for i, res := range results {
-		idx := i + 1
-		ui.RenderComposeProgress(r, res.Name, res.Status(), idx, total, res.ExitCode)
-	}
-
 	// Enrich results with token data from the IPC spawner
 	tokenMap := make(map[string]int)
 	if spawner != nil {

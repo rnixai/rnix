@@ -103,7 +103,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		outputError(renderer, mode, "compose-resume", err.Error(),
 			"no active daemon",
-			"start daemon first: rnix daemon status")
+			"start daemon first: rnix daemon start")
 		exitCode = 1
 		return nil
 	}
@@ -229,7 +229,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		outputError(renderer, mode, "compose-resume",
 			fmt.Sprintf("resumed process ended with exit code %d: %s", resumed.ExitCode, resumed.ExitReason),
 			fmt.Sprintf("node %s failed during resume", flagComposeResumeNode),
-			"rnix proc  to inspect the failure")
+			fmt.Sprintf("rnix strace %s  to inspect the failure", resumeResp.UUID))
 		exitCode = 1
 		return nil
 	}

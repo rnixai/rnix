@@ -650,6 +650,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 
 	// Orchestration metadata (Story 34.7)
 	proc.ComposeNode = opts.ComposeNode
+	proc.judgedByCaller = opts.JudgedByCaller
 	proc.ComposeFile = opts.ComposeFile
 	proc.ComposeDeps = opts.ComposeDeps
 	proc.PipelineIndex = opts.PipelineIndex

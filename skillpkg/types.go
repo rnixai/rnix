@@ -26,7 +26,7 @@ type RegistryEntry struct {
 	Name        string    `yaml:"name,omitempty"`
 	Version     string    `yaml:"version"`
 	InstalledAt time.Time `yaml:"installed_at"`
-	Source      string    `yaml:"source"` // "community" or "builtin"
+	Source      string    `yaml:"source"` // "community"
 	Checksum    string    `yaml:"checksum"`
 }
 
@@ -117,7 +117,7 @@ type ListEntry struct {
 	Version     string `json:"version"`
 	Path        string `json:"path"` // absolute path under the winning scope (Story 47.2 AC2)
 	Description string `json:"description"`
-	Source      string `json:"source"`    // "builtin" or "community"
+	Source      string `json:"source"`    // "community" (installed from the registry) or "local"
 	Scope       string `json:"scope"`     // "project" / "user" — winning ScopePath.Scope (Story 47.2 AC4)
 	Namespace   string `json:"namespace"` // "native" / "agents" — winning ScopePath.Namespace (Story 47.2 AC4)
 	Shadowed    bool   `json:"shadowed"`  // reserved for 47.3 --include-shadowed flag; always false in 47.2 result

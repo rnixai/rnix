@@ -36,7 +36,7 @@ var skillInstallCmd = &cobra.Command{
 }
 
 var skillSearchCmd = &cobra.Command{
-	Use:   "search <keyword>",
+	Use:   "search [keyword]",
 	Short: "Search skills in the community registry",
 	Long:  "Search for skills in the community registry by keyword. Run without arguments to browse all available skills.",
 	Example: `  rnix skill search code          # Search for skills matching "code"
@@ -72,7 +72,7 @@ var skillListCmd = &cobra.Command{
 }
 
 var (
-	flagSkillForce        bool
+	flagSkillForce         bool
 	flagSkillInstallGlobal bool
 	flagSkillInstallShared bool
 	flagSkillListGlobal    bool
@@ -835,7 +835,7 @@ func runSkillList(cmd *cobra.Command, args []string) error {
 // Story 47.3 AC9: the top-level `diagnostics` node is always present (empty
 // LoadDiagnostics{} when no warnings) so consumers always parse the same shape.
 type skillListJSONData struct {
-	Skills      []skillpkg.ListEntry    `json:"skills"`
+	Skills      []skillpkg.ListEntry     `json:"skills"`
 	Diagnostics skillpkg.LoadDiagnostics `json:"diagnostics"`
 }
 

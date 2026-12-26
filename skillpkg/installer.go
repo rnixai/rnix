@@ -525,8 +525,8 @@ func (inst *Installer) ListAll() ([]ListEntry, LoadDiagnostics, error) {
 	diag.Trust = CheckProjectTrust(inst.scopes)
 
 	// Step 1: discover all (scopeIdx, name) candidates from filesystem + registries.
-	winners := make(map[string]int)              // name -> winning scopeIdx
-	allByName := make(map[string][]int)          // name -> all scope indices where it appears
+	winners := make(map[string]int)     // name -> winning scopeIdx
+	allByName := make(map[string][]int) // name -> all scope indices where it appears
 	registeredAtScope := make(map[string]map[int]bool)
 
 	// Reusable helper to register a candidate.
@@ -640,7 +640,7 @@ func (inst *Installer) ListAll() ([]ListEntry, LoadDiagnostics, error) {
 			entry.Version = regEntry.Version
 			entry.Source = regEntry.Source
 		} else {
-			entry.Source = "builtin"
+			entry.Source = "local"
 		}
 		result = append(result, entry)
 

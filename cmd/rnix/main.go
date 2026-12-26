@@ -98,6 +98,16 @@ type JSONResponse struct {
 	Error any  `json:"error,omitempty"`
 }
 
+// printJSONData prints data as a successful JSON response.
+func printJSONData(w io.Writer, data any) error {
+	out, err := json.Marshal(JSONResponse{OK: true, Data: data})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(w, string(out))
+	return err
+}
+
 // jsonSuccessData holds success response fields.
 type jsonSuccessData struct {
 	PID        types.PID `json:"pid"`
@@ -311,7 +321,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "Verbose output")
 	rootCmd.PersistentFlags().BoolVarP(&flagQuiet, "quiet", "q", false, "Quiet output")
 	rootCmd.PersistentFlags().StringVarP(&flagModel, "model", "m", "", "LLM model to use (e.g. sonnet, opus, haiku)")
-	rootCmd.PersistentFlags().StringVar(&flagProvider, "provider", "", "LLM provider override (see rnix-providers.yaml)")
+	rootCmd.PersistentFlags().StringVar(&flagProvider, "provider", "", "LLM provider override (see providers.yaml)")
 	rootCmd.PersistentFlags().StringVar(&flagFallbackModel, "fallback-model", "", "Override agent fallback model (empty = use agent manifest, auto-disabled when --provider crosses provider boundary)")
 	rootCmd.PersistentFlags().StringVar(&flagFallbackProvider, "fallback-provider", "", "Override agent fallback provider (empty = same as primary)")
 	rootCmd.PersistentFlags().StringVar(&flagReasoningEffort, "reasoning-effort", "", "Per-spawn reasoning effort override (passthrough: e.g. low/medium/high/xhigh for OpenAI·CLI, low/medium/high/max for Anthropic, HIGH/LOW for Gemini; empty = provider default)")
@@ -329,7 +339,7 @@ func init() {
 	daemonCmd.AddCommand(daemonStartCmd)
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(straceCmd)
-	straceCmd.Flags().BoolVar(&flagStraceRaw, "raw", false, "Query persisted raw LLM request/response records for a finished process (Story 56.4)")
+	straceCmd.Flags().BoolVar(&flagStraceRaw, "raw", false, "Query persisted raw LLM request/response records for a finished process")
 	straceCmd.Flags().IntVar(&flagStraceStep, "step", 0, "Restrict --raw query to a single step (0 = all steps)")
 	straceCmd.Flags().StringVar(&flagStraceUUID, "uuid", "", "Override PID resolution with an explicit process UUID (--raw mode, locates reaped processes)")
 	psCmd.Flags().BoolVar(&flagUUID, "uuid", false, "Show UUID column in process table")
@@ -1550,6 +1560,9 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 	sockPath := ipc.SocketPath()
 	client, err := ipc.Dial(sockPath)
 	if err != nil {
+		if flagJSON {
+			return printJSONData(cmd.OutOrStdout(), map[string]any{"stopped": false, "message": "daemon is not running"})
+		}
 		fmt.Fprintln(cmd.OutOrStdout(), "daemon is not running")
 		return nil
 	}
@@ -1567,8 +1580,22 @@ func runDaemonStop(cmd *cobra.Command, args []string) error {
 	if !ipc.WaitForDaemonExit(pid, daemonStopTimeout) {
 		return fmt.Errorf("daemon (pid %d) is still saving running tasks after %s; a new daemon will wait for it to finish", pid, daemonStopTimeout)
 	}
+	if flagJSON {
+		return printJSONData(cmd.OutOrStdout(), map[string]any{"stopped": true, "pid": pid})
+	}
 	fmt.Fprintln(cmd.OutOrStdout(), "daemon stopped")
 	return nil
+}
+
+// daemonStatusData is the JSON output of `rnix daemon status` and `start`.
+type daemonStatusData struct {
+	Status      string                    `json:"status"` // running, stopped or unreachable
+	Socket      string                    `json:"socket"`
+	Error       string                    `json:"error,omitempty"`
+	Daemon      *ipc.DaemonStatusResponse `json:"daemon,omitempty"`
+	ProcsActive int                       `json:"procs_active"`
+	ProcsTotal  int                       `json:"procs_total"`
+	Providers   []ipc.ProviderStatusWire  `json:"providers,omitempty"`
 }
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
@@ -1576,6 +1603,9 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 	sockPath := ipc.SocketPath()
 	client, err := ipc.Dial(sockPath)
 	if err != nil {
+		if flagJSON {
+			return printJSONData(w, daemonStatusData{Status: "stopped", Socket: sockPath})
+		}
 		fmt.Fprintf(w, "status: stopped\nsocket: %s\n", sockPath)
 		return nil
 	}
@@ -1587,6 +1617,9 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 	// rnix commit.
 	ds, err := client.DaemonStatus()
 	if err != nil {
+		if flagJSON {
+			return printJSONData(w, daemonStatusData{Status: "unreachable", Socket: sockPath, Error: err.Error()})
+		}
 		fmt.Fprintf(w, "status: unreachable\nsocket: %s\nerror:  %v\n", sockPath, err)
 		return nil
 	}
@@ -1599,6 +1632,11 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if flagJSON {
+		data := daemonStatusData{Status: "running", Socket: sockPath, Daemon: ds, ProcsActive: active, ProcsTotal: len(procs)}
+		data.Providers, _ = client.ProviderStatus()
+		return printJSONData(w, data)
+	}
 	fmt.Fprintf(w, "status:  running\nversion: %s\ncommit:  %s\nbuilt:   %s\nsocket:  %s\nprocs:   %d active / %d total\n",
 		defaultIfEmpty(ds.Version, "unknown"),
 		defaultIfEmpty(ds.DaemonCommit, "unknown"),
@@ -1627,7 +1665,9 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 	w := cmd.OutOrStdout()
 
 	if ipc.IsDaemonRunning() {
-		fmt.Fprintln(w, "daemon is already running")
+		if !flagJSON {
+			fmt.Fprintln(w, "daemon is already running")
+		}
 		return runDaemonStatus(cmd, args)
 	}
 
@@ -1637,7 +1677,9 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 	}
 	defer client.Close()
 
-	fmt.Fprintln(w, "daemon started")
+	if !flagJSON {
+		fmt.Fprintln(w, "daemon started")
+	}
 	return runDaemonStatus(cmd, args)
 }
 
@@ -1885,7 +1927,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	// Resolve global data directory (session persistence).
-	// Priority: RNIX_DATA_DIR env > config.yaml data_dir > XDG_DATA_HOME/rnix > ~/.local/share/rnix
+	// Priority: RNIX_DATA_DIR env > XDG_DATA_HOME/rnix > ~/.local/share/rnix
 
 	// /dev/memory/commit (Story 35.2) — persistent memory read/write.
 	// Project memory resolves per-process under {dataDir}/projects/<id>/memory
@@ -1960,6 +2002,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// can spin up a one-shot transport without leaving a mount in the
 	// registry. mountMgr keeps its own copy for the Mount syscall.
 	k.SetTransportFactory(transportFactory)
+	agentLoader.SetReloadedMCP(k.ReloadedMCPConfig)
 	// Epic 44 follow-up — give the kernel a way to rebuild ProjectConfig from
 	// a project directory so LoadSuspendedFromDisk can re-attach project
 	// context to revived placeholders. Without this, placeholders for

@@ -1448,6 +1448,17 @@ func (m dashboardModel) handleReplayKey(key string) (dashboardModel, tea.Cmd) {
 			m.statusMsg = "Not available in replay mode"
 			m.statusMsgTTL = statusMsgDefaultTTL
 		}
+	case "tab", "shift+tab":
+		if m.activePane == paneTree {
+			m.activePane = m.rightPane
+		} else {
+			m.activePane = paneTree
+		}
+	case "1":
+		m.activePane = paneTree
+	case "2", "3", "4", "5", "6", "7", "8":
+		m.rightPane = paneType(key[0] - '1')
+		m.activePane = m.rightPane
 	case "a", "r":
 		m.statusMsg = "Not available in replay mode"
 		m.statusMsgTTL = statusMsgDefaultTTL

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/rnixai/rnix/agtest"
-	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/kernel"
 	"github.com/spf13/cobra"
 )
@@ -23,7 +23,7 @@ var (
 )
 
 var agtestCmd = &cobra.Command{
-	Use:   "agtest [file-or-dir]",
+	Use:   "agtest <file-or-dir>",
 	Short: "Run agent behavior regression tests",
 	Long: `Run declarative agent behavior tests defined in YAML files.
 
@@ -153,11 +153,11 @@ func agtestTextReport(w interface{ Write([]byte) (int, error) }, sr *agtest.Suit
 }
 
 type agtestCaseJSON struct {
-	Name       string                  `json:"name"`
-	Status     agtest.CaseStatus       `json:"status"`
-	DurationMs int64                   `json:"duration_ms"`
-	Error      string                  `json:"error,omitempty"`
-	Assertions []agtestAssertionJSON   `json:"assertions,omitempty"`
+	Name       string                `json:"name"`
+	Status     agtest.CaseStatus     `json:"status"`
+	DurationMs int64                 `json:"duration_ms"`
+	Error      string                `json:"error,omitempty"`
+	Assertions []agtestAssertionJSON `json:"assertions,omitempty"`
 }
 
 type agtestAssertionJSON struct {

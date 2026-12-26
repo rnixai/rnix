@@ -85,7 +85,7 @@ func runWait(cmd *cobra.Command, args []string) error {
 		exitCode = 1
 		waitEmitError(cmd, mode, "daemon_down", "daemon not running")
 		if mode != ui.ModeJSON {
-			fmt.Fprintln(errW, "Daemon not running. Start the daemon with `rnix daemon` or any spawn command (e.g. `rnix --intent \"hello\"`).")
+			fmt.Fprintln(errW, "Daemon not running. Start it with `rnix daemon start` or by running an agent (e.g. `rnix -i \"hello\"`).")
 		}
 		return nil
 	}

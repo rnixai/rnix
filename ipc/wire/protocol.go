@@ -64,6 +64,7 @@ type SpawnRequest struct {
 	ProjectDir       string   `json:"project_dir,omitempty"`
 	RnixEnv          string   `json:"rnix_env,omitempty"`
 	ComposeNode      string   `json:"compose_node,omitempty"`
+	JudgedByCaller   bool     `json:"judged_by_caller,omitempty"`
 	ComposeFile      string   `json:"compose_file,omitempty"`
 	SystemPrompt     string   `json:"system_prompt,omitempty"`
 	ComposeDeps      []string `json:"compose_deps,omitempty"`

@@ -42,7 +42,7 @@ type SynergyRecord struct {
 }
 
 // SynergyMatrix manages skill combination historical performance data.
-// Data is persisted as JSON Lines in $PROJECT/.rnix/reputation/synergy-matrix.json.
+// Data is persisted as JSON Lines in reputation/synergy-matrix.json in the data directory.
 type SynergyMatrix struct {
 	mu       sync.Mutex
 	filePath string

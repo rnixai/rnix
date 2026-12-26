@@ -1,6 +1,6 @@
 Executes a shell command in the process working directory and returns its output (stdout and stderr combined). Non-zero exit codes are reported as part of the output, not as device errors.
 
-The working directory persists between commands within the same process. Each command runs in a new shell instance (via sh -c), so shell state (variables, aliases) does not persist between calls.
+Each command runs in a new shell instance (via sh -c) that starts in the working directory of the process, so the effect of `cd` and shell state (variables, aliases) do not persist between calls.
 
 IMPORTANT: Avoid using Bash to run grep, find, cat, head, tail, sed, awk, or echo commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as it provides structured output, sandbox enforcement, and context-aware behavior:
 - File search: Use Glob (NOT find or ls via Bash)

@@ -29,7 +29,7 @@ func TestKeyLayer_DocsRegistered(t *testing.T) {
 	if l == nil {
 		t.Fatal("KeyLayer returned nil")
 	}
-	expectedKeys := []string{"f", "F", "v", "V", "e", "E", "C", "o", "P", "enter"}
+	expectedKeys := []string{"f", "v", "V", "e", "E", "C", "o", "P", "enter"}
 	for _, k := range expectedKeys {
 		if _, ok := l.Docs[k]; !ok {
 			t.Errorf("Docs missing key %q", k)
@@ -56,7 +56,6 @@ func TestKeyLayer_DocKeyDescriptions(t *testing.T) {
 	l := KeyLayer(nil)
 	expected := map[string]string{
 		"f":     "Filter mode (event types)",
-		"F":     "Toggle follow live",
 		"v":     "Expand step detail (L2)",
 		"V":     "Debug detail (L3)",
 		"e":     "Expand mode: all",

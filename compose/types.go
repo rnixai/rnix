@@ -11,15 +11,15 @@ import (
 
 // ComposeSpec is the top-level structure of .rnix/compose.yaml.
 type ComposeSpec struct {
-	Version     string                `yaml:"version"`
-	Intent      string                `yaml:"intent"`
-	Model       string                `yaml:"model,omitempty"`
-	Provider    string                `yaml:"provider,omitempty"`
+	Version  string `yaml:"version"`
+	Intent   string `yaml:"intent"`
+	Model    string `yaml:"model,omitempty"`
+	Provider string `yaml:"provider,omitempty"`
 	// ReasoningEffort: spec-level reasoning effort default (passthrough, Story 55.2).
-	ReasoningEffort string            `yaml:"reasoning_effort,omitempty"`
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
 	// Tools: default for agents without their own list.
-	Tools       []string              `yaml:"tools,omitempty"`
-	TokenBudget int                   `yaml:"token_budget,omitempty"`
+	Tools       []string `yaml:"tools,omitempty"`
+	TokenBudget int      `yaml:"token_budget,omitempty"`
 	// MaxParallel: how many agents may run at the same time; 0 = no limit.
 	MaxParallel int                   `yaml:"max_parallel,omitempty"`
 	Agents      map[string]*AgentSpec `yaml:"agents"`
@@ -27,24 +27,24 @@ type ComposeSpec struct {
 
 // AgentSpec defines a single agent in the compose workflow.
 type AgentSpec struct {
-	Intent        string            `yaml:"intent"`
-	Agent         string            `yaml:"agent,omitempty"`
-	Model         string            `yaml:"model,omitempty"`
-	Provider      string            `yaml:"provider,omitempty"`
+	Intent   string `yaml:"intent"`
+	Agent    string `yaml:"agent,omitempty"`
+	Model    string `yaml:"model,omitempty"`
+	Provider string `yaml:"provider,omitempty"`
 	// ReasoningEffort: agent-level reasoning effort override (passthrough, Story 55.2).
-	ReasoningEffort string          `yaml:"reasoning_effort,omitempty"`
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
 	// Tools: the only tools the agent may use, on top of what the agent itself allows.
-	Tools         []string          `yaml:"tools,omitempty"`
+	Tools []string `yaml:"tools,omitempty"`
 	// Skills: loaded in addition to those of the agent. They add instructions and
 	// do not change which tools the agent may use.
-	Skills        []string          `yaml:"skills,omitempty"`
-	Priority      string            `yaml:"priority,omitempty"`
-	MaxTokens     int64             `yaml:"max_tokens,omitempty"`
+	Skills    []string `yaml:"skills,omitempty"`
+	Priority  string   `yaml:"priority,omitempty"`
+	MaxTokens int64    `yaml:"max_tokens,omitempty"`
 	// TimeoutMs: the agent is stopped when it has not finished after this long.
-	TimeoutMs     int64             `yaml:"timeout_ms,omitempty"`
-	DependsOn     map[string]string `yaml:"depends_on,omitempty"`
-	SLA           *kernel.SLASpec   `yaml:"sla,omitempty"`
-	Candidates    []string          `yaml:"candidates,omitempty"` // candidate agents for auto-selection (Story 21.3)
+	TimeoutMs  int64             `yaml:"timeout_ms,omitempty"`
+	DependsOn  map[string]string `yaml:"depends_on,omitempty"`
+	SLA        *kernel.SLASpec   `yaml:"sla,omitempty"`
+	Candidates []string          `yaml:"candidates,omitempty"` // candidate agents for auto-selection (Story 21.3)
 }
 
 // DAG represents the directed acyclic graph of agent dependencies.
@@ -62,18 +62,21 @@ type DAGNode struct {
 
 // ComposeSpawnOpts contains spawn options for the compose engine.
 type ComposeSpawnOpts struct {
-	Model        string
-	Provider     string
-	ReasoningEffort string // per-spawn reasoning effort override (passthrough, Story 55.2)
-	Tools        []string // the only tools it may use; nil = no limit
-	Skills       []string // loaded in addition to those of the agent
-	SystemPrompt string
-	ParentPID    types.PID
-	MaxTokens    int64
-	TraceID       types.TraceID
-	ParentSpanID  types.SpanID
-	ComposeNode   string   // compose node name
-	ComposeDeps   []string // upstream dependency node names
+	Model           string
+	Provider        string
+	ReasoningEffort string   // per-spawn reasoning effort override (passthrough, Story 55.2)
+	Tools           []string // the only tools it may use; nil = no limit
+	Skills          []string // loaded in addition to those of the agent
+	SystemPrompt    string
+	ParentPID       types.PID
+	MaxTokens       int64
+	TraceID         types.TraceID
+	ParentSpanID    types.SpanID
+	ComposeNode     string   // compose node name
+	ComposeDeps     []string // upstream dependency node names
+	// JudgedByCaller: the engine records how the run went, by the SLA of the node,
+	// so the kernel must not record it a second time by the exit code.
+	JudgedByCaller bool
 }
 
 // ComposeExitStatus records a process exit status for compose.

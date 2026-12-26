@@ -73,9 +73,7 @@ servers:
   #   args: ["-y", "@modelcontextprotocol/server-github"]
   #   transport_type: stdio
   #   env:
-  #     # NOTE: rnix does not expand ${VAR} placeholders. Replace this with
-  #     # the actual token value before use, or wire your secret manager to
-  #     # rewrite this file at provisioning time.
+  #     # ${NAME} is replaced with the value of that environment variable.
   #     GITHUB_TOKEN: "${GITHUB_TOKEN}"
 `
 
@@ -254,15 +252,6 @@ func initProject(projectDir string) error {
 		}
 	}
 
-	// Generate project config.yaml (only comments)
-	configPath := filepath.Join(projectDir, ".rnix", "config.yaml")
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		content := "# Rnix project configuration\n# See documentation for available options\n"
-		if err := os.WriteFile(configPath, []byte(content), 0o644); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -341,9 +330,9 @@ func writeMcpYamlExample(dir string) (bool, error) {
 // renderInitMcpGuidance prints the three-section guidance the user sees after
 // `rnix init --with-mcp-examples`:
 //
-//	1. status / mcp.yaml path
-//	2. quick verification commands
-//	3. prerequisites
+//  1. status / mcp.yaml path
+//  2. quick verification commands
+//  3. prerequisites
 //
 // quiet=true suppresses sections 2 + 3. The copy is intentionally ASCII-safe
 // so RNIX_ASCII=1 needs no special branching here; if Unicode glyphs are

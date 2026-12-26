@@ -34,7 +34,7 @@ func runHeartbeatStatus(cmd *cobra.Command, args []string) error {
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		ui.RenderError(renderer,
+		outputError(renderer, mode,
 			"heartbeat",
 			"no active daemon",
 			"daemon is not running",
@@ -46,7 +46,7 @@ func runHeartbeatStatus(cmd *cobra.Command, args []string) error {
 
 	status, err := client.HeartbeatStatus()
 	if err != nil {
-		ui.RenderError(renderer,
+		outputError(renderer, mode,
 			"heartbeat",
 			err.Error(),
 			"failed to get heartbeat status",
@@ -56,6 +56,9 @@ func runHeartbeatStatus(cmd *cobra.Command, args []string) error {
 	}
 
 	w := renderer.Writer
+	if mode == ui.ModeJSON {
+		return printJSONData(w, status)
+	}
 
 	runningStr := "stopped"
 	if status.Running {

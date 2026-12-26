@@ -137,7 +137,7 @@ func ComputeProfile(agentTemplate string, samples []BehaviorSample, minSamples i
 // --- ImmuneStore: persistence engine ---
 
 // ImmuneStore manages behavior sample persistence and NormalProfile read/write.
-// Data is stored in baseDir (typically $PROJECT/.rnix/immune/).
+// Data is stored in baseDir (immune/ in the data directory).
 type ImmuneStore struct {
 	mu      sync.Mutex
 	baseDir string
@@ -545,8 +545,8 @@ type AnomalyType string
 
 const (
 	AnomalySyscallFreq  AnomalyType = "syscall_freq"  // lifetime syscall count anomaly — see naming note below (IN-3 F6)
-	AnomalyTokenRate    AnomalyType = "token_rate"     // token consumption rate anomaly
-	AnomalyDeviceAccess AnomalyType = "device_access"  // unexpected device access anomaly
+	AnomalyTokenRate    AnomalyType = "token_rate"    // token consumption rate anomaly
+	AnomalyDeviceAccess AnomalyType = "device_access" // unexpected device access anomaly
 )
 
 // Naming note (IN-3 F6): despite the name, "syscall_freq" is a lifetime-count
@@ -721,8 +721,8 @@ func (d *AnomalyDetector) MatchThreat(
 type ImmuneDaemon struct {
 	mu           sync.RWMutex
 	config       ImmuneConfig
-	store        *ImmuneStore            // bucket root — do not read/write directly, use storeForLocked
-	bucketStores map[string]*ImmuneStore // projectID → sub-store, lazily created
+	store        *ImmuneStore              // bucket root — do not read/write directly, use storeForLocked
+	bucketStores map[string]*ImmuneStore   // projectID → sub-store, lazily created
 	profiles     map[string]*NormalProfile // key: projectID + "/" + template (immuneScopedKey)
 	collectors   map[types.PID]*BehaviorCollector
 	running      bool

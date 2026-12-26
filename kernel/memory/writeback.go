@@ -41,7 +41,7 @@ type SkillWriter interface {
 // writebackJob carries the minimal data needed for async knowledge extraction.
 type writebackJob struct {
 	UUID       string
-	StepsDir   string // .rnix/data/steps/<uuid>/
+	StepsDir   string // steps/<uuid>/ in the data directory
 	ProjectDir string // caller's project dir for per-project memory routing (Fix H)
 	ExitCode   int
 	ExitReason string

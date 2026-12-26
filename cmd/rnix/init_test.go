@@ -158,21 +158,14 @@ func TestInitProject_CreatesDirectoryStructure(t *testing.T) {
 	}
 }
 
-func TestInitProject_GeneratesConfigYAML(t *testing.T) {
+// config.yaml is only read from the global directory.
+func TestInitProject_NoConfigYAML(t *testing.T) {
 	tmpDir := t.TempDir()
-
-	err := initProject(tmpDir)
-	if err != nil {
+	if err := initProject(tmpDir); err != nil {
 		t.Fatalf("initProject failed: %v", err)
 	}
-
-	configPath := filepath.Join(tmpDir, ".rnix", "config.yaml")
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf(".rnix/config.yaml not found: %v", err)
-	}
-	if len(data) == 0 {
-		t.Error(".rnix/config.yaml is empty")
+	if _, err := os.Stat(filepath.Join(tmpDir, ".rnix", "config.yaml")); !os.IsNotExist(err) {
+		t.Errorf("a project config.yaml has no effect and must not be generated (stat: %v)", err)
 	}
 }
 

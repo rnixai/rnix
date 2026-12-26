@@ -56,7 +56,7 @@ func TestInstaller_ListAll_BuiltinOnly(t *testing.T) {
 		t.Fatalf("ListAll failed: %v", err)
 	}
 
-	// Then: should return 2 entries, both with Source="builtin"
+	// Then: should return 2 entries, both with Source="local"
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 entries, got %d", len(entries))
 	}
@@ -71,8 +71,8 @@ func TestInstaller_ListAll_BuiltinOnly(t *testing.T) {
 
 	// Verify all are builtin
 	for _, e := range entries {
-		if e.Source != "builtin" {
-			t.Errorf("expected Source 'builtin' for %q, got %q", e.Name, e.Source)
+		if e.Source != "local" {
+			t.Errorf("expected Source 'local' for %q, got %q", e.Name, e.Source)
 		}
 		if e.Path == "" {
 			t.Errorf("expected non-empty Path for %q", e.Name)
@@ -134,8 +134,8 @@ func TestInstaller_ListAll_Mixed(t *testing.T) {
 	if builtinEntry == nil {
 		t.Fatal("expected builtin-skill in results")
 	}
-	if builtinEntry.Source != "builtin" {
-		t.Errorf("expected builtin-skill Source 'builtin', got %q", builtinEntry.Source)
+	if builtinEntry.Source != "local" {
+		t.Errorf("expected builtin-skill Source 'local', got %q", builtinEntry.Source)
 	}
 
 	if communityEntry == nil {

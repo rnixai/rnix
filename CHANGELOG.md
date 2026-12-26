@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RNIX_ASCII=1` applies everywhere.
 - Dashboard: `A` or `rnix dashboard --follow` selects the most active process until
   you select one yourself. It is off by default.
+- `--json` works for `rnix daemon start`, `stop` and `status`, `rnix config show` and
+  `rnix heartbeat status`.
 - `rnix skill update --force` allows a downgrade. Without it, an older version in the
   registry is not installed.
 
@@ -38,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints `{"pid", "signal"}`.
 - **`rnix replay` forks through resume**, with the commands `append`, `show`, `continue`
   and `cancel`. `set prompt`, `remove` and `replace` are gone.
+- `rnix replay` has no `diff` command any more. Recordings never contained the
+  context snapshots it compares.
+- `rnix init` no longer creates `.rnix/config.yaml`, which was never read.
+- `rnix top` calls its column `SKILLS`, which is what it shows; `rnix immune status`
+  shows agent and project in separate columns; `rnix skill list` calls skills that
+  were not installed from the registry `local` instead of `builtin`.
 - A CLI provider may be silent for 15 minutes instead of 5 before it counts as hung.
 - A supervisor waits before repeated restarts of a child (up to 30 seconds), and
   `max_restarts: N` allows N restarts.
@@ -75,6 +83,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dashboard**: cache hit rates never exceed 100%, times leave out pauses, failed
   requests are retried, narrow terminals no longer crash it, and Ctrl+C works
   everywhere.
+- **Dashboard filter**: `r`, `z`, `X` and Esc act on the open Timeline filter. `r`
+  resumed the selected process instead. A replay switches panes with Tab and `1`–`8`.
+- **`rnix mcp reload`** applies to agents started afterwards, not only to `mcp test`.
+- **`rnix serve`** answers 504 instead of 502 when the model does not answer in time.
+- A compose node with an `sla` counts once for the reputation of its agent, not twice.
+- `rnix compose up` shows each node when it ends instead of all of them at the end.
+- `break quality` in `rnix gdb` accepts text with spaces.
+- Recordings contain the input tokens of each request.
+- Several hints named commands that do not exist or do nothing.
 - Stopping the daemon waits for all processes at once instead of one by one.
 - A resumed process is watched by the immune system again.
 - `rnix doctor` checks the providers of the project, and `RNIX_ENV` applies to

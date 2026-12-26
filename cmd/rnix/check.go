@@ -195,7 +195,7 @@ func scanMCPYaml(path string) (checkResult, bool) {
 				Level:   checkMCPInfo,
 				Message: "mcp.yaml not found",
 				Detail:  path,
-				Hint:    "Run `rnix init --with-mcp-examples` once that flag lands (Story 48.4), or write mcp.yaml manually.",
+				Hint:    "Run `rnix init --with-mcp-examples`, or write mcp.yaml manually.",
 			}, false
 		}
 		return checkResult{

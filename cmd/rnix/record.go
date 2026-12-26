@@ -19,7 +19,7 @@ import (
 var recordCmd = &cobra.Command{
 	Use:   "record <start|stop|list> [pid]",
 	Short: "Manage execution recording for agent processes",
-	Long: `Record execution events (syscalls, LLM responses, context changes, state transitions)
+	Long: `Record execution events (syscalls, LLM responses, state transitions)
 for offline analysis and time-travel debugging.
 
 Subcommands:

@@ -67,13 +67,13 @@ func scriptEventFromSyscall(ev ipc.SyscallEventWire) (UnifiedEvent, bool) {
 	}, true
 }
 
-// isScriptSyscall reports whether the syscall name matches one of the 5
+// isScriptSyscall reports whether the syscall name matches one of the
 // Script kinds emitted by ScriptExecutor (shell/script_events.go).
 func isScriptSyscall(syscall string) bool {
 	return slices.Contains(scriptSyscalls, syscall)
 }
 
-var scriptSyscalls = []string{"ScriptStmtBegin", "ScriptStmtEnd", "ScriptSpawn", "ScriptWhileIter", "ScriptCondition"}
+var scriptSyscalls = []string{"ScriptStmtBegin", "ScriptStmtEnd", "ScriptSpawn", "ScriptWhileIter", "ScriptCondition", "ScriptStmtPaused", "ScriptStmtResumed"}
 
 // scriptEventIsError applies the AC#2 severity rule: args["error"] non-empty
 // OR args["exit_code"] non-zero (int / int64 / uint64 / float64 / json.Number)
@@ -131,12 +131,12 @@ func formatScriptEventDetail(args map[string]any) string {
 // Templates (Unicode mode):
 //   - ScriptStmtBegin : "L{line} ▸ {stmt_kind}"
 //   - ScriptStmtEnd   : "L{line} ✓ {stmt_kind}"  (success)
-//                       "L{line} ✗ {stmt_kind}: {error}"  (error)
-//                       "L{line} ⊘ {stmt_kind} (break/return)"  (stopped)
+//     "L{line} ✗ {stmt_kind}: {error}"  (error)
+//     "L{line} ⊘ {stmt_kind} (break/return)"  (stopped)
 //   - ScriptSpawn     : "L{line} ↳ spawn {intent or agent}[ → ${assign}][ [parallel]]"
 //   - ScriptWhileIter : "L{line} ↻ while iter={iteration}[ ({condition})]"
 //   - ScriptCondition : "L{line} ? {condition or left} → T|F"
-//                       "L{line} ? {condition or left} → ERR: {error}"
+//     "L{line} ? {condition or left} → ERR: {error}"
 //
 // Output is single-line (newlines stripped) and truncated to
 // scriptEventSummaryMaxWidth runes; the same rune-aware truncation
@@ -184,6 +184,10 @@ func formatScriptEventSummary(syscall string, args map[string]any) string {
 		if getArgBool(args, "parallel") {
 			raw += " [parallel]"
 		}
+	case "ScriptStmtPaused":
+		raw = fmt.Sprintf("%s paused before %s", line, scriptStmtKindLabel(args))
+	case "ScriptStmtResumed":
+		raw = fmt.Sprintf("%s resumed", line)
 	case "ScriptWhileIter":
 		iter := getArgInt(args, "iteration")
 		cond := getArgString(args, "condition")

@@ -3,7 +3,7 @@ package kernel
 import "fmt"
 
 // ImmuneConfig holds configuration for the immune system.
-// Parsed from the "immune" section of .rnix/config.yaml.
+// Parsed from the "immune" section of the global config.yaml.
 type ImmuneConfig struct {
 	Enabled                bool    `json:"enabled" yaml:"enabled"`
 	WarnOnly               bool    `json:"warn_only" yaml:"warn_only"`

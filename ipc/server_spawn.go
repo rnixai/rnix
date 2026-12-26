@@ -95,6 +95,7 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 		ParentSpanID:     types.SpanID(req.ParentSpanID),
 		ProjectConfig:    projectCfg,
 		ComposeNode:      req.ComposeNode,
+		JudgedByCaller:   req.JudgedByCaller,
 		ComposeFile:      req.ComposeFile,
 		SystemPrompt:     req.SystemPrompt,
 		ComposeDeps:      req.ComposeDeps,
@@ -429,6 +430,11 @@ func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.Proj
 			// drop global MCP servers — the exact failure class this fix removes —
 			// so surface it rather than swallow it.
 			log.Printf("[ipc] warning: globalConfig.MCP has unexpected type %T; ignoring global MCP servers", gc.MCP)
+		}
+	}
+	if s.kern != nil {
+		if reloaded, ok := s.kern.ReloadedMCPConfig(); ok {
+			globalMCP = reloaded
 		}
 	}
 	var projectMCP *mcp.MCPGlobalConfig

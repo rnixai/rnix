@@ -2067,10 +2067,16 @@ func TestKill_RunningProcess_SIGKILL(t *testing.T) {
 // --- Story 4.2: Spawn parent-child tracking tests ---
 
 func TestSpawn_ParentPID(t *testing.T) {
-	// Spawn parent, then spawn child with ParentPID set
-	llmFile := &mockLLMFile{readData: makeLLMResponse("ok", 1)}
-	k, _, _ := newTestKernel(t, llmFile)
+	// The LLM does not answer before the end, or the parent could be gone before
+	// the child is spawned.
+	blockCh := make(chan struct{})
+	reg := vfs.NewDeviceRegistry()
+	_ = reg.Register("/dev/llm/claude", func(string, vfs.OpenFlag, string) (vfs.VFSFile, error) {
+		return &blockingLLMFile{blockCh: blockCh}, nil
+	})
+	k := NewKernel(vfs.NewVFS(reg), rnixctx.NewManager(), nil)
 	defer k.Shutdown()
+	defer close(blockCh)
 
 	parentPID, err := k.Spawn("parent", nil, SpawnOpts{})
 	if err != nil {

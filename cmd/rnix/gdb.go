@@ -11,11 +11,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/spf13/cobra"
 	"github.com/rnixai/rnix/debug"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
+	"github.com/spf13/cobra"
 )
 
 var gdbCmd = &cobra.Command{
@@ -284,7 +284,7 @@ func printGdbHelp(w interface{ Write([]byte) (int, error) }) {
 
 // gdbBreak sends a break command via IPC.
 func gdbBreak(w interface{ Write([]byte) (int, error) }, client *ipc.Client, pid types.PID, args []string) {
-	resp, err := client.SendGdbCommand(pid, "break", args)
+	resp, err := client.SendGdbCommand(pid, "break", joinQualityText(args))
 	if err != nil {
 		fmt.Fprintf(w, "[gdb] error: %v\n", err)
 		return
@@ -294,6 +294,19 @@ func gdbBreak(w interface{ Write([]byte) (int, error) }, client *ipc.Client, pid
 	} else {
 		fmt.Fprintf(w, "[gdb] failed: %s\n", resp.Message)
 	}
+}
+
+// joinQualityText makes the text of `break quality --pattern <text>` a single
+// argument; the command line was split at every space.
+func joinQualityText(args []string) []string {
+	if len(args) < 3 || args[0] != "quality" {
+		return args
+	}
+	text := strings.Join(args[2:], " ")
+	if n := len(text); n >= 2 && (text[0] == '"' || text[0] == '\'') && text[n-1] == text[0] {
+		text = text[1 : n-1]
+	}
+	return []string{args[0], args[1], text}
 }
 
 // gdbDelete sends a delete command via IPC.

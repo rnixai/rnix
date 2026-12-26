@@ -6,9 +6,9 @@ import (
 	"io"
 	"sort"
 
-	"github.com/spf13/cobra"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/kernel"
+	"github.com/spf13/cobra"
 )
 
 var topologyCmd = &cobra.Command{
@@ -108,7 +108,7 @@ func formatTopologyText(w io.Writer, response *ipc.TopologyQueryResponse) {
 	})
 
 	fmt.Fprintf(w, "%-20s %-20s %5s  %3s  %5s  %s\n",
-		"FROM", "TO", "SPAWN", "MSG", "TOTAL", "REINFORCED")
+		"AGENT", "AGENT", "SPAWN", "MSG", "TOTAL", "REINFORCED")
 	for _, e := range edges {
 		marker := ""
 		if e.Reinforced {
@@ -128,7 +128,7 @@ func formatTopologyText(w io.Writer, response *ipc.TopologyQueryResponse) {
 	if len(response.ReinforcedPaths) > 0 {
 		fmt.Fprintf(w, "\nREINFORCED PATHS (%d):\n", len(response.ReinforcedPaths))
 		for _, rp := range response.ReinforcedPaths {
-			fmt.Fprintf(w, "  %s -> %s (%d interactions)\n", rp.From, rp.To, rp.Total)
+			fmt.Fprintf(w, "  %s <-> %s (%d interactions)\n", rp.From, rp.To, rp.Total)
 		}
 	}
 }

@@ -308,11 +308,12 @@ type Process struct {
 	IPCPersist      bool          // true = persist IPC messages to disk (set for permanent supervised processes)
 
 	// Orchestration metadata (Story 34.7) — immutable after spawn, no locking needed
-	ComposeNode   string   // compose node name (e.g. "summarizer"), empty = not compose
-	ComposeFile   string   // absolute path of the compose file the node belongs to
-	ComposeDeps   []string // depends_on node names (e.g. ["researcher", "analyst"])
-	PipelineIndex int      // 0-based stage index in pipeline (only meaningful when PipelineTotal > 0)
-	PipelineTotal int      // total stages in pipeline, 0 = not pipeline
+	ComposeNode    string   // compose node name (e.g. "summarizer"), empty = not compose
+	judgedByCaller bool     // see SpawnOpts.JudgedByCaller; not kept across a resume
+	ComposeFile    string   // absolute path of the compose file the node belongs to
+	ComposeDeps    []string // depends_on node names (e.g. ["researcher", "analyst"])
+	PipelineIndex  int      // 0-based stage index in pipeline (only meaningful when PipelineTotal > 0)
+	PipelineTotal  int      // total stages in pipeline, 0 = not pipeline
 
 	// Suspend system (Story 30.3) — atomic flag for graceful suspend
 	suspendRequested atomic.Bool // set by Suspend(), checked by reasonStep
@@ -381,7 +382,7 @@ type Process struct {
 	// Context compact (Story 31.2) — mu protected
 	CompactThreshold       float64                          // 0 = use default (80.0); >0 = trigger compact when TokenUsage > threshold
 	BackpressureThreshold  float64                          // 0 = use default (70.0); >0 = inject backpressure section when context TOKEN usage% > threshold (Story 71.1 moved this axis off slots)
-	CompactTimeout         time.Duration                    // 0 = use default (30s); >0 = timeout for compact LLM call
+	CompactTimeout         time.Duration                    // 0 = use DefaultCompactTimeout; >0 = timeout for compact LLM call
 	compactTimeoutExplicit bool                             // true when CompactTimeout came from opts/manifest (not derivation); gates AC5 disk persistence + AC2-② inversion warning
 	ReadFileState          map[string]rnixctx.ReadFileEntry // tracks recently read files for post-compact restore
 	compactMu              sync.Mutex                       // prevents concurrent compact operations (auto + manual IPC)

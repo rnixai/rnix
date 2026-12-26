@@ -192,15 +192,16 @@ type SpawnRequest struct {
 	ProjectDir      string    `json:"project_dir,omitempty"`
 	RnixEnv         string    `json:"rnix_env,omitempty"`
 	ComposeNode     string    `json:"compose_node,omitempty"`
-	ComposeFile     string    `json:"compose_file,omitempty"`  // absolute path of the compose file
-	SystemPrompt    string    `json:"system_prompt,omitempty"` // put before the agent's instructions; compose passes upstream results here
+	JudgedByCaller  bool      `json:"judged_by_caller,omitempty"` // see kernel.SpawnOpts
+	ComposeFile     string    `json:"compose_file,omitempty"`     // absolute path of the compose file
+	SystemPrompt    string    `json:"system_prompt,omitempty"`    // put before the agent's instructions; compose passes upstream results here
 	ComposeDeps     []string  `json:"compose_deps,omitempty"`
 	Tools           []string  `json:"tools,omitempty"` // the only tools the process may use; empty = no limit
 	// Skills are loaded in addition to those of the agent. They add instructions
 	// and do not change which tools the process may use.
-	Skills          []string  `json:"skills,omitempty"`
-	PipelineIndex   int       `json:"pipeline_index"`
-	PipelineTotal   int       `json:"pipeline_total"`
+	Skills        []string `json:"skills,omitempty"`
+	PipelineIndex int      `json:"pipeline_index"`
+	PipelineTotal int      `json:"pipeline_total"`
 }
 
 // SpawnResponse is the initial (non-streaming) response to a Spawn.
@@ -792,7 +793,7 @@ const (
 	StreamSyscallEvent = wire.StreamSyscallEvent
 	// StreamRawCapture carries one vfs.RawCapture (GetRawCaptureRequest.Stream).
 	StreamRawCapture StreamEventType = "raw_capture"
-	StreamEOF          = wire.StreamEOF
+	StreamEOF                        = wire.StreamEOF
 )
 
 // rnix-internal stream event types (not in wire, not consumed by apex).
@@ -935,8 +936,8 @@ type SpawnPipelineCommand struct {
 	FallbackProvider string `json:"fallback_provider,omitempty"`
 	FallbackModel    string `json:"fallback_model,omitempty"`
 	// ReasoningEffort: per-stage reasoning effort override (passthrough, Story 55.2).
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	Tools []string `json:"tools,omitempty"` // the only tools the stage may use; empty = no limit
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	Tools           []string `json:"tools,omitempty"` // the only tools the stage may use; empty = no limit
 }
 
 // SpawnPipelineResponse is the final result of a pipeline spawn (sent as StreamComplete payload).

@@ -218,7 +218,7 @@ func (s *OpenAIServer) handleChatCompletions(w http.ResponseWriter, r *http.Requ
 			// Client disconnected — nothing useful to send back.
 			return
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if isUpstreamTimeout(err) {
 			writeError(w, http.StatusGatewayTimeout, "server_error", "timeout",
 				"LLM request timed out")
 			return
@@ -299,7 +299,7 @@ func (s *OpenAIServer) handleStreamingResponse(w http.ResponseWriter, r *http.Re
 			// Client disconnected before stream started — nothing to send.
 			return
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if isUpstreamTimeout(err) {
 			writeError(w, http.StatusGatewayTimeout, "server_error", "timeout",
 				"LLM stream request timed out")
 			return
@@ -559,6 +559,12 @@ func toChatCompletionChunk(event llm.StreamEvent, streamID, model string, isFirs
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+// isUpstreamTimeout reports whether the LLM did not answer in time. Drivers
+// report that as llm.ErrTimeout.
+func isUpstreamTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, llm.ErrTimeout)
+}
 
 // formatUpstreamError returns a safe, user-facing error message from an
 // upstream LLM driver error. It checks for known sentinel errors (rate limit,

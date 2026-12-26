@@ -11,6 +11,7 @@ package main
 import (
 	tea "charm.land/bubbletea/v2"
 
+	dashboardevent "github.com/rnixai/rnix/internal/dashboard/event"
 	"github.com/rnixai/rnix/internal/ui"
 )
 
@@ -33,6 +34,15 @@ func (m dashboardModel) dashboardKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if mm, cmd, handled := m.applyModalGuards(msg); handled {
 		return mm, cmd
+	}
+	// The filter owns its keys while it is open. The global and view layers bind
+	// some of them too: `r` resumes a process there and Esc leaves the view.
+	if m.timeline.StepFilterMode && dashboardevent.IsStepFilterKey(msg.String()) {
+		m = m.handleStepFilterKey(msg.String())
+		if m.viewMode == viewDebug {
+			m.clampDebugCursor()
+		}
+		return m, nil
 	}
 	if m.dispatcher != nil {
 		newCtx, cmd, consumed := m.dispatcher.Handle(msg, ui.ViewID(m.viewMode), ui.PaneID(m.activePane), m)

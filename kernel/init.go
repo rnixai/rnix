@@ -395,6 +395,12 @@ func (s *mcpManagerService) Init(cfg map[string]any) error {
 // YAML/validation failure, returns an error so the caller can keep its existing
 // registry intact (reload must not wipe a good registry on a bad edit).
 func loadMCPRegistry(configPath string) (map[string]vfs.MCPConfig, error) {
+	global, err := loadGlobalMCPConfig(configPath)
+	return mcpRegistryOf(global), err
+}
+
+// loadGlobalMCPConfig reads mcp.yaml; nil without an error means there is none.
+func loadGlobalMCPConfig(configPath string) (*mcp.MCPGlobalConfig, error) {
 	if configPath == "" {
 		return nil, nil // no resolvable config path, no MCP servers — same shape as IsNotExist
 	}
@@ -410,7 +416,13 @@ func loadMCPRegistry(configPath string) (map[string]vfs.MCPConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load mcp config %q: %w", configPath, err)
 	}
+	return global, nil
+}
 
+func mcpRegistryOf(global *mcp.MCPGlobalConfig) map[string]vfs.MCPConfig {
+	if global == nil {
+		return nil
+	}
 	// Build the canonical name→vfs.MCPConfig map. ServerName is populated
 	// from the yaml key (MCPServerConfig itself has no name field). This
 	// matches agentLoader's behaviour at cmd/rnix/main.go:1423.
@@ -422,7 +434,7 @@ func loadMCPRegistry(configPath string) (map[string]vfs.MCPConfig, error) {
 		// server inside mcp.LoadMCPConfig above. No per-field re-check needed here.
 		registry[name] = server.ToMCPConfig(name)
 	}
-	return registry, nil
+	return registry
 }
 
 // Servers returns the parsed registry. Bootstrap uses this to inject into

@@ -183,7 +183,7 @@ func (k *KernelImpl) finishProcess(proc *Process, exit ExitStatus) {
 	proc.mu.Unlock()
 
 	// Story 51.4 AR-1: all template-named processes feed reputation store.
-	if k.reputationStoreForStem != nil && proc.AgentTemplate != "" {
+	if k.reputationStoreForStem != nil && proc.AgentTemplate != "" && !proc.judgedByCaller {
 		slaResult := &SLAResult{
 			AgentName:   proc.AgentTemplate,
 			Passed:      exit.Code == 0,
@@ -197,7 +197,7 @@ func (k *KernelImpl) finishProcess(proc *Process, exit ExitStatus) {
 	}
 
 	// Story 51.4 EM-1: all processes with skills feed synergy matrix.
-	if k.synergyMatrixForStem != nil && len(proc.Skills) > 0 {
+	if k.synergyMatrixForStem != nil && len(proc.Skills) > 0 && !proc.judgedByCaller {
 		if err := k.synergyMatrixForStem.RecordCombo(SynergyRecord{
 			ComboKey:   NewComboKey(proc.Skills),
 			Skills:     proc.Skills,
@@ -1334,7 +1334,8 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 				Type:      debug.RecordLLMResponse,
 				LLM: &debug.LLMResponseData{
 					Model:          model,
-					ResponseTokens: resp.TokensUsed,
+					RequestTokens:  resp.InputTokens,
+					ResponseTokens: resp.OutputTokens,
 				},
 			}
 			if err := k.recordMgr.RecordEvent(proc.PID, llmEvent); err != nil {

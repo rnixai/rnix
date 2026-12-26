@@ -25,6 +25,13 @@ type Engine struct {
 	budgetPool      *kernel.BudgetPool
 	reputationStore *kernel.ReputationStore
 	synergyMatrix   *kernel.SynergyMatrix
+	onNodeDone      func(ScheduleResult)
+}
+
+// SetOnNodeDone sets a function called with each node of a run as soon as it has
+// ended or was skipped, one call at a time.
+func (e *Engine) SetOnNodeDone(fn func(ScheduleResult)) {
+	e.onNodeDone = fn
 }
 
 // SetSynergyMatrix sets the synergy matrix for recording skill combination results (Story 21.5).
@@ -176,6 +183,7 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 	if opts.Tools == nil {
 		opts.Tools = e.spec.Tools
 	}
+	opts.JudgedByCaller = agentSpec.SLA != nil && !agentSpec.SLA.IsEmpty() && e.reputationStore != nil && e.synergyMatrix != nil
 	if node != nil {
 		opts.ComposeDeps = append([]string(nil), node.DependsOn...)
 	}
@@ -298,7 +306,7 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 	}
 	// SLA evaluation (Story 21.2)
 	if agentSpec.SLA != nil && !agentSpec.SLA.IsEmpty() {
-		e.evaluateSLA(agentSpec.SLA, result, cmp.Or(selectedAgent, name), agentInfo)
+		e.evaluateSLA(agentSpec, result, cmp.Or(selectedAgent, name), agentInfo)
 	}
 	return result
 }
@@ -308,9 +316,9 @@ const timeoutKillGrace = 10 * time.Second
 
 // evaluateSLA scores a finished run and records it for the agent that did the
 // work, which is what a later choice between candidates goes by.
-func (e *Engine) evaluateSLA(sla *kernel.SLASpec, result *ScheduleResult, agentName string, agentInfo *agents.AgentInfo) {
+func (e *Engine) evaluateSLA(node *AgentSpec, result *ScheduleResult, agentName string, agentInfo *agents.AgentInfo) {
 	durationMs := result.Duration.Milliseconds()
-	slaResult := sla.Evaluate(agentName, result.TokensUsed, durationMs, result.Output)
+	slaResult := node.SLA.Evaluate(agentName, result.TokensUsed, durationMs, result.Output)
 	if result.Err != nil {
 		// An agent that fails early uses few tokens and little time.
 		slaResult.Passed = false
@@ -326,11 +334,18 @@ func (e *Engine) evaluateSLA(sla *kernel.SLASpec, result *ScheduleResult, agentN
 		}
 	}
 	// Record synergy matrix data (Story 21.5)
-	if e.synergyMatrix != nil && agentInfo != nil && len(agentInfo.Skills) > 0 {
-		skillNames := make([]string, len(agentInfo.Skills))
-		for i, s := range agentInfo.Skills {
-			skillNames[i] = s.Manifest.Name
+	var skillNames []string
+	if agentInfo != nil {
+		for _, s := range agentInfo.Skills {
+			skillNames = append(skillNames, s.Manifest.Name)
 		}
+	}
+	for _, name := range node.Skills {
+		if !slices.Contains(skillNames, name) {
+			skillNames = append(skillNames, name)
+		}
+	}
+	if e.synergyMatrix != nil && len(skillNames) > 0 {
 		_ = e.synergyMatrix.RecordCombo(kernel.SynergyRecord{
 			ComboKey:   kernel.NewComboKey(skillNames),
 			Skills:     skillNames,
@@ -569,6 +584,12 @@ func (e *Engine) runLayers(
 		return resultMap[name] != nil
 	})
 	fresh := slices.Clone(waiting)
+	settle := func(r *ScheduleResult) {
+		resultMap[r.Name] = r
+		if e.onNodeDone != nil {
+			e.onNodeDone(*r)
+		}
+	}
 
 	finished := make(chan *ScheduleResult)
 	running := 0
@@ -587,7 +608,7 @@ func (e *Engine) runLayers(
 			waiting = slices.DeleteFunc(waiting, func(name string) bool {
 				ready, err := e.dependenciesMet(name, order, resultMap)
 				if err != nil {
-					resultMap[name] = &ScheduleResult{Name: name, Err: err}
+					settle(&ScheduleResult{Name: name, Err: err})
 					return true
 				}
 				if !ready || (e.spec.MaxParallel > 0 && running >= e.spec.MaxParallel) {
@@ -612,11 +633,11 @@ func (e *Engine) runLayers(
 		if r.PID != 0 && r.TokensUsed > 0 && e.budgetPool != nil {
 			_ = e.budgetPool.RecordUsage(r.PID, r.TokensUsed)
 		}
-		resultMap[r.Name] = r
+		settle(r)
 	}
 
 	for _, name := range waiting {
-		resultMap[name] = &ScheduleResult{Name: name, Err: fmt.Errorf("%w: %w", ErrSkipped, stopErr)}
+		settle(&ScheduleResult{Name: name, Err: fmt.Errorf("%w: %w", ErrSkipped, stopErr)})
 	}
 	for _, name := range fresh {
 		allResults = append(allResults, *resultMap[name])

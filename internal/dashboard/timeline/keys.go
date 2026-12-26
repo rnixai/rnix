@@ -50,10 +50,9 @@ var ExpandLabels = []string{"collapsed", "all", "errors", "manual"}
 //   - 一个填好 Docs + ActiveModesFn + Fallback 的 KeyLayer，可直接注册到
 //     ui.Dispatcher.Layer2[paneTimeline]。
 //
-// Docs 注册的 10 个键（与 38-1 落地完全一致）：
+// Docs 注册的 9 个键：
 //
 //	f     — Filter mode (event types)
-//	F     — Toggle follow live
 //	v     — Expand step detail (L2)
 //	V     — Debug detail (L3)
 //	e     — Expand mode: all
@@ -96,7 +95,6 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 		},
 	}
 	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Filter mode (event types)"}
-	l.Docs["F"] = ui.KeyDoc{Key: "F", Description: "Toggle follow live"}
 	l.Docs["v"] = ui.KeyDoc{Key: "v", Description: "Expand step detail (L2)"}
 	l.Docs["V"] = ui.KeyDoc{Key: "V", Description: "Debug detail (L3)"}
 	l.Docs["e"] = ui.KeyDoc{Key: "e", Description: "Expand mode: all"}

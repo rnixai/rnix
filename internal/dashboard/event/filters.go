@@ -71,3 +71,9 @@ func ApplyStepFilterKey(filters map[string]bool, filterMode bool, key string) (n
 	}
 	return filters, filterMode, showHelp
 }
+
+// IsStepFilterKey reports whether key has a meaning in filter mode.
+func IsStepFilterKey(key string) bool {
+	_, _, unknown := ApplyStepFilterKey(DefaultStepFilters(), true, key)
+	return !unknown
+}

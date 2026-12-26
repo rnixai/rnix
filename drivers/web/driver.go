@@ -124,7 +124,7 @@ func (d *WebDriver) ToolDefs() []vfs.ToolDef {
 					},
 					"prompt": map[string]any{
 						"type":        "string",
-						"description": "Optional extraction prompt prepended to the result",
+						"description": "Optional: what to extract from the page",
 					},
 				},
 				"required": []string{"url"},

@@ -16,14 +16,14 @@ import (
 
 // gcCmd implements `rnix gc` (Story 42.5).
 //
-// Removes terminated process data under .rnix/data/steps/<uuid>/ that exceeds
+// Removes terminated process data (steps/<uuid>/ in the data directory) that exceeds
 // the active retention policy (config: gc.retention_days / gc.max_entries).
 // Always exempts Running/Suspended processes — gc cannot kill live work.
 var gcCmd = &cobra.Command{
 	Use:   "gc",
-	Short: "Garbage-collect terminated process data under .rnix/data/steps/",
-	Long: `Remove .rnix/data/steps/<uuid>/ directories for Dead/Zombie processes that
-exceed the retention policy declared in ~/.config/rnix/config.yaml:
+	Short: "Garbage-collect the data of terminated processes",
+	Long: `Remove the data directories of Dead/Zombie processes of all projects (below
+$RNIX_DATA_DIR, by default ~/.local/share/rnix) that exceed the retention policy declared in ~/.config/rnix/config.yaml:
 
     gc:
       retention_days: 30   # delete entries older than 30 days

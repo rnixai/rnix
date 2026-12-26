@@ -13,6 +13,7 @@ import (
 	"github.com/rnixai/rnix/agents"
 	rnixctx "github.com/rnixai/rnix/context"
 	"github.com/rnixai/rnix/debug"
+	"github.com/rnixai/rnix/drivers/mcp"
 	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/xsync"
@@ -82,7 +83,7 @@ type SpawnOpts struct {
 	TimeoutMs        int64
 	ParentPID        types.PID     // parent process PID; 0 = top-level/CLI spawn
 	Depth            int           // process-tree depth for the spawn-recursion guard; 0 = top-level. ActionSpawn and IPC handleSpawn (Story 63.2) set this (parent.Depth+1); other spawn paths leave 0.
-	ContextBudget    int           // 0 = no limit; >0 = terminate when TokensUsed >= ContextBudget
+	ContextBudget    int           // limit on the prompt tokens of a single step; 0 = agent manifest, then derived from context_window
 	CtxSize          int           // 0 = no slot ceiling (default since Story 71.1); >0 = operator escape-hatch message slot limit
 	MaxTokens        int64         // per-process token budget; 0 = unlimited; >0 = suspend when exhausted
 	MaxCost          float64       // per-process cost budget (USD); 0 = unlimited; >0 = suspend when exhausted
@@ -92,7 +93,7 @@ type SpawnOpts struct {
 	FallbackModel    string        // CLI --fallback-model override; "" = use agent manifest fallback (or auto-disable on cross-provider)
 	FallbackProvider string        // CLI --fallback-provider override; "" = same-provider fallback
 	StepTimeout      time.Duration // per-step heartbeat timeout; 0 = use agent manifest or default 5m
-	CompactTimeout   time.Duration // Story 69.3: bounds the compaction LLM call; 0 = use agent manifest compact_timeout or DefaultCompactTimeout (30s). Note 0 means "default", NOT "disabled" (unlike StepTimeout).
+	CompactTimeout   time.Duration // Story 69.3: bounds the compaction LLM call; 0 = use agent manifest compact_timeout, then derive it from the driver timeout. Note 0 means "default", NOT "disabled" (unlike StepTimeout).
 	// LoopThreshold / CoarseLoopThreshold override loop detection thresholds
 	// (Story 70.1) for compose / intent / supervisor callers. STEP COUNTS, not
 	// durations. 0 = fall through to agent manifest, then the kernel default
@@ -121,11 +122,14 @@ type SpawnOpts struct {
 	Tools []string
 
 	// Orchestration metadata (Story 34.7)
-	ComposeNode   string   // compose node name (e.g. "summarizer")
-	ComposeFile   string   // absolute path of the compose file
-	ComposeDeps   []string // upstream dependency node names
-	PipelineIndex int      // 0-based stage index; -1 = not pipeline
-	PipelineTotal int      // total stages; 0 = not pipeline
+	ComposeNode string // compose node name (e.g. "summarizer")
+	// JudgedByCaller: the caller records the outcome for reputation and skill
+	// combinations itself, by its own criteria instead of the exit code.
+	JudgedByCaller bool
+	ComposeFile    string   // absolute path of the compose file
+	ComposeDeps    []string // upstream dependency node names
+	PipelineIndex  int      // 0-based stage index; -1 = not pipeline
+	PipelineTotal  int      // total stages; 0 = not pipeline
 
 	// EventWriterFactory is invoked after the Process is created (UUID
 	// assigned, registered in procTable) but BEFORE the first emitEvent
@@ -242,6 +246,9 @@ type KernelImpl struct {
 	// read-only — only the field access needs the lock, not per-key access.
 	mcpRegistryMu sync.RWMutex
 	mcpRegistry   map[string]vfs.MCPConfig
+	// mcpReloaded is the global mcp.yaml as of the last `mcp reload`; nil until
+	// then. Agent loaders resolve the servers of new processes from it.
+	mcpReloaded *mcp.MCPGlobalConfig
 	// transportFactory mirrors the factory MountManager already owns, but is
 	// stored directly on the kernel so RunMCPProbe can spin up a one-shot
 	// transport without going through MountManager (probe ≠ mount: no
@@ -295,7 +302,7 @@ type KernelImpl struct {
 	// unenforcedToolsLogged de-duplicates the warnUnenforcedTools log lines.
 	unenforcedToolsOnce   sync.Once
 	unenforcedToolsLogged *xsync.SyncMap[string, struct{}]
-	defaultProvider   string // injected default provider name; "" = fall back to "claude"
+	defaultProvider       string // injected default provider name; "" = fall back to "claude"
 
 	// projectConfigLoader rebuilds a full ProjectConfig (LLMFileOpener,
 	// AgentLoader, SkillLoader, EnvSnapshot, ...) from a stored project
@@ -655,14 +662,22 @@ func (k *KernelImpl) MCPRegistry() map[string]vfs.MCPConfig {
 	return k.mcpRegistry
 }
 
+// ReloadedMCPConfig returns the global MCP configuration read by the last
+// `mcp reload`. ok is false if there was none: the one read at startup applies.
+func (k *KernelImpl) ReloadedMCPConfig() (cfg *mcp.MCPGlobalConfig, ok bool) {
+	k.mcpRegistryMu.RLock()
+	defer k.mcpRegistryMu.RUnlock()
+	return k.mcpReloaded, k.mcpReloaded != nil
+}
+
 // ReloadMCPRegistry re-parses the on-disk mcp.yaml (canonical global path) and
 // atomically swaps the kernel registry, returning the new server count and the
 // sorted server names. It is the runtime counterpart to the Bootstrap-time
 // mcpManagerService.Init: `rnix mcp reload` calls it so a mcp.yaml edit takes
 // effect without restarting the daemon.
 //
-// Scope: it ONLY refreshes the lookup table consumed by mcp_list / mcp_test
-// (and future spawn-path Mount resolution). It deliberately does NOT touch any
+// Scope: it refreshes the lookup table consumed by mcp_list / mcp_test and the
+// configuration new processes mount their servers from. It deliberately does NOT touch any
 // already-mounted transport — Bootstrap never pre-connects, so neither does a
 // reload (no connect, no reconnect, no unmount).
 //
@@ -671,11 +686,17 @@ func (k *KernelImpl) MCPRegistry() map[string]vfs.MCPConfig {
 // is not an error: it clears the registry to zero servers (same shape as a
 // daemon started without the file).
 func (k *KernelImpl) ReloadMCPRegistry() (int, []string, error) {
-	registry, err := loadMCPRegistry(defaultMCPConfigPath())
+	global, err := loadGlobalMCPConfig(defaultMCPConfigPath())
 	if err != nil {
 		return 0, nil, err
 	}
-	k.SetMCPRegistry(registry)
+	registry := mcpRegistryOf(global)
+	if global == nil {
+		global = &mcp.MCPGlobalConfig{} // the file is gone, and so are its servers
+	}
+	k.mcpRegistryMu.Lock()
+	k.mcpRegistry, k.mcpReloaded = registry, global
+	k.mcpRegistryMu.Unlock()
 	names := make([]string, 0, len(registry))
 	for name := range registry {
 		names = append(names, name)

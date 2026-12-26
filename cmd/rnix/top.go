@@ -9,12 +9,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/spf13/cobra"
 	"github.com/rnixai/rnix/internal/dashboard/tree"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/vfs"
+	"github.com/spf13/cobra"
 )
 
 var topCmd = &cobra.Command{
@@ -71,7 +71,7 @@ type topModel struct {
 	processes          []vfs.ProcInfo
 	rows               []flatRow
 	cursor             int
-	offset             int // index of the first visible row
+	offset             int       // index of the first visible row
 	launchDashboardPID types.PID // Story 27-5: set by Enter to launch dashboard
 	client             *ipc.Client
 	width              int
@@ -228,7 +228,7 @@ func (m topModel) View() tea.View {
 	b.WriteString("\n")
 
 	b.WriteString("\n")
-	header := fmt.Sprintf("  %-5s %-5s %-9s %-15s %12s %8s", "PID", "PPID", "STATE", "AGENT", "TOKENS", "ELAPSED")
+	header := fmt.Sprintf("  %-5s %-5s %-9s %-15s %12s %8s", "PID", "PPID", "STATE", "SKILLS", "TOKENS", "ELAPSED")
 	b.WriteString(header)
 	b.WriteString("\n")
 	b.WriteString("  " + strings.Repeat("─", 62))
@@ -242,9 +242,9 @@ func (m topModel) View() tea.View {
 			cursor = "▸ "
 		}
 
-		agent := "—"
+		skills := "—"
 		if len(row.Proc.Skills) > 0 {
-			agent = ui.FormatSkills(row.Proc.Skills, 15, "—")
+			skills = ui.FormatSkills(row.Proc.Skills, 15, "—")
 		}
 
 		elapsed := ui.FormatDuration(elapsedDuration(row.Proc))
@@ -263,11 +263,11 @@ func (m topModel) View() tea.View {
 		if row.Prefix != "" {
 			line = fmt.Sprintf("%s%s%-4d %-5d %-9s %-15s %12s %8s",
 				cursor, row.Prefix,
-				row.Proc.PID, row.Proc.PPID, state, agent, tokens, elapsed)
+				row.Proc.PID, row.Proc.PPID, state, skills, tokens, elapsed)
 		} else {
 			line = fmt.Sprintf("%s%-5d %-5d %-9s %-15s %12s %8s",
 				cursor,
-				row.Proc.PID, row.Proc.PPID, state, agent, tokens, elapsed)
+				row.Proc.PID, row.Proc.PPID, state, skills, tokens, elapsed)
 		}
 		b.WriteString(line)
 		b.WriteString("\n")

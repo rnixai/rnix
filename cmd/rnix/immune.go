@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
 	"github.com/rnixai/rnix/ipc"
+	"github.com/spf13/cobra"
 )
 
 var immuneCmd = &cobra.Command{
@@ -264,18 +264,23 @@ func runImmuneStatus(cmd *cobra.Command, args []string) error {
 		}
 		sort.Strings(names)
 
-		fmt.Fprintf(w, "%-20s %7s  %16s  %14s  %s\n",
-			"AGENT TEMPLATE", "SAMPLES", "TOKEN RATE (avg)", "DURATION (avg)", "LAST UPDATED")
+		fmt.Fprintf(w, "%-20s %7s  %16s  %14s  %-12s  %s\n",
+			"AGENT TEMPLATE", "SAMPLES", "TOKEN RATE (avg)", "DURATION (avg)", "LAST UPDATED", "PROJECT")
 
 		for _, name := range names {
 			p := result.Profiles[name]
 			updated := p.LastUpdated.Format("2006-01-02")
-			fmt.Fprintf(w, "%-20s %7d  %13.1f tok/s  %12s  %s\n",
-				truncate(name, 20),
+			project, agent, scoped := strings.Cut(name, "/")
+			if !scoped { // from an older daemon
+				project, agent = "", name
+			}
+			fmt.Fprintf(w, "%-20s %7d  %10.1f tok/s  %14s  %-12s  %s\n",
+				truncate(agent, 20),
 				p.SampleCount,
 				p.TokenRateMean,
 				formatDurationMs(p.DurationMeanMs),
 				updated,
+				project,
 			)
 		}
 	}

@@ -19,6 +19,22 @@ type AgentLoader struct {
 	searchDirs  []string
 	skillLoader *skills.SkillLoader
 	mcpConfig   *mcp.MCPGlobalConfig // global MCP configuration (nil = no MCP resolution)
+	mcpReloaded func() (*mcp.MCPGlobalConfig, bool)
+}
+
+// SetReloadedMCP makes the loader prefer the configuration fn returns, if any,
+// over the one it was created with. Call it before the loader is used.
+func (l *AgentLoader) SetReloadedMCP(fn func() (*mcp.MCPGlobalConfig, bool)) {
+	l.mcpReloaded = fn
+}
+
+func (l *AgentLoader) currentMCP() *mcp.MCPGlobalConfig {
+	if l.mcpReloaded != nil {
+		if cfg, ok := l.mcpReloaded(); ok {
+			return cfg
+		}
+	}
+	return l.mcpConfig
 }
 
 // NewAgentLoader creates a new AgentLoader that searches directories in order.
@@ -145,11 +161,12 @@ func (l *AgentLoader) Load(agentName string) (*AgentInfo, error) {
 	// process without any MCP tool and no error to explain why.
 	var mcpConfigs []vfs.MCPConfig
 	if len(manifest.MCP) > 0 {
-		if l.mcpConfig == nil {
+		mcpConfig := l.currentMCP()
+		if mcpConfig == nil {
 			return nil, fmt.Errorf("agent %q declares mcp servers %q but no mcp.yaml configuration was loaded", agentName, manifest.MCP)
 		}
 		for _, serverName := range manifest.MCP {
-			serverCfg, ok := l.mcpConfig.Servers[serverName]
+			serverCfg, ok := mcpConfig.Servers[serverName]
 			if !ok {
 				return nil, fmt.Errorf("mcp server %q not found in mcp.yaml", serverName)
 			}

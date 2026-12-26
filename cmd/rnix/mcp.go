@@ -39,8 +39,7 @@ var mcpListCmd = &cobra.Command{
 	Long: `List MCP mounts currently held by the running daemon.
 
 Pure read command: when the daemon is not running, this prints a friendly
-empty list and exits 0 (consistent with ` + "`rnix ps`" + `). Tools / Resources
-columns stay at "—" until Story 48.5 wires the registry cache.`,
+empty list and exits 0 (consistent with ` + "`rnix ps`" + `).`,
 	Args: cobra.NoArgs,
 	RunE: runMCPList,
 }
@@ -79,9 +78,9 @@ var mcpReloadCmd = &cobra.Command{
 	Short: "Re-read mcp.yaml and refresh the daemon's MCP registry",
 	Long: `Re-parse mcp.yaml and swap the daemon's MCP server registry without a
 restart. Use this after editing mcp.yaml (adding / removing / re-configuring a
-server) so ` + "`mcp test`" + ` and future mounts see the change immediately.
+server) so ` + "`mcp test`" + ` and processes started from now on see the change.
 
-Refreshes the lookup table only — already-mounted servers are left untouched.
+Servers that are already mounted are left untouched.
 Like ` + "`mcp test`" + `, this REQUIRES the daemon to be running, so daemon-down
 exits 1. A bad mcp.yaml leaves the previous registry intact and reports the
 parse error.`,
@@ -117,7 +116,7 @@ func runMCPReload(cmd *cobra.Command, _ []string) error {
 			fmt.Fprintln(w, string(data))
 			return nil
 		}
-		fmt.Fprintln(errW, "Daemon not running. Start the daemon with `rnix daemon` or any spawn command (e.g. `rnix --intent \"hello\"`).")
+		fmt.Fprintln(errW, "Daemon not running. Start it with `rnix daemon start` or by running an agent (e.g. `rnix -i \"hello\"`).")
 		return nil
 	}
 	defer client.Close()
@@ -454,7 +453,7 @@ func runMCPTest(cmd *cobra.Command, args []string) error {
 			fmt.Fprintln(w, string(data))
 			return nil
 		}
-		fmt.Fprintln(errW, "Daemon not running. Start the daemon with `rnix daemon` or any spawn command (e.g. `rnix --intent \"hello\"`).")
+		fmt.Fprintln(errW, "Daemon not running. Start it with `rnix daemon start` or by running an agent (e.g. `rnix -i \"hello\"`).")
 		return nil
 	}
 	defer client.Close()

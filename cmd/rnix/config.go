@@ -43,6 +43,9 @@ func runConfigShow(cmd *cobra.Command, _ []string) error {
 	}
 
 	warnFeatureProfileEnvIgnored(ds.FeatureProfile)
+	if flagJSON {
+		return printJSONData(w, configShowData{ds.FeatureProfile, "daemon", ds.FeatureFlags})
+	}
 	fmt.Fprintf(w, "Feature Profile: %s\n", ds.FeatureProfile)
 	printFlags(w, ds.FeatureFlags)
 	return nil
@@ -85,8 +88,7 @@ func configShowFallback(w io.Writer) error {
 	for _, warn := range warnings {
 		fmt.Fprintf(os.Stderr, "[config] warn: %s\n", warn)
 	}
-	fmt.Fprintf(w, "Feature Profile: %s (from config, daemon not running)\n", profile)
-	printFlags(w, map[string]bool{
+	features := map[string]bool{
 		"planning":       flags.Planning,
 		"replan":         flags.Replan,
 		"specialize":     flags.Specialize,
@@ -96,8 +98,21 @@ func configShowFallback(w io.Writer) error {
 		"stem_matcher":   flags.StemMatcher,
 		"immune":         flags.Immune,
 		"compaction":     flags.Compaction,
-	})
+	}
+	if flagJSON {
+		return printJSONData(w, configShowData{string(profile), "config", features})
+	}
+	fmt.Fprintf(w, "Feature Profile: %s (from config, daemon not running)\n", profile)
+	printFlags(w, features)
 	return nil
+}
+
+// configShowData is the JSON output of `rnix config show`. Source is "daemon", or
+// "config" when none is running.
+type configShowData struct {
+	FeatureProfile string          `json:"feature_profile"`
+	Source         string          `json:"source"`
+	FeatureFlags   map[string]bool `json:"feature_flags"`
 }
 
 func printFlags(w io.Writer, flags map[string]bool) {
