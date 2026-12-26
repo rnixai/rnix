@@ -27,6 +27,9 @@ type RawCapture struct {
 	// appear (omitempty) and old readers/renderers are unaffected.
 	Outcome string `json:"outcome,omitempty"` // "error"; empty on success
 	Error   string `json:"error,omitempty"`   // callErr.Error(); empty on success
+	// Purpose is set for a call made next to the step itself ("compact": the
+	// summary of the history). Empty for the step's own LLM call.
+	Purpose string `json:"purpose,omitempty"`
 }
 
 // RawCaptureProvider is an optional interface for VFSFile implementations

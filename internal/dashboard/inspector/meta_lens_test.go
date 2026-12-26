@@ -356,7 +356,7 @@ func TestComputeCacheHitRate_OverHundred(t *testing.T) {
 
 func TestComputeCacheHitRate_CLIDriversFallback(t *testing.T) {
 	// CLI drivers fallback 到 OpenAI 公式
-	cases := []string{"claude-cli", "cursor-cli", "codex-cli", "qwen-cli", "gemini", "unknown-future"}
+	cases := []string{"cursor-cli", "codex-cli", "qwen-cli", "gemini", "unknown-future"}
 	for _, d := range cases {
 		rate, denom := ComputeCacheHitRate(d, 100, 50)
 		if rate != 0.5 || denom != 100 {
@@ -365,13 +365,30 @@ func TestComputeCacheHitRate_CLIDriversFallback(t *testing.T) {
 	}
 }
 
-func TestIsAnthropicDriver(t *testing.T) {
-	if !IsAnthropicDriver("anthropic") {
-		t.Errorf("IsAnthropicDriver(anthropic) should be true")
+func TestInputExcludesCache(t *testing.T) {
+	for _, d := range []string{"anthropic", "claude-cli"} {
+		if !InputExcludesCache(d) {
+			t.Errorf("InputExcludesCache(%q) should be true", d)
+		}
 	}
-	for _, d := range []string{"openai", "deepseek", "claude-cli", "", "unknown"} {
-		if IsAnthropicDriver(d) {
-			t.Errorf("IsAnthropicDriver(%q) should be false", d)
+	for _, d := range []string{"openai", "openai-responses", "deepseek", "gemini", "codex-cli", "cursor-cli", "qwen-cli", "", "unknown"} {
+		if InputExcludesCache(d) {
+			t.Errorf("InputExcludesCache(%q) should be false", d)
+		}
+	}
+}
+
+// The Claude CLI passes on the usage of the Anthropic API, where input_tokens
+// leaves out what was read from the cache.
+func TestComputeCacheHitRate_ClaudeCLI(t *testing.T) {
+	rate, denom := ComputeCacheHitRate("claude-cli", 100, 900)
+	if rate != 0.9 || denom != 1000 {
+		t.Errorf("got (%v, %d), want (0.9, 1000)", rate, denom)
+	}
+	// The whole prompt can come from the cache.
+	for _, d := range []string{"claude-cli", "anthropic"} {
+		if rate, denom := ComputeCacheHitRate(d, 0, 500); rate != 1 || denom != 500 {
+			t.Errorf("%s fully cached: got (%v, %d), want (1, 500)", d, rate, denom)
 		}
 	}
 }

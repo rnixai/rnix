@@ -15,6 +15,7 @@ import (
 // DiffMemoryEntry records a single differentiation path for later reuse.
 type DiffMemoryEntry struct {
 	Intent         string    `json:"intent"`
+	Project        string    `json:"project,omitempty"` // project data ID; empty = outside any project
 	Skills         []string  `json:"skills"`
 	Timestamp      time.Time `json:"timestamp"`
 	HitCount       int       `json:"hit_count"`
@@ -98,16 +99,18 @@ func (dm *DiffMemory) load() error {
 			fmt.Fprintf(os.Stderr, "[diffmemory] warn: skip corrupt line: %v\n", err)
 			continue
 		}
-		sig := normalizeIntent(e.Intent)
+		sig := diffMemoryKey(e.Project, e.Intent)
 		copied := make([]string, len(e.Skills))
 		copy(copied, e.Skills)
 		// last-wins upsert; no eviction here — trim once after full replay so the
 		// final retained set reflects every line's hit_count/timestamp.
 		dm.entries[sig] = &DiffMemoryEntry{
-			Intent:    e.Intent,
-			Skills:    copied,
-			Timestamp: e.Timestamp,
-			HitCount:  e.HitCount,
+			Intent:         e.Intent,
+			Project:        e.Project,
+			Skills:         copied,
+			Timestamp:      e.Timestamp,
+			HitCount:       e.HitCount,
+			AvailableCount: e.AvailableCount,
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -130,7 +133,13 @@ func (dm *DiffMemory) load() error {
 // invalidates stale entries automatically.
 // When maxSize is exceeded, the entry with the lowest HitCount (and oldest Timestamp as tiebreaker) is evicted.
 func (dm *DiffMemory) Record(intent string, skills []string, availableCount int) {
-	sig := normalizeIntent(intent)
+	dm.RecordIn("", intent, skills, availableCount)
+}
+
+// RecordIn is Record for a process of the given project. Projects have their own
+// skills, so what one learned is not reused in another.
+func (dm *DiffMemory) RecordIn(project, intent string, skills []string, availableCount int) {
+	sig := diffMemoryKey(project, intent)
 
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
@@ -153,6 +162,7 @@ func (dm *DiffMemory) Record(intent string, skills []string, availableCount int)
 		copy(copied, skills)
 		entry = &DiffMemoryEntry{
 			Intent:         intent,
+			Project:        project,
 			Skills:         copied,
 			Timestamp:      time.Now(),
 			HitCount:       1,
@@ -205,7 +215,12 @@ func (dm *DiffMemory) appendEntry(e *DiffMemoryEntry) error {
 // Pass 0 to skip the staleness check (backward-compatible with legacy entries
 // that have AvailableCount == 0).
 func (dm *DiffMemory) Lookup(intent string, currentAvailableCount int) ([]string, bool) {
-	sig := normalizeIntent(intent)
+	return dm.LookupIn("", intent, currentAvailableCount)
+}
+
+// LookupIn is Lookup for a process of the given project.
+func (dm *DiffMemory) LookupIn(project, intent string, currentAvailableCount int) ([]string, bool) {
+	sig := diffMemoryKey(project, intent)
 
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
@@ -224,6 +239,11 @@ func (dm *DiffMemory) Lookup(intent string, currentAvailableCount int) ([]string
 	copied := make([]string, len(entry.Skills))
 	copy(copied, entry.Skills)
 	return copied, true
+}
+
+// diffMemoryKey is the map key of an intent within a project.
+func diffMemoryKey(project, intent string) string {
+	return project + "\x00" + normalizeIntent(intent)
 }
 
 // normalizeIntent converts an intent string to a canonical signature

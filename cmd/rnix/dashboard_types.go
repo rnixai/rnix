@@ -74,6 +74,15 @@ type compactEventsMsg struct {
 	uuid   string
 	events []ipc.SyscallEventWire
 	err    error
+
+	from, next int64 // byte range of the event log that was read; next is 0 from a daemon without incremental reads
+	dead       bool  // the process had already exited when the read started
+}
+
+// eventFeed is the reading position in the selected process's event log.
+type eventFeed struct {
+	offset   int64 // where the next read starts
+	complete bool  // the process has exited and its whole log was read
 }
 
 // --- Pane and category enums ---

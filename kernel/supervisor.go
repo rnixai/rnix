@@ -78,6 +78,10 @@ type Supervisor struct {
 	restartTimes []time.Time
 	mu           sync.Mutex
 
+	// pendingRestart is the index of the child whose restart is waiting for its
+	// backoff, or -1. It outlives a pause of the supervisor.
+	pendingRestart int
+
 	// Story 22.4: capability migration on restart exhaustion
 	immuneDaemon *ImmuneDaemon
 }
@@ -90,6 +94,8 @@ func newSupervisor(proc *Process, spec SupervisorSpec, k *KernelImpl) *Superviso
 		kernel:   k,
 		children: make([]*supervisedChild, len(spec.Children)),
 		exitCh:   make(chan childExit, len(spec.Children)),
+
+		pendingRestart: -1,
 	}
 }
 
@@ -191,6 +197,9 @@ func (s *Supervisor) run() {
 // paused. Resuming the supervisor calls it again; exits in the meantime wait in
 // exitCh.
 func (s *Supervisor) monitor() {
+	if s.pendingRestart >= 0 && !s.restartPending() {
+		return
+	}
 	for {
 		select {
 		case ce := <-s.exitCh:
@@ -201,8 +210,8 @@ func (s *Supervisor) monitor() {
 				c.pid = ce.now
 			}
 			s.handleChildExit(ce.index, ce.now, ce.exit)
-			if s.proc.GetState() != types.StateRunning {
-				return
+			if s.proc.GetState() != types.StateRunning || s.pendingRestart >= 0 {
+				return // ended, or paused during a restart backoff
 			}
 			if s.allDone() {
 				s.kernel.finishProcess(s.proc, ExitStatus{
@@ -574,7 +583,62 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 		"child_name":    child.spec.Name,
 		"child_index":   idx,
 		"restart_count": len(s.restartTimes),
+		"delay_ms":      s.restartDelay().Milliseconds(),
 	}, nil, nil, 0)
+
+	s.pendingRestart = idx
+	s.restartPending()
+}
+
+// restartBackoffBase and restartBackoffMax bound the pause before a restart.
+var (
+	restartBackoffBase = time.Second
+	restartBackoffMax  = 30 * time.Second
+)
+
+// restartDelay is how long to wait before the restart that was recorded last:
+// nothing for the first one in the window, then doubling. All the waits of a
+// window together take at most half of it, so that a child that keeps failing
+// still reaches MaxRestarts.
+func (s *Supervisor) restartDelay() time.Duration {
+	n := len(s.restartTimes)
+	if n <= 1 {
+		return 0
+	}
+	limit := min(restartBackoffMax, s.spec.MaxWindow/time.Duration(2*s.spec.MaxRestarts))
+	delay := restartBackoffBase
+	for range n - 2 {
+		if delay >= limit {
+			break
+		}
+		delay *= 2
+	}
+	return min(delay, limit)
+}
+
+// restartPending waits for the backoff and restarts the child pendingRestart
+// points to. It returns false if the supervisor ended or was paused meanwhile;
+// after a pause the restart is still pending, and monitor picks it up.
+func (s *Supervisor) restartPending() bool {
+	if delay := s.restartDelay(); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-s.proc.ctx.Done():
+		}
+	}
+	if s.proc.ctx.Err() != nil {
+		if s.proc.IsSuspendRequested() {
+			return false
+		}
+		s.pendingRestart = -1
+		s.shutdownAll()
+		s.kernel.finishProcess(s.proc, ExitStatus{Code: 0, Reason: "supervisor cancelled"})
+		return false
+	}
+	idx := s.pendingRestart
+	s.pendingRestart = -1
 
 	var err error
 	switch s.spec.Strategy {
@@ -594,7 +658,9 @@ func (s *Supervisor) handleChildExit(idx int, pid types.PID, exit ExitStatus) {
 			Reason: fmt.Sprintf("restart failed: %v", err),
 			Err:    err,
 		})
+		return false
 	}
+	return true
 }
 
 // suspendedOrResumed returns the child's live process if it is suspended, or
@@ -771,5 +837,5 @@ func (s *Supervisor) exceedsRestartLimit() bool {
 		}
 	}
 	s.restartTimes = valid
-	return len(valid) >= s.spec.MaxRestarts
+	return len(valid) > s.spec.MaxRestarts
 }

@@ -83,7 +83,7 @@ rnix agtest import a1b2c3 --out /tmp/scratch   # 覆盖输出目录（默认 tes
 |---|---|---|
 | LLM | replay driver（脚本化，确定性） | 真实 provider（claude / 其他，需 API key） |
 | CI | PR 硬门禁（`agtest` job，<5 分钟） | 不接入任何 CI required check，advisory |
-| 断言 | 仅 `output` / `syscalls`（`agtest.ValidateTier1` 强制），**禁止** `quality` | 允许 `assert.quality`（LLM judge，默认 haiku），本身就依赖非确定性判断 |
+| 断言 | 仅 `output` / `syscalls`（`agtest.ValidateTier1` 强制），**禁止** `quality` | 允许 `assert.quality`（LLM judge，用默认 provider 的默认模型），本身就依赖非确定性判断 |
 | `agent.provider` | 必须是 `"replay"`（约定死的实例名） | 具名真实 provider（如 `claude`），或留空走 `default_provider` |
 | 目录 | `tests/agtest/tier1/`（`ParseDir` 非递归扫描，case 与 `scripts/` 下的响应脚本分离） | `tests/agtest/tier2/` |
 | 运行方式 | `make agtest`（隔离 daemon） | `make agtest-live`（ambient daemon，需你自己配置好 provider/key） |

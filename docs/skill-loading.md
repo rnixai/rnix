@@ -6,7 +6,7 @@
 - 3 种代码层加载方式（LoadMetadata / LoadFull / WithDiag）
 - 3 种应用层加载路径（CLI 包管理 / Spawn 静态注入 / 运行时按需加载）
 - `discover_skill` + `specialize` 的触发链与配置要求
-- CLI 通路（4 scope）与 Spawn 通路（2 scope）的范围差异
+- CLI 通路与 Spawn 通路的职责差异（两者搜索同样的 4 个 scope）
 
 姐妹文档：
 - [skills.md](skills.md) — Epic 47 多 scope 包管理操作手册（`rnix skill` CLI 行为）
@@ -22,7 +22,7 @@
 - [应用层入口 C：运行时按需加载](#应用层入口-c运行时按需加载-discover_skill--specialize)
 - [配置要求清单](#配置要求清单)
 - [安全与防呆机制](#安全与防呆机制)
-- [应用层关键裂缝](#应用层关键裂缝cli-4-scope-vs-spawn-2-scope)
+- [CLI 与 Spawn 的对照](#cli-与-spawn-的对照)
 - [最小可行配置示例](#最小可行配置示例)
 
 ## 整体架构
@@ -47,13 +47,13 @@ Skill 系统分为 5 个独立层次，职责清晰：
         ┌───────────────────────────────┼───────────────────────────────┐
         │                               │                               │
         ▼                               ▼                               ▼
-  rnix skill ...                  rnix apply / spawn              gdb / hot-patch
+  rnix skill ...                  rnix -i / apply / compose       gdb / hot-patch
   (CLI 静态包管理)                  (静态注入 system prompt)        (运行时插桩)
         │                               │                               │
         ▼                               ▼                               │
-  4-scope ResolveSkillScopes      2-scope (project + global)            │
-  .rnix/skills/                   project: .rnix/skills/                │
-  .agents/skills/                 global:  ~/.config/rnix/skills/       │
+  4-scope ResolveSkillScopes      同样的 4 个 scope                       │
+  .rnix/skills/                           │                              │
+  .agents/skills/                         │                              │
   ~/.config/rnix/skills/                  │                              │
   ~/.agents/skills/                       ▼                              │
         │                          AgentLoader.Load                     │
@@ -160,17 +160,15 @@ Story 47.2 引入的宽松验证：
 
 ### 第 1 步：CLI 决定项目根
 
-`apply.go:63` 调 `config.ProjectDir(cwd)`，把绝对路径塞到 `SpawnRequest.ProjectDir`，发给 daemon。
+CLI 取当前目录所属的项目根（不在项目里时取当前目录），把绝对路径塞到 `SpawnRequest.ProjectDir`，发给 daemon。
 
-### 第 2 步：Daemon `resolveProjectContext` 构造 2 层搜索路径
+### 第 2 步：Daemon `resolveProjectContext` 构造搜索路径
 
-`ipc/server_spawn.go:154` —— **注意只用 2 层目录**，不是 CLI 那 4 层：
+`ipc/server_spawn.go` 对 skill 用与 CLI 相同的 `config.ResolveSkillScopes`，所以 `rnix skill list` 列出的 skill，agent 都能引用。agent 定义只有 2 层目录，项目优先：
 
 ```go
-projectAgentsDir := filepath.Join(projectDir, ".rnix", "agents")
-projectSkillsDir := filepath.Join(projectDir, ".rnix", "skills")
-agentDirs := []string{projectAgentsDir, gc.AgentsDir}   // 项目优先
-skillDirs := []string{projectSkillsDir, gc.SkillsDir}   // 项目优先
+agentDirs := []string{filepath.Join(projectDir, ".rnix", "agents"), gc.AgentsDir}
+skillDirs := s.skillSearchDirs(projectDir)   // 4 个 scope，见上文的优先级
 ```
 
 「项目优先」由 `config.ShadowResolve` 在加载器内部实现：第一个命中的目录获胜。
@@ -192,6 +190,8 @@ mcp:
   - playwright
 ```
 
+compose 节点的 `skills:` 会在 agent 自己的 skill 之外再加载列出的 skill，找不到时该节点失败。它只增加说明，不改变 agent 能用哪些工具；对默认 agent（`stem`）写了 `skills:` 就不再自动挑选。agtest 用例的 `agent.skills` 同理。
+
 两类 skill 的核心区别在于 **何时进 system prompt**：
 
 - `skills:` → 立即 `LoadFull` → `SystemPrompt()` 拼接其 body
@@ -199,7 +199,7 @@ mcp:
 
 ### 第 4 步：捕获到 process，持久化
 
-`kernel/spawn.go:189` 把 `skill.Body` 存到 `proc.SkillBodies`（map[name]body）。reaper 回收时写到 `.rnix/data/steps/<uuid>/process-meta.json`，resume 时按名复原。
+`kernel/spawn.go:189` 把 `skill.Body` 存到 `proc.SkillBodies`（map[name]body）。reaper 回收时写到该进程的历史目录（`~/.local/share/rnix/projects/<项目>/steps/<uuid>/process-meta.json`），resume 时按名复原。
 
 ## System Prompt 拼装格式
 
@@ -318,17 +318,12 @@ search_hint: review audit lint quality bugs PR diff   ← 关键词扩展
 
 ### 3. Skill 必须在 spawn 的搜索路径中
 
-deferred skill 的 `LoadMetadata` 走的是 spawn 链路的 2 层 skillDirs：
-
-- `<proj>/.rnix/skills/`
-- `~/.config/rnix/skills/`
+deferred skill 的 `LoadMetadata` 走的是 spawn 链路的 skillDirs，即上文的 4 个 scope（含 `.agents/skills/`）：
 
 ```yaml
 deferred_skills:
-  - code-review     # 必须存在于这两个目录之一,否则 spawn 直接报错
+  - code-review     # 必须存在于其中一个目录，否则 spawn 直接报错
 ```
-
-`.agents/skills/`（agentskills.io 兼容命名空间）**不会被 spawn 加载**——详见 [应用层关键裂缝](#应用层关键裂缝cli-4-scope-vs-spawn-2-scope)。
 
 ### 完全不需要额外配置的部分
 
@@ -358,20 +353,18 @@ deferred_skills:
 
 `kernel/compact.go:299` —— 当 context 触发压缩时，`compactPrompt` 会用 `k.skillLoader(name)` 重新拉一遍 `proc.SkillBodies` 里登记的 skill，连同 system prompt 一起恢复，**避免压缩把 skill 全部冲掉**。
 
-## 应用层关键裂缝（CLI 4 scope vs Spawn 2 scope）
+## CLI 与 Spawn 的对照
 
 | 维度 | CLI 包管理 (`rnix skill`) | Spawn 运行时 |
 |---|---|---|
-| 搜索目录数 | 4（project + user × native + agents） | 2（project + user，只 native） |
+| 搜索目录数 | 4（project + user × native + agents） | 同样 4 个 |
 | 谁来加载 | `skillpkg.Installer` | `agents.AgentLoader` |
 | 读取深度 | 仅 metadata + .tar.gz 落盘 | `LoadFull`（默认）+ `LoadMetadata`（deferred） |
 | 是否进 prompt | 否 | `skills:` 是，`deferred_skills:` 否 |
-| 跨 scope 行为 | install 看 writeScope，update 锁 origin | 项目永远覆盖 global |
+| 跨 scope 行为 | install 看 writeScope，update 锁 origin | 按优先级，第一个命中的目录获胜 |
 | Trust 检查 | install/update 前置 advisory | 暂未接入 |
 
-**核心张力**：CLI 通路支持 agentskills.io 生态的 4 scope；spawn 通路只读 rnix-native 的 2 scope。在 `.agents/skills/` 装了 skill 想让 agent 用，目前**必须**也放到 `.rnix/skills/` 或 `~/.config/rnix/skills/`，否则 agent.yaml `skills:` / `deferred_skills:` 引用不到。
-
-这是当前应用层最容易踩的坑。
+装在 `.agents/skills/` 的 skill 可以直接写进 agent.yaml 的 `skills:` / `deferred_skills:`，不需要再复制到 `.rnix/skills/`。
 
 ## 最小可行配置示例
 
@@ -408,7 +401,7 @@ You are a development agent. When you need a specific capability, use ToolSearch
 EOF
 
 # 3. spawn 起来看 LLM 是否会自己触发
-rnix apply "review the diff in this branch" --agent dev
+rnix -i "review the diff in this branch" --agent dev
 ```
 
 ### 调试提示
@@ -425,8 +418,8 @@ rnix apply "review the diff in this branch" --agent dev
 - `skillpkg/installer.go::Installer` — 多 scope 感知的包管理器
 - `skillpkg/client.go::RegistryClient` — registry HTTP 客户端
 - `cmd/rnix/skill.go` — CLI 子命令实现 + writeScope 决策
-- `cmd/rnix/apply.go` — spawn 入口
-- `ipc/server_spawn.go::resolveProjectContext` — 2 scope spawn 搜索路径构造
+- `cmd/rnix/main.go` — `rnix -i` 的 spawn 入口（`apply.go`、`compose.go` 各有自己的入口）
+- `ipc/server_spawn.go::skillSearchDirs` / `resolveProjectContext` — spawn 搜索路径构造
 - `agents/loader.go::AgentLoader.Load` — 把 agent.yaml + skills + deferred_skills 灌进 AgentInfo
 - `agents/types.go::AgentInfo.SystemPrompt` — system prompt 拼装格式
 - `kernel/spawn.go` — Process 启动时 skill 注入

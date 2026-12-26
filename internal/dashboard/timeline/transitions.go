@@ -48,10 +48,12 @@ func HandlePIDUUIDChange(state TimelineState, pid types.PID, uuid string) Timeli
 	state.StepDetailCache = make(map[int]*ipc.GetStepDetailResponse)
 	state.LastFetchedStep = 0
 	state.FetchingDetail = false
+	state.DetailRetries = nil
 	state.StepFilterMode = false
 	state.StepExpandedIdx = -1
 	state.ExpandedAggGroups = make(map[int]bool)
 	state.ExpandedChunkGroups = make(map[int]bool) // spec-timeline-agg-nav-fix
+	state.ExpandedScriptAggGroups = make(map[int]bool)
 	state.ExpandMode = ExpandModeCollapsed
 	return state
 }

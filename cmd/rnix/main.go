@@ -3,10 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -42,6 +43,7 @@ import (
 	"github.com/rnixai/rnix/internal/dashboard/inspector"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
+	"github.com/rnixai/rnix/internal/xsync"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/kernel"
 	kernelmemory "github.com/rnixai/rnix/kernel/memory"
@@ -111,6 +113,9 @@ type jsonErrorData struct {
 	Message string `json:"message"`
 	Syscall string `json:"syscall,omitempty"`
 	Device  string `json:"device,omitempty"`
+	// Set when the agent is only suspended (code SUSPENDED) and can be resumed.
+	PID  types.PID `json:"pid,omitempty"`
+	UUID string    `json:"uuid,omitempty"`
 }
 
 // cliCallbacks implements kernel.KernelCallbacks, forwarding events to the ProgressReporter.
@@ -212,7 +217,7 @@ var versionCmd = &cobra.Command{
 var straceCmd = &cobra.Command{
 	Use:   "strace <pid>",
 	Short: "Trace syscalls of an agent process in real-time",
-	Long:  "Attach to a running agent process and stream its syscall events in real-time.\n\nPress Ctrl+C to detach without affecting the traced process.",
+	Long:  "Attach to a running agent process and stream its syscall events in real-time.\nFor a finished process, show the events recorded while it ran.\n\nPress Ctrl+C to detach without affecting the traced process.",
 	Example: `  rnix strace 1              Trace PID 1 (default mode)
   rnix strace 1 --verbose    Show full syscall details
   rnix strace 1 --json       Output as JSON stream`,
@@ -315,6 +320,7 @@ func init() {
 	rootCmd.Flags().StringVar(&flagTools, "tools", "", "Comma-separated names of the only tools the agent may use (e.g. Read,Grep)")
 	rootCmd.Flags().StringVarP(&flagIntent, "intent", "i", "", "Intent string to spawn an agent")
 	rootCmd.Flags().Uint64Var(&flagParentPID, "parent", 0, "Attach spawned process under this parent PID (defaults to $RNIX_PARENT_PID when set)")
+	rootCmd.Flags().Bool("version", false, "Show version information")
 	rootCmd.Flags().Bool("dashboard", false, "Open dashboard after spawning agent")
 	daemonCmd.Flags().BoolVar(&flagDaemonInternal, "internal", false, "Internal flag (not for user use)")
 	_ = daemonCmd.Flags().MarkHidden("internal")
@@ -483,13 +489,15 @@ func isPipelineSyntax(intent string) bool {
 }
 
 // isScriptSyntax returns true if intent is a multi-line script, a single-line export,
-// or contains an on-error handler (single-line on-error needs script execution path).
+// or a spawn with an on-error handler (single-line on-error needs script execution path).
 func isScriptSyntax(intent string) bool {
 	if strings.Contains(intent, "\n") {
-		return true
+		return agentshell.LooksLikeScript(intent)
 	}
-	trimmed := strings.TrimSpace(strings.ToLower(intent))
-	if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
+	if !agentshell.LooksLikeStatement(intent) {
+		return false
+	}
+	if fields := strings.Fields(strings.ToLower(intent)); fields[0] == "export" {
 		return true
 	}
 	_, _, hasOnError := agentshell.SplitOnError(intent)
@@ -515,6 +523,10 @@ func isVarStartByte(c byte) bool {
 }
 
 func runRoot(cmd *cobra.Command, args []string) error {
+	if show, _ := cmd.Flags().GetBool("version"); show {
+		runVersion(cmd, args)
+		return nil
+	}
 	if flagIntent == "" {
 		return cmd.Help()
 	}
@@ -562,9 +574,9 @@ func runRoot(cmd *cobra.Command, args []string) error {
 	}
 
 	// Single-line $VAR expansion from OS environment
-	if containsVarRef(intent) {
+	if !strings.Contains(intent, "\n") && containsVarRef(intent) {
 		env := agentshell.NewEnvironmentFromOS()
-		intent = env.Expand(intent)
+		intent = env.ExpandDefined(intent)
 	}
 
 	var tools []string
@@ -717,12 +729,19 @@ func runRoot(cmd *cobra.Command, args []string) error {
 				reason = final.ErrorMessage
 			}
 		}
-		outputError(renderer, mode, "/dev/llm", reason, "agent execution failed", "check intent description or retry")
+		code := 1
+		if final != nil && (final.ExitCode == kernel.ExitSuspended || final.ExitCode == kernel.ExitContextFull) {
+			// Not a failure: the work done so far is kept.
+			code = final.ExitCode
+			outputSuspended(renderer, mode, pid, spawnUUID, reason)
+		} else {
+			outputError(renderer, mode, "/dev/llm", reason, "agent execution failed", "check intent description or retry")
+		}
 		tokensUsed := 0
 		if final != nil {
 			tokensUsed = final.TokensUsed
 		}
-		ui.RenderSummary(renderer, pid, 1, tokensUsed, elapsed, spawnProvider, spawnModel, spawnEffort)
+		ui.RenderSummary(renderer, pid, code, tokensUsed, elapsed, spawnProvider, spawnModel, spawnEffort)
 		exitCode = 1
 	}
 
@@ -839,6 +858,7 @@ func runScript(renderer *ui.Renderer, mode ui.OutputMode, progress *ui.ProgressR
 		Script:     intent,
 		Env:        agentshell.NewEnvironmentFromOS().All(),
 		ProjectDir: projectDir,
+		RnixEnv:    os.Getenv("RNIX_ENV"),
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -995,6 +1015,46 @@ func outputError(renderer *ui.Renderer, mode ui.OutputMode, device string, reaso
 	ui.RenderError(renderer, device, reason, impact, suggestion)
 }
 
+// outputSuspended tells the user that the agent stopped before finishing and how
+// to continue it.
+func outputSuspended(renderer *ui.Renderer, mode ui.OutputMode, pid types.PID, uuid, reason string) {
+	if mode == ui.ModeJSON {
+		data, _ := json.Marshal(JSONResponse{Error: jsonErrorData{
+			Code: "SUSPENDED", Message: reason, Device: "/dev/llm", PID: pid, UUID: uuid,
+		}})
+		fmt.Fprintln(renderer.Writer, string(data))
+		return
+	}
+	ui.RenderError(renderer, fmt.Sprintf("PID %d", pid), reason,
+		"the agent is paused, its progress is saved", fmt.Sprintf("rnix resume %s  to continue", uuid))
+}
+
+// fail reports why a command failed, as a JSON object with --json, and makes rnix
+// exit with status 1. It returns nil for the caller's RunE to pass on: the failure
+// is reported already.
+func fail(w io.Writer, subject, reason, impact, suggestion string) error {
+	mode := resolveOutputMode()
+	renderer := ui.NewRenderer(w, mode)
+	ui.InitStyles(renderer.Profile)
+	outputError(renderer, mode, subject, reason, impact, suggestion)
+	exitCode = 1
+	return nil
+}
+
+// succeed reports the result of a command: data as a JSON object with --json, the
+// text otherwise.
+func succeed(w io.Writer, data any, text string) error {
+	if resolveOutputMode() == ui.ModeJSON {
+		out, err := json.Marshal(JSONResponse{OK: true, Data: data})
+		if err != nil {
+			return err
+		}
+		text = string(out)
+	}
+	_, err := fmt.Fprintln(w, text)
+	return err
+}
+
 func spawnHint(errMsg string) string {
 	switch {
 	case strings.Contains(errMsg, "yaml parse error"):
@@ -1122,13 +1182,12 @@ func runPs(cmd *cobra.Command, args []string) error {
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		if mode == ui.ModeJSON {
-			resp := JSONResponse{OK: true, Data: map[string]any{"processes": []any{}}}
-			data, _ := json.Marshal(resp)
-			fmt.Fprintln(renderer.Writer, string(data))
-		} else if mode != ui.ModeQuiet {
-			fmt.Fprintln(renderer.Writer, "No active processes.")
+		// Without a daemon nothing runs, but the finished processes are on disk.
+		var procs []vfs.ProcInfo
+		if flagAll {
+			procs = recordedProcs()
 		}
+		renderPs(renderer, mode, procs)
 		return nil
 	}
 	defer client.Close()
@@ -1140,13 +1199,14 @@ func runPs(cmd *cobra.Command, args []string) error {
 		procs, err = client.ListProcs()
 	}
 	if err != nil {
-		if mode != ui.ModeQuiet {
-			fmt.Fprintf(os.Stderr, "✗ failed to list processes: %v\n", err)
-		}
-		exitCode = 1
-		return nil
+		return fail(renderer.Writer, "ps", fmt.Sprintf("failed to list processes: %v", err),
+			"the process table is unknown", "rnix daemon status  to check the daemon")
 	}
+	renderPs(renderer, mode, procs)
+	return nil
+}
 
+func renderPs(renderer *ui.Renderer, mode ui.OutputMode, procs []vfs.ProcInfo) {
 	sort.Slice(procs, func(i, j int) bool {
 		return procs[i].PID < procs[j].PID
 	})
@@ -1163,8 +1223,26 @@ func runPs(cmd *cobra.Command, args []string) error {
 	default:
 		ui.RenderProcessTable(renderer, procs, false, showUUID)
 	}
+}
 
-	return nil
+// recordedProcs returns the processes saved on disk, for when there is no daemon
+// to ask. One recorded as running did not survive its daemon.
+func recordedProcs() []vfs.ProcInfo {
+	var procs []vfs.ProcInfo
+	for _, stepsDir := range allStepsDirs() {
+		history, err := kernel.LoadProcHistory(filepath.Dir(stepsDir), math.MaxInt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %s: %v\n", stepsDir, err)
+			continue
+		}
+		for _, p := range history.List() {
+			if p.State == types.StateRunning || p.State == types.StateCreated {
+				p.State = types.StateDead
+			}
+			procs = append(procs, p)
+		}
+	}
+	return procs
 }
 
 func toInt(v any) (int, bool) {
@@ -1215,7 +1293,6 @@ type jsonProcess struct {
 }
 
 func renderPsJSON(r *ui.Renderer, procs []vfs.ProcInfo) {
-	now := time.Now()
 	entries := make([]jsonProcess, len(procs))
 	for i, p := range procs {
 		skills := p.Skills
@@ -1233,7 +1310,7 @@ func renderPsJSON(r *ui.Renderer, procs []vfs.ProcInfo) {
 			MaxTokens:     p.MaxTokens,
 			MaxCost:       p.MaxCost,
 			UsedCost:      p.UsedCost,
-			ElapsedMs:     now.Sub(p.CreatedAt).Milliseconds(),
+			ElapsedMs:     elapsedDuration(p).Milliseconds(),
 			Provider:      p.Provider,
 			Model:         p.Model,
 			StepTimeoutMs: p.StepTimeout.Milliseconds(),
@@ -1267,32 +1344,16 @@ func renderPsQuiet(r *ui.Renderer, procs []vfs.ProcInfo) {
 func runKill(cmd *cobra.Command, args []string) error {
 	pidNum, err := strconv.ParseUint(args[0], 10, 64)
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer,
-			fmt.Sprintf("PID %s", args[0]),
-			"invalid PID (expected number)",
-			fmt.Sprintf("PID %s: not a valid process ID", args[0]),
-			"rnix ps  to see active processes")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, "PID "+args[0], "invalid PID (expected number)",
+			fmt.Sprintf("PID %s: not a valid process ID", args[0]), "rnix ps  to see active processes")
 	}
 	pid := types.PID(pidNum)
-
-	mode := resolveOutputMode()
-	renderer := ui.NewRenderer(os.Stdout, mode)
-	ui.InitStyles(renderer.Profile)
+	subject := fmt.Sprintf("PID %d", pid)
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		ui.RenderError(renderer,
-			fmt.Sprintf("PID %d", pid),
-			"no active daemon (process not found)",
-			fmt.Sprintf("PID %d: no active process", pid),
-			"rnix ps  to see active processes")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, subject, "no active daemon (process not found)",
+			fmt.Sprintf("PID %d: no active process", pid), "rnix ps  to see active processes")
 	}
 	defer client.Close()
 
@@ -1303,18 +1364,12 @@ func runKill(cmd *cobra.Command, args []string) error {
 			reason = err.Error()
 			impact = fmt.Sprintf("PID %d: kill failed", pid)
 		}
-		ui.RenderError(renderer,
-			fmt.Sprintf("PID %d", pid),
-			reason,
-			impact,
-			"rnix ps  to see active processes")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, subject, reason, impact, "rnix ps  to see active processes")
 	}
 
-	prefix := ui.KernelStyle.Render("[kernel]")
-	fmt.Fprintf(renderer.Writer, "%s PID %d: signal sent (SIGTERM)\n", prefix, pid)
-	return nil
+	ui.InitStyles(ui.NewRenderer(os.Stdout, resolveOutputMode()).Profile)
+	return succeed(os.Stdout, map[string]any{"pid": pid, "signal": "SIGTERM"},
+		fmt.Sprintf("%s PID %d: signal sent (SIGTERM)", ui.KernelStyle.Render("[kernel]"), pid))
 }
 
 func runStrace(cmd *cobra.Command, args []string) error {
@@ -1331,16 +1386,11 @@ func runStrace(cmd *cobra.Command, args []string) error {
 	}
 
 	w := cmd.OutOrStdout()
-	mode := resolveOutputMode()
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		renderer := ui.NewRenderer(w, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			"no active daemon (process not found)", "",
-			"rnix ps  to see active processes")
-		return nil
+		return fail(w, fmt.Sprintf("PID %d", pid),
+			"no active daemon (process not found)", "no events to show", "rnix ps -a  to see all processes")
 	}
 	defer client.Close()
 
@@ -1398,12 +1448,12 @@ func runStrace(cmd *cobra.Command, args []string) error {
 
 	select {
 	case err := <-errCh:
+		if err != nil {
+			return fail(w, fmt.Sprintf("PID %d", pid), err.Error(),
+				"the event stream ended early", "rnix ps -a  to see all processes")
+		}
 		if !flagJSON {
-			if err == nil {
-				fmt.Fprintf(w, "[strace] detached from PID %d (process exited)\n", pid)
-			} else {
-				fmt.Fprintf(w, "[strace] detached from PID %d (error: %v)\n", pid, err)
-			}
+			fmt.Fprintf(w, "[strace] detached from PID %d (process exited)\n", pid)
 		}
 	case <-straceCtx.Done():
 		if !flagJSON {
@@ -1426,52 +1476,49 @@ func runStrace(cmd *cobra.Command, args []string) error {
 // 三路（strace / dashboard / 直接 IPC）渲染收敛（AC#4）。
 func runStraceRaw(cmd *cobra.Command, pid types.PID) error {
 	w := cmd.OutOrStdout()
-	client, err := ipc.Dial(ipc.SocketPath())
-	if err != nil {
-		fmt.Fprintf(w, "[strace] no active daemon (cannot query raw captures for PID %d)\n", pid)
-		return nil
-	}
-	defer client.Close()
-
-	resp, err := client.GetRawCapture(pid, flagStraceUUID, flagStraceStep)
-	if err != nil {
-		fmt.Fprintf(w, "[strace] failed to query raw captures for PID %d: %v\n", pid, err)
-		return nil
-	}
-
 	// 定位标识：--uuid 优先，否则回落到 PID（提示语用）。
 	target := flagStraceUUID
 	if target == "" {
 		target = fmt.Sprintf("PID %d", pid)
 	}
 
-	if len(resp.Records) == 0 {
-		fmt.Fprintf(w, "[strace] no raw captures for %s\n", target)
-		if resp.ParseErrors > 0 {
-			fmt.Fprintf(w, "[strace] %d line(s) skipped (malformed)\n", resp.ParseErrors)
-		}
-		return nil
+	client, err := ipc.Dial(ipc.SocketPath())
+	if err != nil {
+		return fail(w, target, "no active daemon", "cannot query raw captures", "rnix daemon start  to start it")
 	}
-
-	if flagJSON {
-		// 原始 vfs.RawCapture JSON，每条一行 NDJSON（与既有 strace --json 一致）。
-		for _, rec := range resp.Records {
-			data, _ := json.Marshal(rec)
-			fmt.Fprintln(w, string(data))
-		}
-		return nil
-	}
+	defer client.Close()
 
 	// Render width tracks the actual terminal (mirrors the dashboard lens
 	// passing m.width); fall back to the detected profile default for non-TTY
 	// / piped output instead of a hardcoded constant (56.4 review patch).
 	rawWidth := ui.DetectProfile(w).Width
-	for i := range resp.Records {
-		fmt.Fprintln(w, inspector.RenderRawLens(&resp.Records[i], rawWidth))
+	count := 0
+	parseErrors, err := client.StreamRawCapture(pid, flagStraceUUID, flagStraceStep, func(rec vfs.RawCapture) {
+		count++
+		if flagJSON {
+			// 原始 vfs.RawCapture JSON，每条一行 NDJSON（与既有 strace --json 一致）。
+			data, _ := json.Marshal(rec)
+			fmt.Fprintln(w, string(data))
+			return
+		}
+		fmt.Fprintln(w, inspector.RenderRawLens(&rec, rawWidth))
 		fmt.Fprintln(w)
+	})
+	if err != nil {
+		return fail(w, target, fmt.Sprintf("failed to query raw captures: %v", err),
+			fmt.Sprintf("%d record(s) shown", count), "check the daemon log")
 	}
-	if resp.ParseErrors > 0 {
-		fmt.Fprintf(w, "[strace] %d line(s) skipped (malformed)\n", resp.ParseErrors)
+
+	// With --json, stdout carries records only.
+	notices := w
+	if flagJSON {
+		notices = cmd.ErrOrStderr()
+	}
+	if count == 0 {
+		fmt.Fprintf(notices, "[strace] no raw captures for %s\n", target)
+	}
+	if parseErrors > 0 {
+		fmt.Fprintf(notices, "[strace] %d line(s) skipped (malformed)\n", parseErrors)
 	}
 	return nil
 }
@@ -1654,7 +1701,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	if err := llm.RegisterProviders(providersCfg, driverReg, devReg); err != nil {
 		return fmt.Errorf("registering LLM providers: %w", err)
 	}
-	llm.RunHealthChecks(providersCfg, driverReg, 3*time.Second)
+	llm.RunHealthChecks(providersWithKey(providersCfg), driverReg, 3*time.Second)
 	vfsInst := vfs.NewVFS(devReg)
 	fsDriver := fs.NewDriver()
 	_ = devReg.RegisterWithDriver("/dev/fs", fsDriver.FileFactory(), fsDriver)
@@ -1667,15 +1714,16 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 	shellDriver := drivershell.NewDriverWithOptions(drivershell.DriverOpts{Timeout: shellTimeout})
 	_ = devReg.RegisterWithDriver("/dev/shell", drivershell.FileFactory(shellDriver, "/dev/shell"), shellDriver)
-	webSearchRegistry := buildWebSearchRegistry(globalDir)
+	searchRegistries := newSearchRegistries(globalDir)
+	searchRegistries.forProject("") // logs the global backend, and hides its key from child processes
 	allowPrivate, webWarn := config.ResolveWebAllowPrivateNetwork(filepath.Join(globalDir, "config.yaml"))
 	if webWarn != "" {
 		fmt.Fprintf(os.Stderr, "[config] warn: %s\n", webWarn)
 	}
 	webDriver := web.NewDriverWithOptions(web.DriverOpts{
-		HTTPClient:     web.NewFetchClient(allowPrivate),
-		Extractor:      newLLMExtractor(driverReg, providersCfg),
-		SearchRegistry: webSearchRegistry,
+		HTTPClient:        web.NewFetchClient(allowPrivate),
+		Extractor:         newLLMExtractor(driverReg, providersCfg),
+		SearchRegistryFor: searchRegistries.forProject,
 	})
 	_ = devReg.RegisterWithDriver("/dev/web", web.FileFactory(webDriver), webDriver)
 	lspDriver := lsp.NewDriver()
@@ -2001,8 +2049,8 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	}
 
 	// Differentiation memory (Story 20.4): persistence assembly relocated to the
-	// data-store init section below (Story 51.1), where `cwd` is available for
-	// resolveDataDir. See the "Differentiation memory persistence" block.
+	// data-store init section below (Story 51.1), where the data directory
+	// is known. See the "Differentiation memory persistence" block.
 
 	// Memory store injection (Story 35.2)
 	if memStore != nil {
@@ -2019,9 +2067,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		wbWorker := kernelmemory.NewWritebackWorker(memStore, wbCaller, memoryCfg.Writeback, defaultProv)
 		k.SetWritebackWorker(wbWorker)
 	}
-
-	// cwd is still needed for project-level config files (.rnix/config.yaml, skills, etc.)
-	cwd, _ := os.Getwd()
 
 	// Set global data dir and load process history from disk
 	k.SetDataDir(dataDir)
@@ -2051,6 +2096,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	recallIndexPath := filepath.Join(dataDir, "recall", "index.json")
 	if memStore != nil && memoryCfg.Recall.Enabled {
 		recallIdx = kernelmemory.NewRecallIndex()
+		recallIdx.SetDefaultMaxResults(memoryCfg.Recall.MaxResults)
 		k.SetRecallIndex(recallIdx)
 
 		// Story 72.4 — restore the persisted index instead of cold-scanning every
@@ -2089,11 +2135,6 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		}
 		memStore.SetRecallIndex(recallIdx)
 
-		// Inject recall index into writeback worker for incremental updates
-		if k.WritebackWorker() != nil {
-			k.WritebackWorker().SetRecallIndex(recallIdx)
-		}
-
 		// Register /dev/memory/recall VFS device
 		var recallCaller kernelmemory.LLMCaller
 		if memoryCfg.Writeback.Enabled {
@@ -2104,17 +2145,13 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		_ = devReg.RegisterWithDriver("/dev/memory/recall", driversmemory.RecallFileFactory(recallDriver), recallDriver)
 	}
 
-	// Skill dynamic management (Story 35.5)
+	// Skill dynamic management (Story 35.5), in the project of the calling process
 	if memoryCfg.Skills.DynamicManage {
-		projectSkillDir := filepath.Join(cwd, ".rnix", "skills")
-		skillMgr := skills.NewSkillManager(projectSkillDir)
-
-		skillDriver := driverskills.NewSkillManageDriverFromManager(skillMgr)
+		skillDriver := driverskills.NewProjectSkillManageDriver(k.CheckDeclaredTools)
 		_ = devReg.RegisterWithDriver("/dev/skills/manage", driverskills.SkillManageFileFactory(skillDriver), skillDriver)
 
-		// Wire SkillManager as SkillWriter into WritebackWorker
 		if k.WritebackWorker() != nil {
-			k.WritebackWorker().SetSkillWriter(skillMgr)
+			k.WritebackWorker().SetSkillWriter(skills.ProjectWriter{})
 		}
 	}
 
@@ -2122,26 +2159,9 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	recordMgr := debug.NewRecordManager(recordBaseDir)
 	k.SetRecordManager(recordMgr)
 
-	// Load project-level .rnix/config.yaml immune overrides
-	projectConfigPath := filepath.Join(cwd, ".rnix", "config.yaml")
-	if _, err := os.Stat(projectConfigPath); err == nil {
-		data, err := os.ReadFile(projectConfigPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[kernel] warn: failed to read %s: %v\n", projectConfigPath, err)
-		} else if len(data) > 0 {
-			var parsed map[string]any
-			if err := yaml.Unmarshal(data, &parsed); err != nil {
-				fmt.Fprintf(os.Stderr, "[kernel] warn: failed to parse %s: %v\n", projectConfigPath, err)
-			} else if parsed != nil {
-				if immuneRaw, ok := parsed["immune"].(map[string]any); ok {
-					var warnings []string
-					immuneCfg, warnings = kernel.ParseImmuneConfig(immuneRaw, immuneCfg)
-					for _, w := range warnings {
-						fmt.Fprintf(os.Stderr, "[kernel] warn: %s\n", w)
-					}
-				}
-			}
-		}
+	if dir := spawnDir(); hasProjectImmuneConfig(dir) {
+		fmt.Fprintf(os.Stderr, "[kernel] warn: the immune section of %s is ignored: it applies to all projects and belongs in %s\n",
+			filepath.Join(dir, ".rnix", "config.yaml"), globalConfigPath)
 	}
 
 	// Initialize reputation and synergy matrix (Story 21.3, 21.5)
@@ -2161,7 +2181,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	// paths (intent → skills) from disk and persist new Records, so stem-agent
 	// "accumulated adaptation" survives daemon restarts instead of resetting to
 	// keyword matching on every restart (audit AR-3). Co-located here (not at the
-	// stem-matcher assembly above) because resolveDataDir needs `cwd`. On load
+	// stem-matcher assembly above) because it needs the data directory. On load
 	// failure, fall back to pure in-memory — never panic or block daemon startup.
 	// Logic lives in assembleDiffMemory so AC7 has direct regression coverage.
 	if kFlags.DiffMemory {
@@ -2403,6 +2423,7 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 
 	// /dev/cron (Story 33-2) — scheduled recurring jobs
 	cronDataDir := filepath.Join(dataDir, "cron")
+	cronRuns := xsync.NewSyncMap[types.PID, string]() // PID → UUID, which survives a resume
 	cronDriver := cron.NewDriver(cronDataDir, func(job cron.CronJob) (types.PID, error) {
 		opts := kernel.SpawnOpts{AllowedDevices: job.AllowedDevices, AllowedTools: job.AllowedTools, DeniedDevices: job.DeniedDevices}
 		if job.ProjectDir != "" {
@@ -2418,6 +2439,9 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		}
 		pid, err := k.Spawn(job.Prompt, agentInfo, opts)
 		if err == nil {
+			if proc, ok := k.GetProcess(pid); ok {
+				cronRuns.Store(pid, proc.UUID)
+			}
 			go func() { _, _ = k.Wait(pid) }() // nobody else collects the result
 		}
 		return pid, err
@@ -2430,6 +2454,19 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 		limits := k.ChildLimits(creator)
 		job.AllowedDevices, job.AllowedTools, job.DeniedDevices = limits.AllowedDevices, limits.AllowedTools, limits.DeniedDevices
 		return nil
+	})
+	cronDriver.SetRunningFunc(func(pid types.PID) bool {
+		uuid, ok := cronRuns.Load(pid)
+		if !ok {
+			return false
+		}
+		if proc, ok := k.GetProcessByUUID(uuid); ok {
+			if s := proc.GetState(); s != types.StateZombie && s != types.StateDead {
+				return true
+			}
+		}
+		cronRuns.Delete(pid)
+		return false
 	})
 	_ = devReg.RegisterWithDriver("/dev/cron", cron.FileFactory(cronDriver), cronDriver)
 	defer cronDriver.Close()
@@ -2466,11 +2503,14 @@ func runDaemon(cmd *cobra.Command, args []string) error {
 	if autoResumed := k.AutoResumeDaemonShutdown(); autoResumed > 0 {
 		fmt.Fprintf(os.Stderr, "[kernel] auto-resumed %d process(es) suspended by daemon shutdown\n", autoResumed)
 	}
-	if resumable, rerr := k.ListResumable(); rerr != nil {
-		fmt.Fprintf(os.Stderr, "[kernel] warn: list resumable: %v\n", rerr)
-	} else if n := len(resumable); n > 0 {
-		fmt.Fprintf(os.Stderr, "[kernel] Found %d resumable process(es), run 'rnix ps -a'\n", n)
-	}
+	// Only informs, and reads the whole history: clients need not wait for it.
+	go func() {
+		if resumable, rerr := k.ListResumable(); rerr != nil {
+			fmt.Fprintf(os.Stderr, "[kernel] warn: list resumable: %v\n", rerr)
+		} else if n := len(resumable); n > 0 {
+			fmt.Fprintf(os.Stderr, "[kernel] Found %d resumable process(es), run 'rnix ps -a'\n", n)
+		}
+	}()
 
 	// Story 42.5 — disk gc background loop. Lives for the daemon lifetime;
 	// cancelled when gcDaemonCancel fires below at shutdown. Disabled config
@@ -2620,23 +2660,13 @@ func watchDaemonSignals(sigCh <-chan os.Signal, force func()) <-chan struct{} {
 	return stop
 }
 
-// resolveDataDir returns the data directory path with backward compatibility.
-// Uses .rnix/data/<name> as the new path, but falls back to .rnix/<name> if the old path exists.
-func resolveDataDir(cwd, name string) string {
-	oldPath := filepath.Join(cwd, ".rnix", name)
-	if _, err := os.Stat(oldPath); err == nil {
-		return oldPath
-	}
-	return filepath.Join(cwd, ".rnix", "data", name)
-}
-
 // diffMemoryMaxEntries caps the daemon's differentiation-memory store; once
 // exceeded, the lowest-HitCount / oldest entry is evicted (kernel.evictOne).
 const diffMemoryMaxEntries = 256
 
 // assembleDiffMemory builds the kernel's differentiation-memory store for the
 // daemon (Story 51.1 / audit AR-3). It wires the store to on-disk persistence at
-// resolveDataDir(cwd, "diffmemory")/diffmemory.json so stem-agent "accumulated
+// <dataDir>/diffmemory/diffmemory.json so stem-agent "accumulated
 // adaptation" (intent → skills) survives daemon restarts instead of resetting to
 // keyword matching every boot.
 //
@@ -2696,50 +2726,78 @@ func (a *llmExtractorAdapter) Extract(ctx context.Context, content, prompt strin
 	return resp.Content, nil
 }
 
-// buildWebSearchRegistry constructs the /dev/web search backend registry from
-// (in order of precedence):
-//
-//  1. <projectDir>/.rnix/web-search.yaml
-//  2. <globalDir>/web-search.yaml
-//  3. Environment auto-detection (TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL)
-//
-// API keys are resolved through .env-aware envLookup so project-level secrets
-// in .env files (not exported to the daemon's os.Environ) still work, matching
-// the LLM driver factory pattern.
-func buildWebSearchRegistry(globalDir string) *web.SearchBackendRegistry {
-	daemonCwd, err := os.Getwd()
+// providersWithKey leaves out the providers whose API key is not in the daemon's
+// environment. It may be in the .env file of a project, so there is nothing to
+// check yet.
+func providersWithKey(cfg *llm.ProvidersConfig) *llm.ProvidersConfig {
+	checked := *cfg
+	checked.Providers = slices.DeleteFunc(slices.Clone(cfg.Providers), func(p llm.ProviderConfig) bool {
+		return p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == ""
+	})
+	return &checked
+}
+
+func hasProjectImmuneConfig(projectDir string) bool {
+	data, err := os.ReadFile(filepath.Join(projectDir, ".rnix", "config.yaml"))
 	if err != nil {
-		log.Printf("[web] warning: os.Getwd failed: %v", err)
+		return false
 	}
-	rnixEnv := os.Getenv("RNIX_ENV")
-	dotenvVars, dotenvErr := config.LoadDotenvDir(daemonCwd, rnixEnv)
-	if dotenvErr != nil {
-		log.Printf("[web] warning: loading project .env failed: %v", dotenvErr)
+	var parsed struct {
+		Immune map[string]any `yaml:"immune"`
 	}
-	envLookup := config.NewEnvLookup(dotenvVars)
+	return yaml.Unmarshal(data, &parsed) == nil && parsed.Immune != nil
+}
 
-	sharedClient := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
-	}
+// searchRegistries holds the /dev/web search backends of each project.
+type searchRegistries struct {
+	globalDir string
+	client    *http.Client
+	built     *xsync.SyncMap[string, func() *web.SearchBackendRegistry]
+}
 
-	cfg, cfgErr := web.LoadWebSearchConfig(globalDir, daemonCwd)
-	if cfgErr != nil {
-		log.Printf("[web] warning: web-search.yaml load failed: %v (falling back to env auto-detect)", cfgErr)
+func newSearchRegistries(globalDir string) *searchRegistries {
+	return &searchRegistries{
+		globalDir: globalDir,
+		client:    web.NewSearchClient(),
+		built:     xsync.NewSyncMap[string, func() *web.SearchBackendRegistry](),
+	}
+}
+
+// forProject returns the search backends for processes of projectDir, reading its
+// configuration on first use. An empty projectDir means the global configuration.
+func (r *searchRegistries) forProject(projectDir string) *web.SearchBackendRegistry {
+	build, _ := r.built.LoadOrStore(projectDir, sync.OnceValue(func() *web.SearchBackendRegistry {
+		return r.build(projectDir)
+	}))
+	return build()
+}
+
+// build uses web-search.yaml of the project or else the global one, and without
+// either picks a backend by the API keys that are set. Keys come from the .env
+// files of the project first, then from the environment.
+func (r *searchRegistries) build(projectDir string) *web.SearchBackendRegistry {
+	var dotenvVars map[string]string
+	if projectDir != "" {
+		var err error
+		if dotenvVars, err = config.LoadDotenvDir(projectDir, os.Getenv("RNIX_ENV")); err != nil {
+			log.Printf("[web] warning: loading project .env failed: %v", err)
+		}
+	}
+	opts := web.BuildOpts{EnvLookup: config.NewEnvLookup(dotenvVars), HTTPClient: r.client}
+
+	cfg, err := web.LoadWebSearchConfig(r.globalDir, projectDir)
+	if err != nil {
+		log.Printf("[web] warning: web-search.yaml load failed: %v (falling back to env auto-detect)", err)
 		cfg = nil
 	}
-
-	opts := web.BuildOpts{EnvLookup: envLookup, HTTPClient: sharedClient}
-	if cfg != nil {
-		registry := web.BuildRegistryFromConfig(cfg, opts)
-		if name, ok := registry.DefaultName(); ok {
-			log.Printf("[web] search backend configured from web-search.yaml: %s", name)
-		}
-		return registry
+	if cfg == nil {
+		return web.BuildRegistryAuto(opts)
 	}
-	return web.BuildRegistryAuto(opts)
+	registry := web.BuildRegistryFromConfig(cfg, opts)
+	if name, ok := registry.DefaultName(); ok {
+		log.Printf("[web] search backend configured from web-search.yaml: %s", name)
+	}
+	return registry
 }
 
 // newLLMExtractor creates a ContentExtractor from the default LLM provider.

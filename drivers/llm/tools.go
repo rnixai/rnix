@@ -2,6 +2,9 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
+
+	"github.com/rnixai/rnix/internal/jsonnum"
 )
 
 // ToolDef describes a tool that an LLM can invoke.
@@ -23,6 +26,24 @@ type ToolCall struct {
 	Name       string         `json:"name"`
 	Input      map[string]any `json:"input,omitempty"`
 	ParseError string         `json:"parse_error,omitempty"` // set when arguments JSON cannot be parsed
+}
+
+// UnmarshalJSON keeps integers in Input that float64 would round.
+func (tc *ToolCall) UnmarshalJSON(data []byte) error {
+	type plain ToolCall
+	aux := struct {
+		*plain
+		Input json.RawMessage `json:"input"`
+	}{plain: (*plain)(tc)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.Input) == 0 {
+		return nil
+	}
+	input, err := jsonnum.Object(aux.Input)
+	tc.Input = input
+	return err
 }
 
 // ToolResult represents the outcome of executing a tool call.

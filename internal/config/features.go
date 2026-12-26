@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -88,7 +90,7 @@ type configFile struct {
 // ResolveFeatures reads the features section from configPath, applies
 // RNIX_FEATURE_PROFILE env override, and expands into FeatureFlags.
 // Returns the resolved flags, the effective profile name, and any warnings.
-// Missing/malformed config files silently default to ProfileFull.
+// Missing/malformed config files default to ProfileFull.
 //
 // The env override is read from the CALLING process's environment. In the
 // daemon model this function runs inside the daemon at startup, so
@@ -102,13 +104,14 @@ func ResolveFeatures(configPath string) (FeatureFlags, FeatureProfile, []string)
 	var cfg configFile
 
 	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return profilePresets[ProfileFull], ProfileFull, warnings
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		warnings = append(warnings, fmt.Sprintf("features: failed to read %s: %v", configPath, err))
 	}
 
+	// Without a usable file the env override below still applies.
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		warnings = append(warnings, fmt.Sprintf("features: failed to parse %s: %v", configPath, err))
-		return profilePresets[ProfileFull], ProfileFull, warnings
+		cfg = configFile{}
 	}
 
 	profileStr := strings.TrimSpace(cfg.Features.Profile)

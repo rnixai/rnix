@@ -40,20 +40,31 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		// spec-timeline-agg-nav-fix 观察项1：阈值口径与 handleTimelineKey 导航守卫和
 		// renderStepTimeline 的 useAggregation 同源（filteredStepCount = filtered unified
 		// 里 EventStep 计数）——渲染层是显示模式真相源，Enter/导航必须匹配它。
-		if m.filteredStepCount() > 100 && key == "enter" {
+		isDebugKey := key == "V" || key == "shift+V" || msg.ShiftedCode == 'V'
+		if stepCount := m.filteredStepCount(); stepCount > 100 && (key == "enter" || key == "v" || isDebugKey) {
 			// stepIdx = cursor 在 step-only 序号空间的位置（复用 handleTimelineKey 的
 			// unifiedCursorToStepOrd · 与导航路径同一换算逻辑）。
 			filtered := m.filteredUnifiedEvents()
-			groupIdx := unifiedCursorToStepOrd(filtered, m.timeline.StepCursor) / timeline.AggGroupSize
+			ord := min(unifiedCursorToStepOrd(filtered, m.timeline.StepCursor), stepCount-1)
+			groupIdx := ord / timeline.AggGroupSize
 			// spec-timeline-agg-nav-fix Finding 7: chunk-group 展开态写入
 			// ExpandedChunkGroups（groupIdx 键），与 ToolPath 折叠组的
 			// ExpandedAggGroups（StepNums[0] 步号键）彻底分离命名空间，
 			// 杜绝低步号（0-3）与组索引（0-3）碰撞污染。
-			if m.timeline.ExpandedChunkGroups == nil {
-				m.timeline.ExpandedChunkGroups = make(map[int]bool)
+			expanded := m.timeline.ExpandedChunkGroups[groupIdx]
+			// Like for tool groups: Enter folds on the first row of a group and
+			// drills in on the others.
+			if key == "enter" && (!expanded || ord == groupIdx*timeline.AggGroupSize) {
+				if expanded {
+					delete(m.timeline.ExpandedChunkGroups, groupIdx)
+				} else {
+					m.expandChunkGroup(groupIdx)
+				}
+				return m, nil
 			}
-			m.timeline.ExpandedChunkGroups[groupIdx] = !m.timeline.ExpandedChunkGroups[groupIdx]
-			return m, nil
+			// The details are shown below the step, so its group must be open.
+			m.expandChunkGroup(groupIdx)
+			m.timeline.StepCursor = stepOrdToUnifiedCursor(filtered, ord)
 		}
 
 		// Story 41-3 AC2: Enter context-aware — only toggle fold when cursor
@@ -106,7 +117,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		idx := m.resolveStepIndex()
 		if idx >= 0 && idx < len(m.timeline.StepEntries) {
 			// V (Shift+V) → Level 3 debug toggle — MUST be before v check
-			if key == "V" || key == "shift+V" || msg.ShiftedCode == 'V' {
+			if isDebugKey {
 				entry := &m.timeline.StepEntries[idx]
 				switch entry.Level {
 				case levelSummary, levelExpanded:
@@ -178,7 +189,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 				return result, cmd
 			}
 		}
-		prevPID := m.selectedPID
+		prevPID, prevUUID := m.selectedPID, m.selectedUUID
 		visibleLines := m.dashboardVisibleLines()
 		// Story 36-5: 六方向导航统一走 HandleListKey
 		navOpts := ui.ListNavOpts{
@@ -205,7 +216,7 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			if m.procPaging.HasMore && m.tree.Cursor >= len(m.tree.Rows)-1 {
 				m.procPaging.LoadedPages++
 			}
-			if m.selectedPID != prevPID {
+			if m.selectedPID != prevPID || m.selectedUUID != prevUUID {
 				m2, cmd := m.handlePIDChange()
 				return m2, cmd
 			}
@@ -281,13 +292,13 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			m.statusMsgTTL = statusMsgDefaultTTL
 		default:
 			if (msg.Code == 'K' || msg.ShiftedCode == 'K') && msg.Mod&tea.ModShift != 0 {
-				if len(m.tree.Rows) > 0 && m.tree.Cursor < len(m.tree.Rows) {
+				if m.tree.Cursor < len(m.tree.Rows) && m.tree.Rows[m.tree.Cursor].Proc.PID > 0 {
 					m.confirmKill = true
 					m.confirmPID = m.tree.Rows[m.tree.Cursor].Proc.PID
 				}
 			}
 		}
-		if m.selectedPID != prevPID {
+		if m.selectedPID != prevPID || m.selectedUUID != prevUUID {
 			m2, cmd := m.handlePIDChange()
 			return m2, cmd
 		}
@@ -421,6 +432,14 @@ func (m dashboardModel) dispatchPaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		return m.handleEvalKey(key)
 	}
 
+	// Detail 面板: before the global keys, so that `k` scrolls up like in the
+	// other panes instead of asking to kill the process.
+	if m.activePane == paneDetail {
+		if m2, handled := m.handleDetailKey(key); handled {
+			return m2, nil
+		}
+	}
+
 	// 全局進程操作（k/l）— 需排除面板内冲突。
 	// 注：`r` 已迁移到 Layer 1 的 resumeHandler（Story 43.x 统一语义），
 	// strace 录制 toggle 改由 shift+R / R 触发（recordToggleHandler）。
@@ -511,7 +530,8 @@ func (m dashboardModel) handleExpandedTreeKey(key string) (dashboardModel, tea.C
 	// --- Navigate within filtered results ---
 	filtered := m.filteredExpandedRows()
 	visibleLines := m.dashboardVisibleLines()
-	prevPID := m.selectedPID
+	// Historical processes all have PID 0, so the UUID counts as well.
+	prevPID, prevUUID := m.selectedPID, m.selectedUUID
 
 	navigate := func(newCursor int) {
 		if len(filtered) == 0 {
@@ -553,7 +573,7 @@ func (m dashboardModel) handleExpandedTreeKey(key string) (dashboardModel, tea.C
 		navigate(len(filtered) - 1)
 	case "enter", " ":
 		navigate(m.tree.SearchCursor)
-		if m.selectedPID != prevPID {
+		if m.selectedPID != prevPID || m.selectedUUID != prevUUID {
 			m2, cmd := m.handlePIDChange()
 			return m2, cmd, true
 		}
@@ -562,7 +582,7 @@ func (m dashboardModel) handleExpandedTreeKey(key string) (dashboardModel, tea.C
 		return m, nil, false
 	}
 
-	if m.selectedPID != prevPID {
+	if m.selectedPID != prevPID || m.selectedUUID != prevUUID {
 		m2, cmd := m.handlePIDChange()
 		return m2, cmd, true
 	}

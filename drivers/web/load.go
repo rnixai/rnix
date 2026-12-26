@@ -85,7 +85,7 @@ func BuildRegistryFromConfig(cfg *WebSearchConfig, opts BuildOpts) *SearchBacken
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = defaultHTTPClient()
+		client = NewSearchClient()
 	}
 
 	for _, bc := range cfg.Backends {
@@ -181,7 +181,7 @@ func BuildRegistryAuto(opts BuildOpts) *SearchBackendRegistry {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = defaultHTTPClient()
+		client = NewSearchClient()
 	}
 
 	if key := resolveAPIKey("", EnvTavilyAPIKey, envLookup); key != "" {

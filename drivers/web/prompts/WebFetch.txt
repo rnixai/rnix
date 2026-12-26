@@ -12,7 +12,7 @@ Parameters:
 - prompt (optional): Describe what information you want to extract from the page. When provided, a secondary AI model processes the content with your prompt and returns a concise, focused response.
 
 Notes:
-- Returns markdown content truncated to 100K characters
+- Returns markdown content, cut to 100K characters; a notice at the end tells when that happened
 - Results may be summarized if the content is very large
 - Cross-domain redirects are reported but not followed automatically
 - Addresses on this machine and in private networks are refused by default

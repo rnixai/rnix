@@ -32,8 +32,8 @@ func TestCLISession_Arguments(t *testing.T) {
 		want string
 	}{
 		"claude":       {claude, "--resume sid --fork-session"},
-		"codex fork":   {codex.buildArgs(req, true), "--skip-git-repo-check fork sid NEXT"},
-		"codex resume": {codex.buildArgs(sessionReq(false), true), "--skip-git-repo-check resume sid NEXT"},
+		"codex fork":   {codex.buildArgs(req, true), "--skip-git-repo-check fork sid -"},
+		"codex resume": {codex.buildArgs(sessionReq(false), true), "--skip-git-repo-check resume sid -"},
 		"cursor":       {NewCursorCliDriver().buildArgs(req, "stream-json"), "--resume sid NEXT"},
 		"qwen":         {NewQwenCliDriver().buildArgs(req, "stream-json"), "--resume sid"},
 	} {
@@ -43,6 +43,9 @@ func TestCLISession_Arguments(t *testing.T) {
 	}
 	if got := NewClaudeCliDriver().buildPrompt(req); got != "NEXT" {
 		t.Errorf("claude prompt = %q", got)
+	}
+	if got := codex.buildPrompt(req); got != "NEXT" {
+		t.Errorf("codex prompt = %q", got)
 	}
 }
 

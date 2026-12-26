@@ -24,6 +24,8 @@ import (
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
+
+	"github.com/rnixai/rnix/internal/jsonnum"
 )
 
 // ResponsesSummaryOff is the one reserved value of reasoning_summary: send no
@@ -168,15 +170,15 @@ func replayResponsesItems(m Message, model string) (responses.ResponseInputParam
 // withToolCallArguments keeps the archived bytes unless rnix's arguments
 // differ semantically, in which case only "arguments" is rewritten.
 func withToolCallArguments(raw, archivedArgs string, tc ToolCall) string {
-	// An unparseable archived argument string always yields to rnix's
-	// ToolCalls (context.ToolCall carries no ParseError, so a malformed call
-	// comes back from the kernel with empty Input and is re-sent as "{}").
-	var archived map[string]any
-	if archivedArgs != "" && json.Unmarshal([]byte(archivedArgs), &archived) != nil {
-		archived = nil
-	} else if len(archived) == 0 && len(tc.Input) == 0 {
+	archived, err := jsonnum.Object([]byte(archivedArgs))
+	switch {
+	case archivedArgs != "" && err != nil:
+		// An unparseable archived argument string always yields to rnix's
+		// ToolCalls (context.ToolCall carries no ParseError, so a malformed call
+		// comes back from the kernel with empty Input and is re-sent as "{}").
+	case len(archived) == 0 && len(tc.Input) == 0:
 		return raw // {} vs nil: same empty argument set
-	} else if reflect.DeepEqual(archived, tc.Input) {
+	case reflect.DeepEqual(archived, tc.Input):
 		return raw
 	}
 	var obj map[string]json.RawMessage
@@ -379,8 +381,8 @@ func responsesToolCalls(r *responses.Response) []ToolCall {
 		fc := item.AsFunctionCall()
 		tc := ToolCall{ID: fc.CallID, Name: fc.Name}
 		if fc.Arguments != "" {
-			var input map[string]any
-			if err := json.Unmarshal([]byte(fc.Arguments), &input); err != nil {
+			input, err := jsonnum.Object([]byte(fc.Arguments))
+			if err != nil {
 				tc.ParseError = err.Error()
 			} else {
 				tc.Input = input
@@ -459,9 +461,7 @@ func responsesStreamFailure(name, code, message string) error {
 		return NewLLMError(name, 429, NewRateLimitError(classifyRateLimitBody(message, code), msg))
 	case code == "server_error" || code == "server_is_overloaded":
 		return NewLLMError(name, 503, NewRateLimitError(KindOverload, msg))
-	case code == "context_length_exceeded" ||
-		strings.Contains(lower, "context_length") ||
-		strings.Contains(lower, "maximum context length"):
+	case code == "context_length_exceeded" || isContextLengthMessage(message):
 		return NewLLMError(name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 	case code == "" && containsAnyMarker(lower, rateLimitQuotaMarkers):
 		return NewLLMError(name, 429, NewRateLimitError(KindQuota, msg))

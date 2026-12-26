@@ -4,11 +4,14 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
@@ -17,6 +20,12 @@ import (
 const (
 	// defaultLSPCommand is the default LSP server command.
 	defaultLSPCommand = "gopls"
+)
+
+// Variables so that tests can shorten them.
+var (
+	initTimeout    = time.Minute
+	requestTimeout = 2 * time.Minute // the first one waits for the server to load the workspace
 )
 
 // lspOperation maps operation names to LSP methods.
@@ -34,9 +43,20 @@ var lspOperations = map[string]string{
 
 // LspDriver manages LSP server connections and operations.
 type LspDriver struct {
-	mu      sync.Mutex
-	clients map[string]*Client // workDir → client
 	command string
+	args    []string
+
+	mu    sync.Mutex
+	slots map[string]*slot // by workDir
+	life  context.Context  // ends with CloseAll
+	end   context.CancelFunc
+}
+
+// slot holds the server of one directory. A directory whose server starts slowly
+// must not hold up the others.
+type slot struct {
+	lock   chan struct{} // a mutex that can be waited for with a context
+	client *Client
 }
 
 // compile-time interface check
@@ -94,51 +114,68 @@ func (d *LspDriver) ToolDefs() []vfs.ToolDef {
 	}
 }
 
-// NewDriver creates an LspDriver with the default LSP command.
+// NewDriver creates an LspDriver with the command from RNIX_LSP_COMMAND, which may
+// include arguments, or the default one.
 func NewDriver() *LspDriver {
-	command := os.Getenv("RNIX_LSP_COMMAND")
-	if command == "" {
-		command = defaultLSPCommand
-	}
-	return &LspDriver{
-		clients: make(map[string]*Client),
-		command: command,
-	}
+	return NewDriverWithCommand(os.Getenv("RNIX_LSP_COMMAND"))
 }
 
 // NewDriverWithCommand creates an LspDriver with a specific command.
 func NewDriverWithCommand(command string) *LspDriver {
-	if command == "" {
-		command = defaultLSPCommand
-	}
-	return &LspDriver{
-		clients: make(map[string]*Client),
-		command: command,
-	}
+	d := &LspDriver{slots: make(map[string]*slot)}
+	d.command, d.args = splitCommand(command)
+	d.life, d.end = context.WithCancel(context.Background())
+	return d
 }
 
-// getOrCreateClient returns an existing client for workDir or creates a new one.
+// splitCommand separates a command from its arguments. A command that exists as
+// given is left alone, so its path may contain spaces.
+func splitCommand(command string) (string, []string) {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return defaultLSPCommand, nil
+	}
+	if _, err := exec.LookPath(command); err == nil {
+		return command, nil
+	}
+	fields := strings.Fields(command)
+	return fields[0], fields[1:]
+}
+
+// getOrCreateClient returns the running client for workDir or starts a new one.
 func (d *LspDriver) getOrCreateClient(ctx context.Context, workDir string) (*Client, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	s := d.slots[workDir]
+	if s == nil {
+		s = &slot{lock: make(chan struct{}, 1)}
+		d.slots[workDir] = s
+	}
+	life := d.life
+	d.mu.Unlock()
 
-	if client, ok := d.clients[workDir]; ok {
-		// Check if client is still alive by probing readDone channel.
-		select {
-		case <-client.readDone:
-			// Client is dead — remove and fall through to create a new one.
-			delete(d.clients, workDir)
-		default:
-			return client, nil
+	select {
+	case s.lock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.lock }()
+
+	if s.client != nil {
+		if s.client.alive() {
+			return s.client, nil
 		}
+		_ = s.client.Close()
+		s.client = nil
 	}
 
-	client := NewClient(d.command, nil, workDir)
+	ctx, cancel := context.WithTimeout(ctx, initTimeout)
+	defer cancel()
+	defer context.AfterFunc(life, cancel)()
+	client := NewClient(d.command, d.args, workDir)
 	if err := client.EnsureInitialized(ctx); err != nil {
 		return nil, err
 	}
-
-	d.clients[workDir] = client
+	s.client = client
 	return client, nil
 }
 
@@ -164,6 +201,11 @@ func (d *LspDriver) execute(ctx context.Context, workDir string, req lspRequest)
 		}
 	}
 
+	params, err := d.buildParams(req, method, workDir)
+	if err != nil {
+		return "", err
+	}
+
 	client, err := d.getOrCreateClient(ctx, workDir)
 	if err != nil {
 		return "", &types.DriverError{
@@ -174,11 +216,6 @@ func (d *LspDriver) execute(ctx context.Context, workDir string, req lspRequest)
 		}
 	}
 
-	params, err := d.buildParams(req, method, workDir)
-	if err != nil {
-		return "", err
-	}
-
 	target := ""
 	if strings.HasPrefix(method, "textDocument/") {
 		target = req.FilePath
@@ -187,12 +224,19 @@ func (d *LspDriver) execute(ctx context.Context, workDir string, req lspRequest)
 		}
 		target = filepath.Clean(target)
 	}
-	if err := client.SyncFiles(target); err != nil {
-		code := types.ErrDriver
-		if os.IsNotExist(err) {
-			code = types.ErrNotFound
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	failure := func(err error) types.ErrCode {
+		switch {
+		case os.IsNotExist(err):
+			return types.ErrNotFound
+		case errors.Is(err, context.DeadlineExceeded):
+			return types.ErrTimeout
 		}
-		return "", &types.DriverError{Op: "Write", Device: "/dev/lsp", Err: fmt.Errorf("%s failed: %w", req.Operation, err), Code: code}
+		return types.ErrDriver
+	}
+	if err := client.SyncFiles(ctx, target); err != nil {
+		return "", &types.DriverError{Op: "Write", Device: "/dev/lsp", Err: fmt.Errorf("%s failed: %w", req.Operation, err), Code: failure(err)}
 	}
 
 	result, err := client.Call(ctx, method, params)
@@ -201,7 +245,7 @@ func (d *LspDriver) execute(ctx context.Context, workDir string, req lspRequest)
 			Op:     "Write",
 			Device: "/dev/lsp",
 			Err:    fmt.Errorf("%s failed: %w", req.Operation, err),
-			Code:   types.ErrDriver,
+			Code:   failure(err),
 		}
 	}
 
@@ -296,13 +340,21 @@ func (d *LspDriver) buildParams(req lspRequest, method string, workDir string) (
 	}
 }
 
-// CloseAll shuts down all LSP client connections.
+// CloseAll shuts down all LSP servers, including those that are still starting.
 func (d *LspDriver) CloseAll() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	for dir, client := range d.clients {
-		client.Close()
-		delete(d.clients, dir)
+	slots := d.slots
+	d.end()
+	d.slots = make(map[string]*slot)
+	d.life, d.end = context.WithCancel(context.Background())
+	d.mu.Unlock()
+	for _, s := range slots {
+		s.lock <- struct{}{}
+		if s.client != nil {
+			_ = s.client.Close()
+			s.client = nil
+		}
+		<-s.lock
 	}
 }
 

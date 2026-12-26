@@ -50,6 +50,9 @@ type DetailState struct {
 	// 缓存（UUID-keyed · 28-4 AC-4 PID 复用安全）
 	Cache map[string]*ipc.GetProcDetailResponse
 
+	// Scroll is the first visible line below the pane title.
+	Scroll int
+
 	// 节流（dashboardTick 周期内的 mod-5 cache refresh 节流计数）
 	Tick int
 

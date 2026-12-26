@@ -59,6 +59,10 @@ func NewRecordReader(recordDir string) (*RecordReader, error) {
 		events = append(events, ev)
 	}
 
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("record_reader: read events: %w", err)
+	}
+
 	// Sort by SeqNum as a safety guarantee
 	sort.Slice(events, func(i, j int) bool {
 		return events[i].SeqNum < events[j].SeqNum

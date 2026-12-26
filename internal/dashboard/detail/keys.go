@@ -92,7 +92,12 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 		Name:     "Detail Pane",
 		Bindings: map[string]ui.KeyHandler{},
 		Fallback: fallback,
-		Docs:     map[string]ui.KeyDoc{},
+		Docs: map[string]ui.KeyDoc{
+			"jk":   {Key: "j/k", Description: "Scroll"},
+			"pgdn": {Key: "PgUp/PgDn", Description: "Scroll one page"},
+			"g/G":  {Key: "g/G", Description: "Top / bottom"},
+			"K":    {Key: "K", Description: "Kill process"},
+		},
 		ActiveModesFn: func(ctx ui.KeyContext) []ui.Mode {
 			sp, ok := ctx.(SelectedPIDProvider)
 			if !ok {

@@ -1,8 +1,10 @@
 package intent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -265,16 +267,21 @@ func (m *Manager) ApplyIncremental(ctx context.Context, intentID IntentID, newIn
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: cannot update terminal intent", intentID)
 	}
 
-	newNodes, err := m.decomposer.DecomposeIncremental(ctx, before, newIntent, model, provider)
+	// Without a provider the update goes where the tree's other work goes.
+	treeProvider := provider
+	for _, id := range slices.Sorted(maps.Keys(before.Nodes)) {
+		treeProvider = cmp.Or(treeProvider, before.Nodes[id].Provider)
+	}
+
+	newNodes, err := m.decomposer.DecomposeIncremental(ctx, before, newIntent, model, treeProvider)
 	if err != nil {
 		return nil, nil, fmt.Errorf("apply incremental: intent %s: %w", intentID, err)
 	}
 
-	if provider != "" {
-		for _, node := range newNodes {
-			if node.Provider == "" {
-				node.Provider = provider
-			}
+	for _, node := range newNodes {
+		node.Provider = provider // existing nodes keep theirs unless one was given
+		if before.Nodes[node.ID] == nil {
+			node.Provider = treeProvider
 		}
 	}
 
@@ -308,20 +315,4 @@ func (m *Manager) ApplyIncremental(ctx context.Context, intentID IntentID, newIn
 	}
 
 	return tree.Snapshot(), mergeResult, nil
-}
-
-// ApplyTree stores a pre-built IntentTree, skipping the decompose step.
-// Used by external callers (e.g., Orchestrator Agent) that build the tree themselves.
-func (m *Manager) ApplyTree(ctx context.Context, tree *IntentTree) (IntentID, error) {
-	if _, err := BuildIntentDAG(tree); err != nil {
-		return "", fmt.Errorf("apply tree: %w", err)
-	}
-
-	tree.InitDesired()
-
-	tree.State = IntentAwaitConfirm
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.addLocked(tree)
-	return tree.ID, nil
 }

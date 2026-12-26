@@ -22,9 +22,9 @@ builds:
       - arm64
     ldflags:
       - -s -w
-      - -X main.version={{.Version}}
-      - -X main.gitCommit={{.ShortCommit}}
-      - -X main.buildDate={{.Date}}
+      - -X main.ldVersion={{.Version}}
+      - -X main.ldGitCommit={{.ShortCommit}}
+      - -X main.ldBuildDate={{.Date}}
 
 archives:
   - id: default

@@ -73,8 +73,8 @@ Representative methods (run against the daemon socket):
 - Process: `spawn`, `list_procs`, `kill`, `spawn_pipeline`, `exec_script`
 - Debug: `attach_debug`, `attach_log`, `attach_gdb`, `gdb_command`, `record_start`,
   `record_stop`, `replay_load`, `fork_continue`
-- Intent: `apply_intent`, `intent_status`, `intent_confirm`,
-  `apply_incremental_intent`, `intent_list`
+- Intent: `intent_status`, `apply_incremental_intent`, `intent_list` (new intents
+  are declared by spawning the `orchestrator` agent, as `rnix apply` does)
 - Token/security/telemetry: `reputation_status`, `synergy_list`, `immune_status`,
   `immune_resume`, `lineage`, `topology_query`
 - Misc: `ping`, `shutdown`, `provider_status`, `ctx_profile`, `ctx_growth`
@@ -108,7 +108,7 @@ action per step (tool call, plan, spawn a child, complete, etc.).
 
 Rnix departs from the Unix default that Dead is terminal. A finished or crashed
 agent keeps its complete history on disk under
-`.rnix/data/steps/<uuid>/` — `steps.jsonl`, `events.jsonl`, `ctx-profile.json`,
+`~/.local/share/rnix/projects/<project>/steps/<uuid>/` — `steps.jsonl`, `events.jsonl`, `ctx-profile.json`,
 `process-meta.json`, and a periodic `checkpoint.json`. The `.jsonl` files of a
 finished process are compressed to `.jsonl.zst` after a day. Until garbage collection
 removes that directory, the process can be revived.

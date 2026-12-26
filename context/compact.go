@@ -365,7 +365,7 @@ func (m *Manager) estimateMessagesTokens(ctx *Context) int {
 	return total
 }
 
-// compactWithPTLRetry calls LLM and retries by dropping oldest API-rounds on "prompt too long" errors.
+// compactWithPTLRetry calls LLM and retries by dropping the oldest API rounds on "prompt too long" errors.
 func (m *Manager) compactWithPTLRetry(llmCall func(string, []Message) (string, error), messages []Message, _ string) (string, error) {
 	// Separate the compact prompt (last message) from conversation messages
 	if len(messages) < 2 {
@@ -391,14 +391,18 @@ func (m *Manager) compactWithPTLRetry(llmCall func(string, []Message) (string, e
 			return "", err // non-PTL error, don't retry
 		}
 
-		// Group by API-round and drop the oldest group
+		// Drop the oldest fifth of the API rounds. What precedes the first of
+		// them stays: it is the task itself, or the summary of an earlier compact.
 		groups := groupMessagesByAPIRound(convMessages)
-		if len(groups) <= 1 {
+		first := 0
+		if groups[0][0].Role != RoleAssistant {
+			first = 1
+		}
+		if len(groups)-first <= 1 {
 			return "", fmt.Errorf("prompt too long: cannot reduce further (attempt %d/%d)", attempt+1, maxPTLRetries)
 		}
-
-		// Drop oldest group
-		convMessages = flattenGroups(groups[1:])
+		drop := max((len(groups)-first)/5, 1)
+		convMessages = flattenGroups(slices.Delete(groups, first, first+drop))
 	}
 
 	return "", fmt.Errorf("prompt too long after %d retries", maxPTLRetries)

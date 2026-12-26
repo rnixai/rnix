@@ -522,3 +522,57 @@ func TestDeviceRegistry_Unregister(t *testing.T) {
 // These are compile-time checks that will fail until the error codes are defined.
 var _ types.ErrCode = types.ErrServiceUnavailable
 var _ types.ErrCode = types.ErrAlreadyMounted
+
+func TestMountManager_UnmountAllClosesSharedServers(t *testing.T) {
+	tr := &mockMCPTransport{}
+	m := NewMountManager(NewDeviceRegistry(), mockTransportFactory(tr))
+	cfg := MCPConfig{ServerName: "shared"}
+	if err := m.Mount("/mnt/mcp/shared", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Acquire("/mnt/mcp/shared"); err != nil { // a second owner
+		t.Fatal(err)
+	}
+	if err := m.UnmountAll(); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.closed || len(m.ListMounts()) != 0 {
+		t.Errorf("closed = %v, mounts = %v", tr.closed, m.ListMounts())
+	}
+}
+
+func TestListMCPItems(t *testing.T) {
+	calls := 0
+	items, err := ListMCPItems(func(_ string, params json.RawMessage) (json.RawMessage, error) {
+		calls++
+		switch string(params) {
+		case "":
+			return json.RawMessage(`{"tools":[1,2],"nextCursor":"b"}`), nil
+		case `{"cursor":"b"}`:
+			return json.RawMessage(`{"tools":[3]}`), nil
+		}
+		return nil, fmt.Errorf("unexpected params %s", params)
+	}, "tools/list", "tools")
+	if err != nil || len(items) != 3 || calls != 2 {
+		t.Errorf("%d items in %d calls, %v", len(items), calls, err)
+	}
+
+	// The list never ends.
+	items, err = ListMCPItems(func(string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"tools":[1],"nextCursor":"again"}`), nil
+	}, "tools/list", "tools")
+	if err == nil || len(items) != maxMCPListPages {
+		t.Errorf("%d items, %v", len(items), err)
+	}
+
+	// A later page fails.
+	items, err = ListMCPItems(func(_ string, params json.RawMessage) (json.RawMessage, error) {
+		if params != nil {
+			return nil, errors.New("gone")
+		}
+		return json.RawMessage(`{"tools":[1],"nextCursor":"b"}`), nil
+	}, "tools/list", "tools")
+	if err == nil || len(items) != 1 {
+		t.Errorf("%d items, %v", len(items), err)
+	}
+}

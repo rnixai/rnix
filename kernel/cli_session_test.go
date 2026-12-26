@@ -210,6 +210,30 @@ func TestCLISession_NewInputAndCost(t *testing.T) {
 	}
 }
 
+// The step limit counts the turns of one CLI run, so earlier runs do not use
+// it up.
+func TestCLISession_StepLimitStartsAnew(t *testing.T) {
+	e := newCLIEnv(t)
+	k := e.kernel()
+	pid, err := k.Spawn("audit the repo", nil, SpawnOpts{MaxTurns: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := k.GetProcess(pid)
+	for i := range 3 {
+		if i > 0 {
+			p, _ = e.resume(k, p.UUID, ResumeOpts{NewInput: "MORE"})
+		}
+		if exit := waitEnded(t, p); exit.Code != 0 {
+			t.Fatalf("run %d: exit = %+v", i+1, exit)
+		}
+		k.Reap(p.PID)
+	}
+	if n := len(e.calls()); n != 3 {
+		t.Errorf("%d CLI runs, want 3", n)
+	}
+}
+
 func TestCLISession_Fork(t *testing.T) {
 	e := newCLIEnv(t)
 	k := e.kernel()

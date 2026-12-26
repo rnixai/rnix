@@ -23,7 +23,7 @@ Rnix 在 spawn agent 时自动读取**被操作项目**根目录的 `AGENTS.md`�
 验证：dump 进程的 `process-meta.json`，其 `system_prompt` 字段会包含 `# Project Instructions (AGENTS.md)` 段及文件正文。
 
 ```bash
-cat .rnix/data/steps/<uuid>/process-meta.json | jq -r .system_prompt
+cat ~/.local/share/rnix/projects/*/steps/<uuid>/process-meta.json | jq -r .system_prompt
 ```
 
 ## 行为细节

@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -132,6 +133,13 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 	proc := NewProcess(opts.ParentPID, intent, skillNames)
 	// Note: proc.Skills may be updated below after stem differentiation (Story 20.3)
 
+	registered := false
+	defer func() {
+		if !registered {
+			k.undoSpawn(proc)
+		}
+	}()
+
 	// Copy kernel-level feature flags to process (Story 52.2)
 	proc.FeatureFlags = k.featureFlags
 	if !proc.FeatureFlags.Compaction {
@@ -198,21 +206,18 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			// Build a project-aware stem matcher when project skill dirs are available.
 			// The kernel-level stemMatcher only scans global dirs (~/.config/rnix/skills);
 			// per-spawn project dirs (.rnix/skills/) require a temporary matcher.
-			effectiveMatcher := k.stemMatcher
-			if opts.ProjectConfig != nil && len(opts.ProjectConfig.SkillDirs) > 0 {
-				projLoader := skills.NewSkillLoader(opts.ProjectConfig.SkillDirs)
-				projDiscovery := skills.NewSkillDiscovery(projLoader, opts.ProjectConfig.SkillDirs)
-				effectiveMatcher = NewStemMatcher(projDiscovery)
-			}
+			effectiveMatcher := k.stemMatcherFor(opts.ProjectConfig)
+			memoryProject := projectIDFor(opts.ProjectConfig, "")
 
 			// Check differentiation memory first (Story 20.4)
 			var matchResults []StemMatchResult
 			var matchedNames []string
 			var matchErr error
 			var fromMemory bool
-			var availableSkillCount int
+			availableSkillCount, _ := effectiveMatcher.AvailableCount()
+			effectiveSkillLoader := k.effectiveSkillLoader(opts.ProjectConfig)
 			if k.diffMemory != nil {
-				if remembered, ok := k.diffMemory.Lookup(intent, 0); ok && len(remembered) <= maxRememberedStemSkills {
+				if remembered, ok := k.diffMemory.LookupIn(memoryProject, intent, availableSkillCount); ok && len(remembered) <= maxRememberedStemSkills && anySkillLoads(remembered, effectiveSkillLoader) {
 					matchedNames = remembered
 					for _, name := range remembered {
 						matchResults = append(matchResults, StemMatchResult{Name: name, Score: -1})
@@ -224,9 +229,6 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			}
 			// Fallback to keyword matching if no memory hit
 			if !fromMemory {
-				if ac, acErr := effectiveMatcher.AvailableCount(); acErr == nil {
-					availableSkillCount = ac
-				}
 				matchResults, matchErr = effectiveMatcher.MatchWithScores(intent)
 				if matchErr != nil {
 					k.emitLog(proc, 0, types.LogOutput, fmt.Sprintf("differentiating: match error: %v", matchErr), "")
@@ -259,27 +261,16 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 				}
 			}
 
-			effectiveSkillLoader := k.skillLoader
-			if opts.ProjectConfig != nil && opts.ProjectConfig.SkillLoader != nil {
-				effectiveSkillLoader = func(name string) (*skills.SkillInfo, error) {
-					result, err := opts.ProjectConfig.SkillLoader(name)
-					if err != nil {
-						return nil, err
-					}
-					si, ok := result.(*skills.SkillInfo)
-					if !ok {
-						return nil, fmt.Errorf("skill loader returned unexpected type")
-					}
-					return si, nil
-				}
-			}
 			if matchErr == nil && len(matchedNames) > 0 && effectiveSkillLoader != nil {
 				limit := maxStemSkills
 				if fromMemory {
 					limit = maxRememberedStemSkills
 				}
 				loaded, tooLarge := loadStemSkills(matchedNames, limit, effectiveSkillLoader)
-				agent.Skills = append(agent.Skills, loaded...)
+				// The AgentInfo belongs to the caller, who may spawn it again.
+				own := *agent
+				own.Skills = slices.Concat(agent.Skills, loaded)
+				agent = &own
 				var loadedNames []string
 				for _, info := range loaded {
 					loadedNames = append(loadedNames, info.Manifest.Name)
@@ -307,7 +298,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 				}
 
 				if k.diffMemory != nil && len(loadedNames) > 0 && !fromMemory {
-					k.diffMemory.Record(intent, loadedNames, availableSkillCount)
+					k.diffMemory.RecordIn(memoryProject, intent, loadedNames, availableSkillCount)
 				}
 			}
 			diffDuration := time.Since(diffStart)
@@ -367,17 +358,26 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 			return 0, fmt.Errorf("spawn: agent %q declares allowed tools %v but none is a known tool name (use names such as Read, Bash; patterns like Bash(git:*) are not supported)",
 				agent.Manifest.Name, agentAllowed)
 		}
-		if len(opts.AllowedDevices) > 0 && len(agentDevices) > 0 {
-			inter := intersectDevices(opts.AllowedDevices, agentDevices)
+		// An MCP mount in the parent's list is an extra permit, not a limit on the
+		// other devices (see baseDeviceWhitelistActive), so it is no part of the
+		// intersection and is handed on unchanged.
+		parentDevices, parentMounts := splitMCPMounts(opts.AllowedDevices)
+		if len(parentDevices) > 0 && len(agentDevices) > 0 {
+			inter := intersectDevices(parentDevices, agentDevices)
 			if len(inter) == 0 {
 				return 0, fmt.Errorf("spawn: agent %q allowed devices %v have no overlap with parent constraint %v",
-					agent.Manifest.Name, agentDevices, opts.AllowedDevices)
+					agent.Manifest.Name, agentDevices, parentDevices)
 			}
 			proc.AllowedDevices = inter
-		} else if len(opts.AllowedDevices) > 0 {
-			proc.AllowedDevices = append([]string(nil), opts.AllowedDevices...)
+		} else if len(parentDevices) > 0 {
+			proc.AllowedDevices = parentDevices
 		} else {
 			proc.AllowedDevices = agentDevices
+		}
+		for _, dev := range parentMounts {
+			if !slices.Contains(proc.AllowedDevices, dev) {
+				proc.AllowedDevices = append(proc.AllowedDevices, dev)
+			}
 		}
 		// Story 54.5: record the declared tool names as the authoritative whitelist.
 		// The post-derivation block below narrows these to the finalized
@@ -982,6 +982,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		// Set up stream handler for driver events (tool_call, thinking, system, etc.)
 		k.setupDriverStreamHandler(proc, llmFD)
 		k.warnUnenforcedTools(proc)
+		k.warnUnenforcedMaxSteps(proc)
 
 		// Auto-mount MCP servers referenced in agent.yaml (Story 9.2)
 		if agent != nil && len(agent.MCPConfigs) > 0 {
@@ -1061,6 +1062,7 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 	proc.ctx = ctx
 
 	// Register process in table
+	registered = true
 	k.AddProcess(proc)
 
 	// Initialize IPC message queue for the new process (Story 6.1)
@@ -1186,6 +1188,29 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		proc.mu.Unlock()
 	}
 
+	// Notify immune daemon about new process (Story 22.1)
+	k.registerImmune(proc)
+	if k.immuneDaemon != nil {
+		agentName := proc.AgentTemplate
+
+		// Cooperation topology feed: record parent→child spawn edge (Story 51.2 / EM-3).
+		// Parent collector was registered at the parent's earlier OnProcessStart.
+		// Skip if either template resolves to "" (ad-hoc intent spawn / unregistered PID).
+		if opts.ParentPID > 0 {
+			parentTemplate := k.immuneDaemon.AgentTemplateForPID(opts.ParentPID)
+			if parentTemplate != "" && agentName != "" {
+				k.immuneDaemon.RecordCooperationTyped(parentTemplate, agentName, "spawn")
+			}
+		}
+
+		// Similarity matrix feed: record agent template→skills mapping (Story 51.3 / EM-2).
+		// Accumulates templates and triggers full matrix recomputation on each spawn.
+		// Empty agentName / empty skills skip (ad-hoc spawn guard).
+		if agentName != "" && len(proc.Skills) > 0 {
+			k.immuneDaemon.RecordAgentSkills(agentName, proc.Skills)
+		}
+	}
+
 	if opts.SkipReasonLoop {
 		// No reasoning goroutine — process starts in Running state immediately
 		_ = proc.Start() // Created → Running
@@ -1221,40 +1246,78 @@ func (k *KernelImpl) Spawn(intent string, agent *agents.AgentInfo, opts SpawnOpt
 		k.callbacks.OnSpawn(proc.PID, intent, proc.Provider, proc.Model, proc.UUID)
 	}
 
-	// Notify immune daemon about new process (Story 22.1)
-	if k.immuneDaemon != nil {
-		agentName := ""
-		if agent != nil {
-			agentName = agent.Manifest.Name
-		}
-		// Immune store bucket (IN-3 F6): behavior stats are project-scoped so
-		// same-named templates from different projects never pollute each
-		// other's baselines or threat memory.
-		immuneProjectID := "global"
-		if opts.ProjectConfig != nil && opts.ProjectConfig.ProjectDir != "" {
-			immuneProjectID = config.ProjectDataID(opts.ProjectConfig.ProjectDir)
-		}
-		k.immuneDaemon.OnProcessStart(proc.PID, agentName, immuneProjectID)
-
-		// Cooperation topology feed: record parent→child spawn edge (Story 51.2 / EM-3).
-		// Parent collector was registered at the parent's earlier OnProcessStart.
-		// Skip if either template resolves to "" (ad-hoc intent spawn / unregistered PID).
-		if opts.ParentPID > 0 {
-			parentTemplate := k.immuneDaemon.AgentTemplateForPID(opts.ParentPID)
-			if parentTemplate != "" && agentName != "" {
-				k.immuneDaemon.RecordCooperationTyped(parentTemplate, agentName, "spawn")
-			}
-		}
-
-		// Similarity matrix feed: record agent template→skills mapping (Story 51.3 / EM-2).
-		// Accumulates templates and triggers full matrix recomputation on each spawn.
-		// Empty agentName / empty skills skip (ad-hoc spawn guard).
-		if agentName != "" && len(proc.Skills) > 0 {
-			k.immuneDaemon.RecordAgentSkills(agentName, proc.Skills)
-		}
-	}
-
 	return proc.PID, nil
+}
+
+// undoSpawn removes what a spawn that failed left outside proc itself.
+func (k *KernelImpl) undoSpawn(proc *Process) {
+	if parent, ok := k.GetProcess(proc.PPID); ok {
+		parent.RemoveChild(proc.PID)
+	}
+	if k.vfs != nil {
+		_ = k.vfs.CloseAll(proc.PID) // also drops its working directory
+	}
+	if k.spanRecorder != nil && proc.SpanID != "" {
+		k.spanRecorder.EndSpan(proc.PID, debug.SpanERROR)
+	}
+}
+
+// projectIDFor returns the data ID of the project a process belongs to, or
+// fallback if it runs outside any project.
+func projectIDFor(pc *config.ProjectConfig, fallback string) string {
+	if pc == nil || pc.ProjectDir == "" {
+		return fallback
+	}
+	return config.ProjectDataID(pc.ProjectDir)
+}
+
+// stemMatcherFor returns the matcher that also sees the project's skills.
+func (k *KernelImpl) stemMatcherFor(pc *config.ProjectConfig) *StemMatcher {
+	if pc == nil || len(pc.SkillDirs) == 0 {
+		return k.stemMatcher
+	}
+	loader := skills.NewSkillLoader(pc.SkillDirs)
+	return NewStemMatcher(skills.NewSkillDiscovery(loader, pc.SkillDirs))
+}
+
+// effectiveSkillLoader returns the project's skill loader, or the global one.
+// It is nil if there is neither.
+func (k *KernelImpl) effectiveSkillLoader(pc *config.ProjectConfig) func(name string) (*skills.SkillInfo, error) {
+	if pc == nil || pc.SkillLoader == nil {
+		return k.skillLoader
+	}
+	return func(name string) (*skills.SkillInfo, error) {
+		result, err := pc.SkillLoader(name)
+		if err != nil {
+			return nil, err
+		}
+		si, ok := result.(*skills.SkillInfo)
+		if !ok || si == nil {
+			return nil, fmt.Errorf("skill loader returned unexpected type")
+		}
+		return si, nil
+	}
+}
+
+// anySkillLoads reports whether at least one of the skills still exists.
+func anySkillLoads(names []string, loader func(name string) (*skills.SkillInfo, error)) bool {
+	return loader != nil && slices.ContainsFunc(names, func(name string) bool {
+		_, err := loader(name)
+		return err == nil
+	})
+}
+
+// registerImmune starts collecting behavior statistics for proc. Every way to
+// put a process into the table must call it before the process runs: a process
+// that ended first would leave its collector behind.
+func (k *KernelImpl) registerImmune(proc *Process) {
+	if k.immuneDaemon == nil {
+		return
+	}
+	// Immune store bucket (IN-3 F6): behavior stats are project-scoped so
+	// same-named templates from different projects never pollute each
+	// other's baselines or threat memory.
+	k.immuneDaemon.OnProcessStart(proc.PID, proc.AgentTemplate, projectIDFor(proc.ProjectConfig, "global"))
 }
 
 // persistInitialProcInfo writes a best-effort proc-info.json snapshot the

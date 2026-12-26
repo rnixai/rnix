@@ -1146,6 +1146,10 @@ func TestIsScriptSyntax_Negative(t *testing.T) {
 		{``, false},
 		// Word "export" in intent but not as command
 		{`spawn "export the data to CSV"`, false},
+		{`export the data to CSV`, false},
+		{`describe on-error handling`, false},
+		// Text with more than one line
+		{"Fix the login bug.\nAlso update the docs.", false},
 	}
 	for _, tc := range tests {
 		if got := isScriptSyntax(tc.input); got != tc.want {

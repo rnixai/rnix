@@ -86,7 +86,36 @@ func AnalyzeTrace(tree *SpanTree) *BlameResult {
 	}
 }
 
-// findCriticalPath returns the root-to-leaf path with the longest cumulative duration.
+// ownDuration is the part of a span during which none of its children ran. A
+// parent's duration includes the time it waits for them.
+func ownDuration(node *SpanNode) time.Duration {
+	children := make([]*Span, len(node.Children))
+	for i, child := range node.Children {
+		children[i] = child.Span
+	}
+	slices.SortFunc(children, func(a, b *Span) int { return a.StartTime.Compare(b.StartTime) })
+
+	end := node.Span.StartTime.Add(node.Span.Duration)
+	own := node.Span.Duration
+	counted := node.Span.StartTime // children are accounted for up to here
+	for _, child := range children {
+		from, to := child.StartTime, child.StartTime.Add(child.Duration)
+		if from.Before(counted) {
+			from = counted
+		}
+		if to.After(end) {
+			to = end
+		}
+		if to.After(from) {
+			own -= to.Sub(from)
+			counted = to
+		}
+	}
+	return own
+}
+
+// findCriticalPath returns the root-to-leaf path that took the longest, counting
+// for each span only the time it did not spend waiting for its children.
 func findCriticalPath(tree *SpanTree) ([]*SpanNode, time.Duration) {
 	if tree.Root == nil {
 		return nil, 0
@@ -101,10 +130,10 @@ func findCriticalPath(tree *SpanTree) ([]*SpanNode, time.Duration) {
 		current := make([]*SpanNode, len(path)+1)
 		copy(current, path)
 		current[len(path)] = node
-		cumDur += node.Span.Duration
+		cumDur += ownDuration(node)
 
 		if len(node.Children) == 0 {
-			if cumDur > bestDur {
+			if bestPath == nil || cumDur > bestDur {
 				bestDur = cumDur
 				bestPath = current
 			}

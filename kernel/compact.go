@@ -1068,6 +1068,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		}
 		// The slot is held exactly for the Write's lifetime (the driver's
 		// Write covers the whole compact request).
+		step := int(proc.LastCompletedStep.Load()) + 1
 		writeErr := k.gatedWrite(compactCtx, proc, fd, reqJSON, proc.Provider)
 		// Story 79.3: a prefix-check mismatch latches the process to
 		// drop_block and resends ONCE (same gate discipline). Without this a
@@ -1075,6 +1076,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		// (different system prompt) and trips the Story 71.4 compact latch.
 		if writeErr != nil && compactCtx.Err() == nil &&
 			k.latchThinkingBindingDrop(proc, 0, "compact", writeErr) { // step unknown here; source tells it apart
+			k.captureRawCall(proc, fd, step, rawPurposeCompact, writeErr)
 			req.ThinkingBinding = thinkingBindingFor(proc)
 			if reqJSON, err = json.Marshal(req); err != nil {
 				return "", fmt.Errorf("compact: marshal request failed: %w", err)
@@ -1085,6 +1087,9 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 			writeErr = k.gatedWrite(compactCtx, proc, fd, reqJSON, proc.Provider)
 		}
 		if writeErr != nil {
+			if !proc.IsSuspendRequested() { // a pause is not a failure
+				k.captureRawCall(proc, fd, step, rawPurposeCompact, writeErr)
+			}
 			if compactCtx.Err() != nil {
 				if compactCtx.Err() == gocontext.DeadlineExceeded {
 					return "", fmt.Errorf("compact: LLM call timed out after %v: %w", timeout, ErrCompactTimeout)
@@ -1097,6 +1102,7 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		// Read response
 		respData, err := k.readLLMResponse(proc.PID, fd)
 		if err != nil {
+			k.captureRawCall(proc, fd, step, rawPurposeCompact, err)
 			if compactCtx.Err() != nil {
 				if compactCtx.Err() == gocontext.DeadlineExceeded {
 					return "", fmt.Errorf("compact: LLM call timed out after %v: %w", timeout, ErrCompactTimeout)
@@ -1109,13 +1115,42 @@ func (k *KernelImpl) BuildCompactLLMCall(proc *Process) func(string, []rnixctx.M
 		// Parse response to extract content
 		var resp llmResponse
 		if err := json.Unmarshal(respData, &resp); err != nil {
+			k.captureRawCall(proc, fd, step, rawPurposeCompact, err)
 			return "", fmt.Errorf("compact: unmarshal response failed: %w", err)
 		}
-		if err := checkCompactResponse(resp); err != nil {
+		// A summary that is rejected has still been paid for.
+		k.accountSideCall(proc, &resp)
+		err = checkCompactResponse(resp)
+		k.captureRawCall(proc, fd, step, rawPurposeCompact, err)
+		if err != nil {
 			return "", err
 		}
 
 		return resp.Content, nil
+	}
+}
+
+// accountSideCall adds an LLM call made outside the reasoning loop to the
+// process's token and cost totals. LastInputTokens stays: it is the size of the
+// conversation, which this call says nothing about.
+func (k *KernelImpl) accountSideCall(proc *Process, resp *llmResponse) {
+	proc.mu.Lock()
+	proc.TokensUsed += resp.TokensUsed
+	proc.CumInputTokens += resp.InputTokens
+	proc.CumCachedInputTokens += resp.CachedInputTokens
+	proc.CumCacheCreationInputTokens += resp.CacheCreationInputTokens
+	proc.CumOutputTokens += resp.OutputTokens
+	if proc.Budget.MaxCost > 0 {
+		cost := resp.CostUSD
+		if cost <= 0 {
+			cost = float64(resp.TokensUsed) * max(k.getCostPerToken(proc.Provider), 0)
+		}
+		proc.Budget.UsedCost += cost
+	}
+	hasTrace := proc.TraceID != ""
+	proc.mu.Unlock()
+	if hasTrace && k.spanRecorder != nil {
+		k.spanRecorder.RecordTokens(proc.PID, resp.TokensUsed)
 	}
 }
 
@@ -1186,9 +1221,9 @@ func (k *KernelImpl) BuildActiveSkills(proc *Process) []rnixctx.SkillEntry {
 	proc.mu.Unlock()
 
 	var activeSkills []rnixctx.SkillEntry
-	if k.skillLoader != nil {
+	if load := k.effectiveSkillLoader(proc.ProjectConfig); load != nil {
 		for _, name := range loadedSkills {
-			if skill, err := k.skillLoader(name); err == nil {
+			if skill, err := load(name); err == nil {
 				activeSkills = append(activeSkills, rnixctx.SkillEntry{
 					Name:    name,
 					Content: skill.Body,

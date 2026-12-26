@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/rnixai/rnix/internal/types"
 )
@@ -29,7 +30,7 @@ func FormatTraceLine(r *Renderer, event types.SyscallEvent, verbose bool) string
 	ts := traceTimestamp(event.Timestamp)
 	args := traceArgs(event.Args, verbose)
 	result := traceResult(event.Result, event.Err)
-	dur := traceDuration(event.Duration)
+	dur := r.Sym(traceDuration(event.Duration))
 
 	isErr := event.Err != nil
 	noColor := r.Profile.ColorLevel == 0
@@ -38,10 +39,10 @@ func FormatTraceLine(r *Renderer, event types.SyscallEvent, verbose bool) string
 	// uniformly in red (AC #2). Per-component styles (MutedStyle, AgentBoldStyle)
 	// produce ANSI resets that would break the outer ErrorStyle wrapper.
 	if isErr {
-		line := fmt.Sprintf("%s %s(%s) → %s    %s", ts, event.Syscall, args, result, dur)
+		line := fmt.Sprintf("%s %s(%s) %s %s    %s", ts, event.Syscall, args, r.Sym("→"), result, dur)
 		// LLM annotation (plain text — no MutedStyle to avoid ANSI nesting)
 		if isLLMEvent(event.Args) {
-			line += "  ← LLM call"
+			line += "  " + r.Sym("←") + " LLM call"
 		}
 		if noColor {
 			return "[ERR] " + line
@@ -59,24 +60,24 @@ func FormatTraceLine(r *Renderer, event types.SyscallEvent, verbose bool) string
 		styledName = AgentBoldStyle.Render(event.Syscall)
 	}
 
-	line := fmt.Sprintf("%s %s(%s) → %s    %s", styledTS, styledName, args, result, dur)
+	line := fmt.Sprintf("%s %s(%s) %s %s    %s", styledTS, styledName, args, r.Sym("→"), result, dur)
 
 	// Slow operation annotation (duration > 1s)
 	if event.Duration > time.Second {
-		if noColor {
-			line += "  ← slow op"
-		} else {
-			line += "  " + MutedStyle.Render("← slow op")
+		note := r.Sym("←") + " slow op"
+		if !noColor {
+			note = MutedStyle.Render(note)
 		}
+		line += "  " + note
 	}
 
 	// LLM syscall annotation
 	if isLLMEvent(event.Args) {
-		if noColor {
-			line += "  ← LLM call"
-		} else {
-			line += "  " + MutedStyle.Render("← LLM call")
+		note := r.Sym("←") + " LLM call"
+		if !noColor {
+			note = MutedStyle.Render(note)
 		}
+		line += "  " + note
 	}
 
 	return line
@@ -86,7 +87,7 @@ func FormatTraceLine(r *Renderer, event types.SyscallEvent, verbose bool) string
 // Source labels use MutedStyle; provider/model values use plain text.
 func formatConfigResolveTrace(r *Renderer, event types.SyscallEvent) string {
 	ts := traceTimestamp(event.Timestamp)
-	dur := traceDuration(event.Duration)
+	dur := r.Sym(traceDuration(event.Duration))
 
 	provider, _ := event.Args["provider"].(string)
 	providerSource, _ := event.Args["provider_source"].(string)
@@ -162,7 +163,7 @@ func isAggregateEvent(event types.SyscallEvent) bool {
 // tolerate both float64 (post-IPC) and int (in-process/test) shapes.
 func formatAggregateTrace(r *Renderer, event types.SyscallEvent, verbose bool) string {
 	ts := traceTimestamp(event.Timestamp)
-	dur := traceDuration(aggregateDurationMs(event.Args))
+	dur := r.Sym(traceDuration(aggregateDurationMs(event.Args)))
 
 	var meta, body string
 	if event.Syscall == "DriverThinking" {
@@ -195,7 +196,7 @@ func formatAggregateTrace(r *Renderer, event types.SyscallEvent, verbose bool) s
 		styledName = AgentBoldStyle.Render(event.Syscall)
 	}
 
-	return fmt.Sprintf("%s %s(%s) → %s    %s", styledTS, styledName, meta, body, dur)
+	return fmt.Sprintf("%s %s(%s) %s %s    %s", styledTS, styledName, meta, r.Sym("→"), body, dur)
 }
 
 // aggregatePreview flattens control characters (newlines, tabs, carriage
@@ -267,17 +268,25 @@ func traceArgs(args map[string]any, verbose bool) string {
 	for _, k := range keys {
 		v := fmt.Sprintf("%v", args[k])
 		if !verbose && len(v) > 50 {
-			v = v[:47] + "..."
+			v = cutBytes(v, 47) + "..."
 		}
 		if s, ok := args[k].(string); ok {
 			v = fmt.Sprintf("%q", s)
 			if !verbose && len(v) > 52 { // 50 + 2 quotes
-				v = v[:49] + `..."`
+				v = cutBytes(v, 49) + `..."`
 			}
 		}
 		parts = append(parts, k+"="+v)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// cutBytes returns at most n bytes of s without splitting a character.
+func cutBytes(s string, n int) string {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // traceResult formats the syscall result: success as %v, error as err(%v).

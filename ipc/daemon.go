@@ -56,6 +56,10 @@ func EnsureDaemon() (*Client, error) {
 	return waitForStartedDaemon(sockPath, exited)
 }
 
+// pingTimeout bounds the wait for a daemon to answer. One that accepts connections
+// but hangs must not hang every command with it.
+var pingTimeout = 5 * time.Second
+
 // tryConnect attempts to connect and ping the daemon.
 func tryConnect(sockPath string) (*Client, error) {
 	client, err := DialTimeout(sockPath, time.Second)
@@ -63,10 +67,12 @@ func tryConnect(sockPath string) (*Client, error) {
 		return nil, err
 	}
 
+	_ = client.SetReadDeadline(time.Now().Add(pingTimeout))
 	if _, err := client.Ping(); err != nil {
 		client.Close()
 		return nil, err
 	}
+	_ = client.SetReadDeadline(time.Time{})
 	return client, nil
 }
 
@@ -100,6 +106,18 @@ func daemonEnv() []string {
 	})
 }
 
+// maxStderrLog is the size from which the daemon log is moved aside when a daemon
+// starts, so that it does not grow forever.
+const maxStderrLog = 10 << 20
+
+// rotateLog renames a log file of at least limit bytes to <path>.1, replacing the
+// one before.
+func rotateLog(path string, limit int64) {
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() >= limit {
+		_ = os.Rename(path, path+".1")
+	}
+}
+
 // startDaemon launches a new daemon process in the background. The returned
 // channel closes when that process exits.
 func startDaemon() (<-chan struct{}, error) {
@@ -110,6 +128,7 @@ func startDaemon() (<-chan struct{}, error) {
 	}
 
 	logPath := stderrLogPath()
+	rotateLog(logPath, maxStderrLog)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		logFile = nil

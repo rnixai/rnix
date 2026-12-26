@@ -19,7 +19,7 @@ const (
 	// QwenDefaultModel is the default Qwen model to use.
 	QwenDefaultModel = "qwen3-coder"
 	// QwenDefaultTimeout is the default timeout for a single Qwen CLI invocation.
-	QwenDefaultTimeout = 5 * time.Minute
+	QwenDefaultTimeout = CLIDefaultTimeout
 )
 
 // QwenCliDriver implements LLMDriver by invoking the Qwen Code CLI.
@@ -118,6 +118,20 @@ type qwenResultMessage struct {
 	} `json:"error,omitempty"`
 }
 
+// qwenFailure classifies an error result.
+func qwenFailure(msg string) error {
+	if isQwenMaxTurns(msg) {
+		return NewLLMError("qwen", 0, ErrMaxTurns)
+	}
+	return cliReportedError("qwen", msg)
+}
+
+// isQwenMaxTurns recognizes the message with which Qwen Code stops at
+// --max-session-turns (handleMaxTurnsExceededError in its cli/src/utils/errors.ts).
+func isQwenMaxTurns(msg string) bool {
+	return strings.Contains(msg, "Reached max session turns for this session")
+}
+
 // Call executes a synchronous LLM request via the Qwen Code CLI.
 func (d *QwenCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse, error) {
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
@@ -136,6 +150,11 @@ func (d *QwenCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse,
 	// (story 56.3 review fix: was calling d.buildPrompt(req) twice).
 	prompt := d.buildPrompt(req)
 	cmd.Stdin = strings.NewReader(prompt)
+	cleanup, err := passQwenSystemPrompt(cmd, req.SystemPrompt)
+	if err != nil {
+		return nil, NewLLMError("qwen", 0, err)
+	}
+	defer cleanup()
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -151,7 +170,7 @@ func (d *QwenCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse,
 		sink.set(rawCap)
 	}
 
-	err := cmd.Run()
+	err = cmd.Run()
 	if sink != nil && rawCap != nil {
 		fillCLIResponse(rawCap, stdout.String(), stderr.String(), processExitCode(cmd))
 		sink.set(rawCap)
@@ -174,14 +193,7 @@ func (d *QwenCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse,
 			if errMsg == "" {
 				errMsg = "unknown error (empty result)"
 			}
-			code, sentinel := classifyCliError(errMsg)
-			if sentinel != nil {
-				return nil, NewLLMError("qwen", code, sentinel)
-			}
-			if err != nil {
-				return nil, NewLLMError("qwen", 0, fmt.Errorf("cli error (exit %d): %s", cmd.ProcessState.ExitCode(), errMsg))
-			}
-			return nil, NewLLMError("qwen", 0, fmt.Errorf("%s", errMsg))
+			return nil, qwenFailure(errMsg)
 		}
 		if result.Result == "" {
 			return nil, NewLLMError("qwen", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
@@ -196,7 +208,10 @@ func (d *QwenCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse,
 
 	// stdout has no valid JSON — fall back to stderr
 	if err != nil {
-		return nil, NewLLMError("qwen", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), stderr.String()))
+		if isQwenMaxTurns(stderr.String()) {
+			return nil, NewLLMError("qwen", 0, ErrMaxTurns)
+		}
+		return nil, NewLLMError("qwen", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), cliErrorText(stderr.String())))
 	}
 
 	return nil, NewLLMError("qwen", 0, fmt.Errorf("invalid json in stdout"))
@@ -272,10 +287,16 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 	// (story 56.3 review fix: was calling d.buildPrompt(req) twice).
 	prompt := d.buildPrompt(req)
 	cmd.Stdin = strings.NewReader(prompt)
+	cleanup, err := passQwenSystemPrompt(cmd, req.SystemPrompt)
+	if err != nil {
+		cancel()
+		return nil, NewLLMError("qwen", 0, err)
+	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
+		cleanup()
 		return nil, fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
 
@@ -284,6 +305,7 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 
 	if err := cmd.Start(); err != nil {
 		cancel()
+		cleanup()
 		return nil, fmt.Errorf("failed to start qwen cli: %w", err)
 	}
 
@@ -304,6 +326,7 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 
 	go func() {
 		defer close(ch)
+		defer cleanup()
 		// Story 66.5: group SIGKILL backstop on every goroutine exit path.
 		// Registered right after close(ch) so LIFO runs it AFTER cancel() (group
 		// SIGTERM) and after any inline cmd.Wait — clears subagent残留.
@@ -336,17 +359,10 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 
 			switch evt.Type {
 			case "system":
-				data := map[string]any{"subtype": evt.Subtype}
-				if evt.Subtype == "init" && evt.SessionID != "" {
-					data["session_id"] = evt.SessionID
-				}
-				if len(evt.Tools) > 0 {
-					data["tools"] = evt.Tools
-				}
 				se := StreamEvent{
 					Type:    "system",
 					Content: evt.Subtype,
-					Data:    data,
+					Data:    systemFrameData(line, evt.Subtype, evt.SessionID, evt.Tools),
 				}
 				select {
 				case ch <- se:
@@ -414,18 +430,13 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 					if errMsg == "" {
 						errMsg = "unknown error (empty result)"
 					}
-					code, sentinel := classifyCliError(errMsg)
-					if sentinel != nil {
-						se.Err = NewLLMError("qwen", code, sentinel)
-					} else {
-						se.Err = NewLLMError("qwen", 0, fmt.Errorf("%s", errMsg))
-					}
+					se.Err = qwenFailure(errMsg)
 				} else if evt.Result == "" {
 					se.Type = "error"
 					se.Err = NewLLMError("qwen", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
 				}
 				sendFinal(parent, ch, se)
-				_ = cmd.Wait()
+				waitAfterResult(cmd, scannerSrc, cancel)
 				if sink != nil && rawCap != nil {
 					fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))
 					sink.set(rawCap)
@@ -439,13 +450,15 @@ func (d *QwenCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Stre
 		// No result event received — check exit code and stderr.
 		// Always an error: text streamed so far is not a finished answer.
 		waitErr := cmd.Wait()
-		stderrText := strings.TrimSpace(stderrBuf.String())
+		stderrText := cliErrorText(stderrBuf.String())
 		var endErr error
 		switch {
 		case IsStreamTimeout(ctx):
 			endErr = fmt.Errorf("%w%s", ErrTimeout, cliFailureDetail(stderrText, processExitCode(cmd)))
 		case scanErr != nil:
 			endErr = fmt.Errorf("stream read error: %w", scanErr)
+		case waitErr != nil && isQwenMaxTurns(stderrText):
+			endErr = ErrMaxTurns
 		case waitErr != nil && stderrText != "":
 			endErr = errors.New(stderrText)
 		case waitErr != nil:
@@ -478,8 +491,8 @@ func (d *QwenCliDriver) Info() DriverInfo {
 
 // buildArgs constructs CLI arguments for a Qwen Code CLI invocation.
 // The prompt itself is delivered via stdin (qwen --prompt is deprecated in
-// favor of positional arg / stdin). System prompt is still passed via argv
-// because qwen CLI has no --system-prompt-file equivalent.
+// favor of positional arg / stdin). The system prompt goes into argv unless it
+// is too long for that (see passQwenSystemPrompt).
 func (d *QwenCliDriver) buildArgs(req LLMRequest, outputFormat string) []string {
 	args := []string{"--output-format", outputFormat, "--yolo"}
 
@@ -487,7 +500,7 @@ func (d *QwenCliDriver) buildArgs(req LLMRequest, outputFormat string) []string 
 		args = append(args, "--include-partial-messages")
 	}
 
-	if req.SystemPrompt != "" {
+	if req.SystemPrompt != "" && len(req.SystemPrompt) <= maxCLIArgBytes {
 		args = append(args, "--system-prompt", req.SystemPrompt)
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,6 +75,7 @@ func (rs *ReputationStore) GetHistory(agentName string) ([]ReputationRecord, err
 	defer f.Close()
 
 	var records []ReputationRecord
+	skipped := 0
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -82,12 +84,16 @@ func (rs *ReputationStore) GetHistory(agentName string) ([]ReputationRecord, err
 		}
 		var rec ReputationRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
-			return nil, err
+			skipped++ // one damaged line must not hide the rest
+			continue
 		}
 		records = append(records, rec)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if skipped > 0 {
+		log.Printf("[reputation] %s: skipped %d unreadable line(s)", filePath, skipped)
 	}
 	if records == nil {
 		records = []ReputationRecord{}
@@ -99,11 +105,11 @@ func (rs *ReputationStore) GetHistory(agentName string) ([]ReputationRecord, err
 type ReputationSummary struct {
 	AgentName     string  `json:"agent_name"`
 	Score         float64 `json:"score"`           // 综合声誉分 0.0~1.0
-	SuccessRate   float64 `json:"success_rate"`     // SLA 通过率
-	AvgTokens     int     `json:"avg_tokens"`       // 平均 token 消耗
-	AvgDurationMs int64   `json:"avg_duration_ms"`  // 平均执行时长
-	TotalRecords  int     `json:"total_records"`    // 总评估次数
-	RecentTrend   string  `json:"recent_trend"`     // "improving" | "declining" | "stable"
+	SuccessRate   float64 `json:"success_rate"`    // SLA 通过率
+	AvgTokens     int     `json:"avg_tokens"`      // 平均 token 消耗
+	AvgDurationMs int64   `json:"avg_duration_ms"` // 平均执行时长
+	TotalRecords  int     `json:"total_records"`   // 总评估次数
+	RecentTrend   string  `json:"recent_trend"`    // "improving" | "declining" | "stable"
 }
 
 // GetSummary computes a reputation summary for the given agent.
@@ -145,14 +151,16 @@ func (rs *ReputationStore) GetSummary(agentName string) (*ReputationSummary, err
 	avgTokens := totalTokens / total
 	avgDuration := totalDuration / int64(total)
 
-	// Token efficiency: 1.0 - (avgTokens / maxTokens), normalized to [0, 1]
-	tokenEfficiency := 1.0
-	if maxTokens > 0 && avgTokens != maxTokens {
-		tokenEfficiency = 1.0 - float64(avgTokens)/float64(maxTokens)
+	// How predictable the token usage is: 1.0 when every run costs the same,
+	// lower when single runs cost far more than the average. Different agents do
+	// different tasks, so the absolute number says nothing.
+	tokenSteadiness := 1.0
+	if maxTokens > 0 {
+		tokenSteadiness = float64(avgTokens) / float64(maxTokens)
 	}
 
-	// Score = 0.7 * SuccessRate + 0.3 * TokenEfficiency
-	score := 0.7*successRate + 0.3*tokenEfficiency
+	// Score = 0.7 * SuccessRate + 0.3 * TokenSteadiness
+	score := 0.7*successRate + 0.3*tokenSteadiness
 
 	// RecentTrend: compare last 5 records' pass rate vs overall
 	recentCount := min(5, total)
@@ -199,6 +207,9 @@ func (rs *ReputationStore) ListAgents() ([]string, error) {
 			continue
 		}
 		name := entry.Name()
+		if name == synergyMatrixFile {
+			continue // shares the directory, but is not an agent
+		}
 		if agentName, ok := strings.CutSuffix(name, ".json"); ok {
 			agents = append(agents, agentName)
 		}

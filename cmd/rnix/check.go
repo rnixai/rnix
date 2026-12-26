@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -296,21 +297,29 @@ func defaultDetectChromium() (string, error) {
 // chromiumCandidates returns plausible Chromium paths for the current OS.
 func chromiumCandidates() []string {
 	home, _ := os.UserHomeDir()
+	// playwright returns the browsers Playwright installed below cacheDir. Their
+	// directories carry a revision (chromium-1248), newest last.
+	playwright := func(cacheDir, binary string) []string {
+		if dir := os.Getenv("PLAYWRIGHT_BROWSERS_PATH"); dir != "" && dir != "0" {
+			cacheDir = dir
+		}
+		found, _ := filepath.Glob(filepath.Join(cacheDir, "chromium-*", binary))
+		slices.Reverse(found)
+		return found
+	}
 	switch runtime.GOOS {
 	case "linux":
-		return []string{
+		return append([]string{
 			"/usr/bin/chromium",
 			"/usr/bin/chromium-browser",
 			"/usr/bin/google-chrome",
 			"/usr/bin/google-chrome-stable",
-			filepath.Join(home, ".cache", "ms-playwright", "chromium-linux", "chrome-linux", "chrome"),
-		}
+		}, playwright(filepath.Join(home, ".cache", "ms-playwright"), "chrome-linux*/chrome")...)
 	case "darwin":
-		return []string{
+		return append([]string{
 			"/Applications/Chromium.app/Contents/MacOS/Chromium",
 			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-			filepath.Join(home, "Library", "Caches", "ms-playwright", "chromium-mac", "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
-		}
+		}, playwright(filepath.Join(home, "Library", "Caches", "ms-playwright"), "chrome-mac*/*.app/Contents/MacOS/*")...)
 	}
 	return nil
 }

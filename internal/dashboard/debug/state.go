@@ -96,6 +96,7 @@ type DebugState struct {
 	Events        []event.UnifiedEvent // merged debug timeline (steps + strace) · PR11 Step 4(a) cascade fix
 	StraceEvents  []event.UnifiedEvent // strace event ring buffer · PR11 Step 4(a) cascade fix
 	AttachedPID   types.PID
+	AttachedUUID  string // tells apart historical processes, which all have PID 0
 	AutoReloaded  bool
 	HistWatermark int64
 	ScrollTop     int

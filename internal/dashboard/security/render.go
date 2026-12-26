@@ -128,6 +128,49 @@ func FormatTimeAgo(timestampMs int64) string {
 	}
 }
 
+// AlertWindow returns the range [start, end) of alerts that fit in a pane of
+// innerH lines. An alert takes one line, or two when it has a detail. The window
+// starts at state.ScrollOffset and moves as far as needed to show the cursor.
+func AlertWindow(state SecurityState, innerH int) (start, end int) {
+	n := len(state.Alerts)
+	if n == 0 {
+		return 0, 0
+	}
+	lines := innerH - 5 // title, summary, daemon, blank, "ALERTS"
+	if state.ImmuneStatus != nil && len(state.ImmuneStatus.SuspendedPIDs) > 0 {
+		// Leave room for the suspended processes, but not all of it.
+		lines = max(lines-2-len(state.ImmuneStatus.SuspendedPIDs), lines/2)
+	}
+	fit := func(start int) int {
+		left := lines
+		if start > 0 {
+			left-- // "... N more above"
+		}
+		i := start
+		for ; i < n; i++ {
+			need := 1
+			if state.Alerts[i].Detail != "" {
+				need = 2
+			}
+			reserve := 0
+			if i < n-1 {
+				reserve = 1 // "... N more below"
+			}
+			if left < need+reserve && i > start {
+				break
+			}
+			left -= need
+		}
+		return i
+	}
+	cursor := max(0, min(state.Cursor, n-1))
+	start = max(0, min(state.ScrollOffset, cursor))
+	for end = fit(start); end <= cursor; end = fit(start) {
+		start++
+	}
+	return start, end
+}
+
 // Render renders the Security pane inner content (excluding outer border).
 //
 // Behaviour contract (preserved from cmd/rnix.renderSecurityPane · zero behavior
@@ -192,10 +235,7 @@ func Render(state SecurityState, ctx RenderContext, innerH int) string {
 	// AC-3: Alert list (with scroll offset)
 	if alertCount > 0 {
 		b.WriteString(" ALERTS\n")
-		// Calculate visible range based on scroll offset
-		visibleAlerts := max(innerH-6, 1)
-		startIdx := state.ScrollOffset
-		endIdx := min(startIdx+visibleAlerts, alertCount)
+		startIdx, endIdx := AlertWindow(state, innerH)
 		if startIdx > 0 {
 			fmt.Fprintf(&b, " ... %d more above\n", startIdx)
 		}
@@ -207,10 +247,10 @@ func Render(state SecurityState, ctx RenderContext, innerH int) string {
 			}
 			typeStyle := lipgloss.NewStyle().Foreground(AlertTypeColor(alert.Type))
 			ago := FormatTimeAgo(alert.TimestampMs)
-			line := fmt.Sprintf("%sPID:%-4d %-16s %s  (%.1fx)  %s",
+			line := fmt.Sprintf("%sPID:%-4d %s %s  (%.1fx)  %s",
 				cursor,
 				alert.PID,
-				alert.AgentTemplate,
+				ui.PadRight(alert.AgentTemplate, 16),
 				typeStyle.Render(alert.Type),
 				alert.Deviation,
 				ago,
@@ -219,7 +259,7 @@ func Render(state SecurityState, ctx RenderContext, innerH int) string {
 			b.WriteString("\n")
 			// Detail line
 			if alert.Detail != "" {
-				fmt.Fprintf(&b, "    %s\n", alert.Detail)
+				fmt.Fprintf(&b, "    %s\n", ui.SingleLine(alert.Detail))
 			}
 		}
 		if endIdx < alertCount {

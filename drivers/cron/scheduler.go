@@ -16,6 +16,11 @@ type CronExpr struct {
 	months     []int // 1-12
 	daysOfWeek []int // 0-6 (0=Sunday)
 	every      time.Duration // for @every syntax
+
+	// anyDayOfMonth and anyDayOfWeek record that the field starts with "*". When
+	// neither does, a day matches if either field does, as in every other cron.
+	anyDayOfMonth bool
+	anyDayOfWeek  bool
 }
 
 // ParseCron parses a cron expression string.
@@ -54,6 +59,8 @@ func ParseCron(expr string) (*CronExpr, error) {
 	if c.daysOfWeek, err = parseField(fields[4], 0, 6); err != nil {
 		return nil, fmt.Errorf("day-of-week: %w", err)
 	}
+	c.anyDayOfMonth = strings.HasPrefix(fields[2], "*")
+	c.anyDayOfWeek = strings.HasPrefix(fields[4], "*")
 
 	return c, nil
 }
@@ -170,7 +177,8 @@ func makeRange(min, max, step int) []int {
 	return result
 }
 
-// NextAfter returns the next time after t that matches this cron expression.
+// NextAfter returns the next time after t that matches this cron expression, or
+// the zero time if none does (February 30).
 func (c *CronExpr) NextAfter(t time.Time) time.Time {
 	if c.every > 0 {
 		return t.Add(c.every)
@@ -179,25 +187,38 @@ func (c *CronExpr) NextAfter(t time.Time) time.Time {
 	// Start from the next minute boundary
 	next := t.Truncate(time.Minute).Add(time.Minute)
 
-	// Search forward up to 366 days (covers all cron patterns)
-	limit := next.Add(366 * 24 * time.Hour)
+	// February 29 can be eight years away (1896 to 1904).
+	limit := next.AddDate(9, 0, 0)
 
 	for next.Before(limit) {
-		if c.matches(next) {
+		switch {
+		case !c.matchesDay(next):
+			y, m, d := next.Date()
+			day := time.Date(y, m, d+1, 0, 0, 0, 0, next.Location())
+			if !day.After(next) { // midnight skipped by a clock change
+				day = next.Add(time.Hour)
+			}
+			next = day
+		case !slices.Contains(c.hours, next.Hour()):
+			next = next.Add(time.Duration(60-next.Minute()) * time.Minute)
+		case !slices.Contains(c.minutes, next.Minute()):
+			next = next.Add(time.Minute)
+		default:
 			return next
 		}
-		next = next.Add(time.Minute)
 	}
-
-	// Should not happen for valid expressions
 	return time.Time{}
 }
 
-// matches reports whether t matches this cron expression.
-func (c *CronExpr) matches(t time.Time) bool {
-	return slices.Contains(c.minutes, t.Minute()) &&
-		slices.Contains(c.hours, t.Hour()) &&
-		slices.Contains(c.daysOfMonth, t.Day()) &&
-		slices.Contains(c.months, int(t.Month())) &&
-		slices.Contains(c.daysOfWeek, int(t.Weekday()))
+// matchesDay reports whether the date of t matches this cron expression.
+func (c *CronExpr) matchesDay(t time.Time) bool {
+	if !slices.Contains(c.months, int(t.Month())) {
+		return false
+	}
+	dom := slices.Contains(c.daysOfMonth, t.Day())
+	dow := slices.Contains(c.daysOfWeek, int(t.Weekday()))
+	if c.anyDayOfMonth || c.anyDayOfWeek {
+		return dom && dow
+	}
+	return dom || dow
 }

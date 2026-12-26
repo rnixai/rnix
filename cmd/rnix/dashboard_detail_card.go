@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -167,7 +166,11 @@ func renderDeadDetailCard(m *dashboardModel, proc *selectedProcRef, width, heigh
 			reason = proc.Result
 		}
 		reason = singleLine(reason)
-		line1 = fmt.Sprintf("  %s Failed (exit 1) │ %s │ %s", failmark, timeRange, reason)
+		exit := "exit ?" // records of old versions have no exit code
+		if proc.ExitCodeSet {
+			exit = fmt.Sprintf("exit %d", proc.ExitCode)
+		}
+		line1 = fmt.Sprintf("  %s Failed (%s) │ %s │ %s", failmark, exit, timeRange, reason)
 	}
 	line1 = fitLine(line1, width)
 
@@ -357,14 +360,19 @@ func formatTraceBudgetSteps(m *dashboardModel, d *ipc.GetProcDetailResponse) str
 		traceInfo, ctxPct, stepCount)
 }
 
+// livedDuration returns how long an exited process ran, without the time it spent
+// paused, or 0 if unknown.
+func livedDuration(d *ipc.GetProcDetailResponse) time.Duration {
+	if d.DeadAtMs <= 0 || d.CreatedAtMs <= 0 {
+		return 0
+	}
+	return max(time.Duration(d.DeadAtMs-d.CreatedAtMs-d.PausedTotalMs)*time.Millisecond, 0)
+}
+
 // formatLivedDuration returns a formatted duration string from procDetail timestamps.
 func formatLivedDuration(d *ipc.GetProcDetailResponse) string {
-	if d.DeadAtMs > 0 && d.CreatedAtMs > 0 {
-		durMs := d.DeadAtMs - d.CreatedAtMs
-		if durMs > 0 {
-			dur := time.Duration(durMs) * time.Millisecond
-			return "lived " + ui.FormatDuration(dur)
-		}
+	if dur := livedDuration(d); dur > 0 {
+		return "lived " + ui.FormatDuration(dur)
 	}
 	return "—"
 }
@@ -377,10 +385,8 @@ func formatDetailTimeRange(d *ipc.GetProcDetailResponse) string {
 	start := ui.FormatWallClock(time.UnixMilli(d.CreatedAtMs))
 	if d.DeadAtMs > 0 {
 		end := ui.FormatWallClock(time.UnixMilli(d.DeadAtMs))
-		durMs := d.DeadAtMs - d.CreatedAtMs
-		if durMs > 0 {
-			dur := ui.FormatDuration(time.Duration(durMs) * time.Millisecond)
-			return start + "→" + end + " " + dur
+		if dur := livedDuration(d); dur > 0 {
+			return start + "→" + end + " " + ui.FormatDuration(dur)
 		}
 		return start + "→" + end
 	}
@@ -435,12 +441,7 @@ func fitLinePreferHead(head, tail string, width int) string {
 // singleLine replaces control characters (newlines, tabs, …) with spaces so that
 // free text such as an intent cannot add lines to a fixed-height area.
 func singleLine(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, s)
+	return ui.SingleLine(s)
 }
 
 // safeRepeat calls strings.Repeat with n clamped to >= 0.

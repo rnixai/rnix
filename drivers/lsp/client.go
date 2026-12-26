@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/rnixai/rnix/internal/childenv"
 )
 
 // jsonRPCRequest is a JSON-RPC 2.0 request.
@@ -54,16 +58,20 @@ type Client struct {
 	writeMu     sync.Mutex // one message at a time; readLoop writes without mu
 	docs        workspace
 	cmd         *exec.Cmd
+	process     *os.Process // that of cmd; stays set after shutdown
 	stdin       io.WriteCloser
+	stdoutPipe  io.Closer
 	stdout      *bufio.Reader
 	initialized bool
+	broken      atomic.Bool // writing failed
 	nextID      atomic.Int64
 
 	// pending tracks in-flight requests
 	pendingMu sync.Mutex
 	pending   map[int64]chan *jsonRPCResponse
 
-	readDone chan struct{}
+	readDone chan struct{} // closed when the server's output has ended
+	exited   chan struct{} // closed when the server has been reaped
 }
 
 // NewClient creates a new LSP client.
@@ -105,6 +113,9 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 	// individual request contexts.
 	cmd := c.cmdStarter(context.Background(), c.command, c.args...)
 	cmd.Dir = c.workDir
+	if cmd.Env == nil {
+		cmd.Env = childenv.Environ()
+	}
 	// Taken before the server looks at the files, so no change is missed.
 	c.docs = newWorkspace(c.workDir)
 
@@ -122,12 +133,22 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 	}
 
 	c.cmd = cmd
+	c.process = cmd.Process
 	c.stdin = stdin
+	c.stdoutPipe = stdout
 	c.stdout = bufio.NewReader(stdout)
 	c.readDone = make(chan struct{})
+	c.exited = make(chan struct{})
 
 	// Start reader goroutine
 	go c.readLoop()
+	// A server that crashed must be reaped too, not only one that is shut down.
+	go func(readDone, exited chan struct{}) {
+		<-readDone
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		close(exited)
+	}(c.readDone, c.exited)
 
 	// Send initialize request
 	initParams := map[string]any{
@@ -156,7 +177,7 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 	}
 
 	// Send initialized notification
-	if err := c.notify("initialized", map[string]any{}); err != nil {
+	if err := c.notify(ctx, "initialized", map[string]any{}); err != nil {
 		_ = c.shutdown()
 		return fmt.Errorf("LSP initialized notification failed: %w", err)
 	}
@@ -168,13 +189,13 @@ func (c *Client) EnsureInitialized(ctx context.Context) error {
 // SyncFiles tells the server about every file change since the last call, and
 // opens target (an absolute path, or "") so the server answers from its current
 // content. Agents edit files behind the server's back.
-func (c *Client) SyncFiles(target string) error {
+func (c *Client) SyncFiles(ctx context.Context, target string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.initialized {
 		return fmt.Errorf("LSP client not initialized")
 	}
-	return c.docs.sync(target, c.notify)
+	return c.docs.sync(target, func(method string, params any) error { return c.notify(ctx, method, params) })
 }
 
 // Call sends a JSON-RPC request and waits for the response.
@@ -198,7 +219,7 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 		Params:  params,
 	}
 
-	if err := c.writeMessage(req); err != nil {
+	if err := c.writeMessage(ctx, req); err != nil {
 		c.mu.Unlock()
 		c.pendingMu.Lock()
 		delete(c.pending, id)
@@ -243,7 +264,7 @@ func (c *Client) callLocked(ctx context.Context, method string, params any) (jso
 		Params:  params,
 	}
 
-	if err := c.writeMessage(req); err != nil {
+	if err := c.writeMessage(ctx, req); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
@@ -268,7 +289,7 @@ func (c *Client) callLocked(ctx context.Context, method string, params any) (jso
 }
 
 // notify sends a JSON-RPC notification (no response expected).
-func (c *Client) notify(method string, params any) error {
+func (c *Client) notify(ctx context.Context, method string, params any) error {
 	msg := struct {
 		JSONRPC string `json:"jsonrpc"`
 		Method  string `json:"method"`
@@ -278,22 +299,44 @@ func (c *Client) notify(method string, params any) error {
 		Method:  method,
 		Params:  params,
 	}
-	return c.writeMessage(msg)
+	return c.writeMessage(ctx, msg)
 }
 
-// writeMessage encodes and sends an LSP message with Content-Length header.
-func (c *Client) writeMessage(msg any) error {
+// writeGrace is how long a canceled write may take to finish. A message written in
+// part makes the connection useless.
+const writeGrace = 250 * time.Millisecond
+
+// writeMessage encodes and sends an LSP message with Content-Length header. If
+// ctx ends and the server does not read the message, the server is killed.
+func (c *Client) writeMessage(ctx context.Context, msg any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("marshaling message: %w", err)
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	stdin, process := c.stdin, c.process
+	written := make(chan struct{})
+	defer close(written)
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-written:
+		case <-time.After(writeGrace):
+			_ = process.Kill()
+			_ = stdin.Close()
+		}
+	})
+	defer stop()
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
-	if _, err := io.WriteString(c.stdin, header); err != nil {
+	if _, err := io.WriteString(stdin, header); err != nil {
+		c.broken.Store(true)
 		return fmt.Errorf("writing header: %w", err)
 	}
-	if _, err := c.stdin.Write(data); err != nil {
+	if _, err := stdin.Write(data); err != nil {
+		c.broken.Store(true)
 		return fmt.Errorf("writing body: %w", err)
 	}
 	return nil
@@ -316,11 +359,14 @@ func (c *Client) readLoop() {
 		}
 		if err := json.Unmarshal(data, &req); err == nil && req.Method != "" {
 			if len(req.ID) > 0 && string(req.ID) != "null" {
-				_ = c.writeMessage(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      req.ID,
-					"error":   jsonRPCError{Code: -32601, Message: "method not supported: " + req.Method},
-				})
+				// Not here: while the server waits for us to read, it reads nothing.
+				go func() {
+					_ = c.writeMessage(context.Background(), map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"error":   jsonRPCError{Code: -32601, Message: "method not supported: " + req.Method},
+					})
+				}()
 			}
 			continue
 		}
@@ -378,6 +424,17 @@ func (c *Client) readMessage() ([]byte, error) {
 	return body, nil
 }
 
+// alive reports whether the server can still be asked. Only for a client whose
+// EnsureInitialized succeeded.
+func (c *Client) alive() bool {
+	select {
+	case <-c.readDone:
+		return false
+	default:
+		return !c.broken.Load()
+	}
+}
+
 // Close shuts down the LSP server.
 func (c *Client) Close() error {
 	c.mu.Lock()
@@ -395,7 +452,8 @@ func (c *Client) shutdown() error {
 	if c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 	}
-	_ = c.cmd.Wait()
+	_ = c.stdoutPipe.Close() // a child of the server may still hold the other end
+	<-c.exited
 	c.cmd = nil
 	c.initialized = false
 	return nil

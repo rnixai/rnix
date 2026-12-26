@@ -91,9 +91,9 @@ func TestATDD_56_1_INT002_CaptureHook_WritesRawJsonl(t *testing.T) {
 		t.Fatalf("raw.jsonl not created at %s: %v", rawPath, err)
 	}
 
-	records, err := ReadAllRaw(rawPath)
+	records, _, err := ReadAllRawWithErrors(rawPath)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(records) == 0 {
 		t.Fatalf("raw.jsonl empty — hook did not pull from RawCaptureProvider")
@@ -141,9 +141,9 @@ func TestATDD_56_1_INT004_CaptureHook_TruncatesOverMaxBytes(t *testing.T) {
 	_, proc, baseDir := newRawCaptureTestKernel(t, llm, cfg)
 
 	rawPath := filepath.Join(baseDir, "steps", proc.UUID, "raw.jsonl")
-	records, err := ReadAllRaw(rawPath)
+	records, _, err := ReadAllRawWithErrors(rawPath)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(records) != 1 {
 		t.Fatalf("len(records) = %d, want 1", len(records))
@@ -367,9 +367,9 @@ func TestATDD_56_1_INT008_AutoAttach_DefaultOnE2E(t *testing.T) {
 	if _, err := os.Stat(rawPath); err != nil {
 		t.Fatalf("raw.jsonl not created at %s — spawn auto-attach branch did not fire: %v", rawPath, err)
 	}
-	records, err := ReadAllRaw(rawPath)
+	records, _, err := ReadAllRawWithErrors(rawPath)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(records) == 0 {
 		t.Fatalf("raw.jsonl empty — auto-attach RawWriter not properly hooked to captureRawLLMCall")

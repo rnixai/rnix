@@ -484,3 +484,27 @@ features:
 		t.Errorf("ENV custom: unlisted flags should be true, got %s", flags.String())
 	}
 }
+
+// The environment variable needs no config.yaml.
+func TestResolveFeatures_EnvWithoutConfigFile(t *testing.T) {
+	t.Setenv("RNIX_FEATURE_PROFILE", "baseline")
+	flags, profile, warnings := ResolveFeatures(filepath.Join(t.TempDir(), "config.yaml"))
+	if profile != ProfileBaseline || flags != profilePresets[ProfileBaseline] || len(warnings) != 0 {
+		t.Errorf("profile = %s, flags = %+v, warnings = %v", profile, flags, warnings)
+	}
+}
+
+func TestResolveFeatures_EnvAppliesWithoutUsableFile(t *testing.T) {
+	t.Setenv("RNIX_FEATURE_PROFILE", "core")
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(broken, []byte("features: [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for path, warnings := range map[string]int{filepath.Join(dir, "none.yaml"): 0, broken: 1} {
+		flags, profile, w := ResolveFeatures(path)
+		if profile != ProfileCore || flags.Immune || len(w) != warnings {
+			t.Errorf("%s: profile = %s, flags = %v, warnings = %v", path, profile, flags, w)
+		}
+	}
+}

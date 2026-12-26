@@ -267,10 +267,12 @@ func tryReconnectAndPoll(progress *ui.ProgressReporter, interrupter *processInte
 
 func runApplyIncremental(client *ipc.Client, r *ui.Renderer, intentStr string, mode ui.OutputMode) error {
 	req := ipc.ApplyIncrementalIntentRequest{
-		IntentID: flagUpdateIntent,
-		Intent:   intentStr,
-		Model:    flagModel,
-		Provider: flagProvider,
+		IntentID:   flagUpdateIntent,
+		Intent:     intentStr,
+		Model:      flagModel,
+		Provider:   flagProvider,
+		ProjectDir: spawnDir(),
+		RnixEnv:    os.Getenv("RNIX_ENV"),
 	}
 
 	resp, err := client.ApplyIncrementalIntent(req)

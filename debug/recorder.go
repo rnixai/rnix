@@ -26,7 +26,7 @@ type Recorder struct {
 }
 
 // NewRecorder creates a new Recorder that writes events to baseDir/<pid>-<timestamp>/.
-func NewRecorder(baseDir string, pid types.PID, intent string) (*Recorder, error) {
+func NewRecorder(baseDir string, pid types.PID, uuid, intent string) (*Recorder, error) {
 	recordID := fmt.Sprintf("%d-%d", pid, time.Now().Unix())
 	dir := filepath.Join(baseDir, recordID)
 
@@ -43,6 +43,7 @@ func NewRecorder(baseDir string, pid types.PID, intent string) (*Recorder, error
 	metadata := RecordMetadata{
 		RecordID:  recordID,
 		PID:       pid,
+		UUID:      uuid,
 		Intent:    intent,
 		StartTime: time.Now(),
 		Status:    RecordStatusRecording,

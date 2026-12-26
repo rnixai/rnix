@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -155,6 +156,17 @@ type SpawnResult struct {
 	ExitCode int
 	Result   string
 	Tokens   int
+}
+
+// property returns the value of NAME.name in a script.
+func (r *SpawnResult) property(name string) (value string, ok bool) {
+	switch name {
+	case "result":
+		return r.Result, true
+	case "exitcode":
+		return strconv.Itoa(r.ExitCode), true
+	}
+	return "", false
 }
 
 // Statement is a single parsed line of a script.

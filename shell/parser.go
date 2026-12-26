@@ -171,10 +171,34 @@ func tokenize(input string) ([]string, error) {
 		} else {
 			start := i
 			for i < len(input) && input[i] != ' ' && input[i] != '\t' {
+				if quoteChar := input[i]; i > start && input[i-1] == '=' && (quoteChar == '"' || quoteChar == '\'') &&
+					isFlagName(input[start:i-1]) {
+					break
+				}
 				i++
 			}
-			tokens = append(tokens, input[start:i])
+			if i == len(input) || input[i] == ' ' || input[i] == '\t' {
+				tokens = append(tokens, input[start:i])
+				continue
+			}
+			// --flag="value with spaces"
+			flag, quoteChar := input[start:i], input[i]
+			end := strings.IndexByte(input[i+1:], quoteChar)
+			if end < 0 {
+				return nil, fmt.Errorf("unclosed %c quote", quoteChar)
+			}
+			value := input[i+1 : i+1+end]
+			i += end + 2
+			if i < len(input) && input[i] != ' ' && input[i] != '\t' {
+				return nil, fmt.Errorf("unexpected text after the quoted value of %s", strings.TrimSuffix(flag, "="))
+			}
+			tokens = append(tokens, flag+value)
 		}
 	}
 	return tokens, nil
+}
+
+// isFlagName reports whether s is a flag without its value, such as --agent.
+func isFlagName(s string) bool {
+	return len(s) > 2 && strings.HasPrefix(s, "--") && !strings.Contains(s, "=")
 }

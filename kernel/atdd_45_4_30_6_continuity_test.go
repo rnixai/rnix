@@ -307,15 +307,10 @@ func TestATDD_45_4_30_6_004_CheckIntervalIsConfigurableAndDefaults30s(t *testing
 	if err != nil {
 		t.Fatalf("Story 45.4 AC2.004: read cmd/rnix/main.go: %v", err)
 	}
-	text := string(body)
-
-	// Look for the production injection site: `NewHeartbeatMonitor(k, 30*time.Second)`
-	// (whitespace-tolerant — we accept any of "30 * time.Second" / "30*time.Second").
-	wantTokens := []string{"NewHeartbeatMonitor", "30 * time.Second"}
-	for _, tok := range wantTokens {
-		if !strings.Contains(text, tok) {
-			t.Errorf("Story 45.4 AC2.004: cmd/rnix/main.go missing token %q — default checkInterval 30s injection 退步 (30.6 AC#3)", tok)
-		}
+	// The production injection site, whatever its spacing.
+	const site = "NewHeartbeatMonitor(k,30*time.Second)"
+	if !strings.Contains(strings.ReplaceAll(string(body), " ", ""), site) {
+		t.Errorf("Story 45.4 AC2.004: cmd/rnix/main.go missing %q — default checkInterval 30s injection 退步 (30.6 AC#3)", site)
 	}
 }
 

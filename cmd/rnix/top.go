@@ -63,48 +63,6 @@ func topSummaryLine(procs []vfs.ProcInfo, uptime time.Duration) string {
 	return b.String()
 }
 
-// topDetailView renders the detail panel for a selected process,
-// showing Intent, Skills, Tokens, Elapsed, Context, Devices, and Children.
-func topDetailView(info vfs.ProcInfo, allProcs []vfs.ProcInfo) string {
-	var b strings.Builder
-	// Epic 42 fix: freeze elapsed at DeadAt for exited processes (see
-	// cmd/rnix/dashboard_title.go::elapsedDuration for rationale).
-	elapsed := elapsedDuration(info)
-
-	fmt.Fprintf(&b, "── Process Detail ── PID %d ──\n", info.PID)
-	fmt.Fprintf(&b, "  State:    %s\n", strings.ToLower(info.State.String()))
-	fmt.Fprintf(&b, "  Intent:   %s\n", info.Intent)
-	if len(info.Skills) > 0 {
-		fmt.Fprintf(&b, "  Skills:   %s\n", strings.Join(info.Skills, ", "))
-	} else {
-		fmt.Fprintf(&b, "  Skills:   —\n")
-	}
-	fmt.Fprintf(&b, "  Tokens:   %s\n", ui.FormatTokens(info.TokensUsed))
-	if info.ContextBudget > 0 && info.LastInputTokens > 0 {
-		pct := info.LastInputTokens * 100 / info.ContextBudget
-		fmt.Fprintf(&b, "  Context:  %s/%s (%d%%)\n",
-			ui.FormatTokens(info.LastInputTokens),
-			ui.FormatTokens(info.ContextBudget), pct)
-	}
-	fmt.Fprintf(&b, "  Elapsed:  %s\n", ui.FormatDuration(elapsed))
-	fmt.Fprintf(&b, "  Context:  CtxID=%d\n", info.CtxID)
-	if len(info.AllowedDevices) > 0 {
-		fmt.Fprintf(&b, "  Devices:  %s\n", strings.Join(info.AllowedDevices, ", "))
-	}
-	var childPIDs []string
-	for _, p := range allProcs {
-		if p.PPID == info.PID {
-			childPIDs = append(childPIDs, fmt.Sprintf("PID %d", p.PID))
-		}
-	}
-	if len(childPIDs) > 0 {
-		fmt.Fprintf(&b, "  Children: %s\n", strings.Join(childPIDs, ", "))
-	}
-	fmt.Fprintf(&b, "──────────────────────────────\n")
-	fmt.Fprintf(&b, "  [Esc: back | K: kill | q: quit]")
-	return b.String()
-}
-
 // --- bubbletea Model ---
 
 type tickMsg time.Time
@@ -113,7 +71,7 @@ type topModel struct {
 	processes          []vfs.ProcInfo
 	rows               []flatRow
 	cursor             int
-	detailPID          types.PID // 0 = list view
+	offset             int // index of the first visible row
 	launchDashboardPID types.PID // Story 27-5: set by Enter to launch dashboard
 	client             *ipc.Client
 	width              int
@@ -122,6 +80,30 @@ type topModel struct {
 	connected          bool
 	err                error
 	statusMsg          string
+	statusUntil        time.Time // when statusMsg disappears
+}
+
+// topStatusTime is how long the result of an action stays on screen.
+const topStatusTime = 4 * time.Second
+
+// visibleRows returns how many process rows fit on the screen, between the four
+// header lines and the footer. An unknown height means no limit.
+func (m topModel) visibleRows() int {
+	if m.height <= 0 {
+		return len(m.rows)
+	}
+	n := m.height - 6
+	if m.statusMsg != "" {
+		n--
+	}
+	return max(n, 1)
+}
+
+// scrollToCursor moves the visible part of the list so that it contains the cursor.
+func (m *topModel) scrollToCursor() {
+	n := m.visibleRows()
+	m.offset = min(m.offset, m.cursor, max(len(m.rows)-n, 0))
+	m.offset = max(m.offset, m.cursor-n+1, 0)
 }
 
 func newTopModel(client *ipc.Client) topModel {
@@ -143,27 +125,31 @@ func tickCmd() tea.Cmd {
 }
 
 func (m topModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case tickMsg:
-		return m.handleTick()
+		cmd = m.handleTick()
 
 	case tea.KeyPressMsg:
-		return m.handleKey(msg)
+		cmd = m.handleKey(msg)
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		return m, nil
 	}
-	return m, nil
+	m.scrollToCursor()
+	return m, cmd
 }
 
-func (m topModel) handleTick() (tea.Model, tea.Cmd) {
+func (m *topModel) handleTick() tea.Cmd {
+	if time.Now().After(m.statusUntil) {
+		m.statusMsg = ""
+	}
 	if m.client == nil {
 		client, err := ipc.Dial(ipc.SocketPath())
 		if err != nil {
 			m.connected = false
-			return m, tickCmd()
+			return tickCmd()
 		}
 		m.client = client
 		m.connected = true
@@ -175,12 +161,11 @@ func (m topModel) handleTick() (tea.Model, tea.Cmd) {
 		m.client = nil
 		m.connected = false
 		m.err = err
-		return m, tickCmd()
+		return tickCmd()
 	}
 
 	m.err = nil
 	m.connected = true
-	m.statusMsg = ""
 	m.processes = procs
 	roots := buildTree(procs)
 	m.rows = flattenTree(roots)
@@ -189,31 +174,15 @@ func (m topModel) handleTick() (tea.Model, tea.Cmd) {
 		m.cursor = max(0, len(m.rows)-1)
 	}
 
-	return m, tickCmd()
+	return tickCmd()
 }
 
-func (m topModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m *topModel) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
 
 	switch key {
 	case "q", "ctrl+c":
-		return m, tea.Quit
-
-	case "esc":
-		if m.detailPID != 0 {
-			m.detailPID = 0
-		}
-		return m, nil
-	}
-
-	if m.detailPID != 0 {
-		if key == "K" {
-			m.killSelected(m.detailPID)
-		}
-		return m, nil
-	}
-
-	switch key {
+		return tea.Quit
 	case "up", "k":
 		if m.cursor > 0 {
 			m.cursor--
@@ -225,21 +194,21 @@ func (m topModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if m.cursor < len(m.rows) {
 			m.launchDashboardPID = m.rows[m.cursor].Proc.PID
-			return m, tea.Quit
+			return tea.Quit
 		}
 	case "K":
 		if m.cursor < len(m.rows) {
 			m.killSelected(m.rows[m.cursor].Proc.PID)
 		}
 	}
-
-	return m, nil
+	return nil
 }
 
 func (m *topModel) killSelected(pid types.PID) {
 	if m.client == nil || pid == 0 {
 		return
 	}
+	m.statusUntil = time.Now().Add(topStatusTime)
 	if err := m.client.Kill(pid, types.SIGTERM, types.KillOriginTop); err != nil {
 		m.statusMsg = fmt.Sprintf("✗ kill PID %d: %v", pid, err)
 	} else {
@@ -258,19 +227,6 @@ func (m topModel) View() tea.View {
 	b.WriteString(summary)
 	b.WriteString("\n")
 
-	if m.detailPID != 0 {
-		for _, r := range m.rows {
-			if r.Proc.PID == m.detailPID {
-				b.WriteString("\n")
-				b.WriteString(topDetailView(r.Proc, m.processes))
-				b.WriteString("\n")
-				v := tea.NewView(b.String())
-				v.AltScreen = true
-				return v
-			}
-		}
-	}
-
 	b.WriteString("\n")
 	header := fmt.Sprintf("  %-5s %-5s %-9s %-15s %12s %8s", "PID", "PPID", "STATE", "AGENT", "TOKENS", "ELAPSED")
 	b.WriteString(header)
@@ -278,9 +234,11 @@ func (m topModel) View() tea.View {
 	b.WriteString("  " + strings.Repeat("─", 62))
 	b.WriteString("\n")
 
-	for i, row := range m.rows {
+	first := min(m.offset, len(m.rows))
+	rows := m.rows[first:min(first+m.visibleRows(), len(m.rows))]
+	for i, row := range rows {
 		cursor := "  "
-		if i == m.cursor {
+		if first+i == m.cursor {
 			cursor = "▸ "
 		}
 
@@ -315,12 +273,7 @@ func (m topModel) View() tea.View {
 		b.WriteString("\n")
 	}
 
-	statusLines := 0
-	if m.statusMsg != "" {
-		statusLines = 1
-	}
-	usable := m.height - 4 - len(m.rows) - statusLines
-	for i := 0; i < usable-2; i++ {
+	for range m.visibleRows() - len(rows) {
 		b.WriteString("\n")
 	}
 	if m.statusMsg != "" {
@@ -329,6 +282,9 @@ func (m topModel) View() tea.View {
 		b.WriteString("\n")
 	}
 	b.WriteString("  [Enter: dashboard | K: kill | q: quit | ↑↓/jk: navigate]")
+	if len(rows) < len(m.rows) {
+		fmt.Fprintf(&b, " %d-%d of %d", first+1, first+len(rows), len(m.rows))
+	}
 	b.WriteString("\n")
 
 	v := tea.NewView(b.String())
@@ -340,8 +296,8 @@ func (m topModel) View() tea.View {
 func runTop(_ *cobra.Command, _ []string) error {
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		fmt.Fprintln(rootCmd.ErrOrStderr(), "✗ No rnix daemon running. Start an agent first with: rnix -i \"intent\"")
-		return nil
+		return fail(rootCmd.ErrOrStderr(), "top", "no rnix daemon running", "nothing to show",
+			"start an agent first with: rnix -i \"intent\"")
 	}
 
 	model := newTopModel(client)

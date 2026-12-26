@@ -15,18 +15,12 @@ func RenderError(r *Renderer, device string, reason string, impact string, sugge
 	}
 
 	var prefix string
-	if r.Profile.ColorLevel > 0 {
+	if r.Profile.IsUnicode {
 		prefix = ErrorStyle.Render("✗")
-	} else if r.Profile.IsUnicode {
-		prefix = "✗"
 	} else {
-		prefix = "[ERR]"
+		prefix = ErrorStyle.Render("[ERR]")
 	}
-
-	arrow := "→"
-	if !r.Profile.IsUnicode {
-		arrow = "->"
-	}
+	arrow := r.Sym("→")
 
 	fmt.Fprintf(r.Writer, "%s %s: %s\n", prefix, device, reason)
 	fmt.Fprintf(r.Writer, "  %s %s\n", MutedStyle.Render(arrow), impact)

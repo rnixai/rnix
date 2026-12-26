@@ -170,6 +170,9 @@ type ProcInfo struct {
 	// ReasoningEffort is the reasoning-effort/level snapshotted from the LLM
 	// driver at spawn (Story 55.2); "" = unset / driver has no effort concept.
 	ReasoningEffort string
+	// DriverType is the type of the LLM driver the process ran on (e.g.
+	// "claude-cli"); "" when it never opened one or in older records.
+	DriverType string
 	// PrimaryDevice is the LLM VFS device path (e.g. "/dev/llm/claude") this
 	// process was wired to at spawn / resume time. Persisted to proc-info.json so
 	// daemon-restart placeholder revival (kernel/load_suspended.go) can route

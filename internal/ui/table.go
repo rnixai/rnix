@@ -188,8 +188,7 @@ func RenderProcessTable(r *Renderer, procs []vfs.ProcInfo, verbose, showUUID boo
 		row.WriteString(stateStr)
 		if showSkill {
 			row.WriteString(gap)
-			skillStr := FormatSkills(proc.Skills, colWidthSkill, dash)
-			fmt.Fprintf(&row, "%-*s", colWidthSkill, skillStr)
+			row.WriteString(PadRight(FormatSkills(proc.Skills, colWidthSkill, dash), colWidthSkill))
 		}
 		if showMetrics {
 			row.WriteString(gap)
@@ -228,13 +227,7 @@ func RenderProcessTable(r *Renderer, procs []vfs.ProcInfo, verbose, showUUID boo
 			}
 			fmt.Fprintf(&row, "%-*s", colWidthActive, activeStr)
 			row.WriteString(gap)
-			var elapsed time.Duration
-			if proc.State == types.StateDead && !proc.DeadAt.IsZero() {
-				elapsed = proc.DeadAt.Sub(proc.CreatedAt)
-			} else {
-				elapsed = time.Since(proc.CreatedAt)
-			}
-			fmt.Fprintf(&row, "%*s", colWidthElapsed, FormatDuration(elapsed))
+			fmt.Fprintf(&row, "%*s", colWidthElapsed, FormatDuration(ProcElapsed(proc, nowFunc())))
 		}
 		if showIntent {
 			row.WriteString(gap)
@@ -245,21 +238,18 @@ func RenderProcessTable(r *Renderer, procs []vfs.ProcInfo, verbose, showUUID boo
 				// CJK reasons keep column alignment.
 				exitStr := dash
 				if proc.ExitReason != "" {
-					exitStr = runewidth.Truncate(proc.ExitReason, colWidthExit, "…")
+					tail := "…"
 					if !r.Profile.IsUnicode {
-						exitStr = runewidth.Truncate(proc.ExitReason, colWidthExit, "...")
+						tail = "..."
 					}
+					exitStr = TruncateWidth(SingleLine(proc.ExitReason), colWidthExit, tail)
 				}
-				if pad := colWidthExit - runeLen(exitStr); pad > 0 {
-					exitStr += strings.Repeat(" ", pad)
-				}
-				row.WriteString(exitStr)
+				row.WriteString(PadRight(exitStr, colWidthExit))
 				row.WriteString(gap)
 			}
-			intentWidth := max(w-len(StripAnsi(row.String())), 0)
-			intent := proc.Intent
-			if !verbose && intentWidth > 3 && len(intent) > intentWidth {
-				intent = intent[:intentWidth-3] + "..."
+			intent := SingleLine(proc.Intent)
+			if intentWidth := w - DisplayWidth(StripAnsi(row.String())); !verbose && intentWidth > 3 {
+				intent = TruncateWidth(intent, intentWidth, "...")
 			}
 			row.WriteString(intent)
 		}
@@ -311,16 +301,13 @@ func renderState(r *Renderer, state types.ProcessState, width int) string {
 	return styled
 }
 
-// FormatSkills formats a skill list for display, truncating if needed.
+// FormatSkills formats a skill list for display, truncating it to maxWidth
+// terminal columns if needed.
 func FormatSkills(skills []string, maxWidth int, dash string) string {
 	if len(skills) == 0 {
 		return dash
 	}
-	joined := strings.Join(skills, ",")
-	if len(joined) > maxWidth {
-		return joined[:maxWidth-3] + "..."
-	}
-	return joined
+	return TruncateWidth(SingleLine(strings.Join(skills, ",")), maxWidth, "...")
 }
 
 // FormatDuration formats a duration for human-readable display.

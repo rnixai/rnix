@@ -493,7 +493,7 @@ func stderrTail(s string, max int) string {
 // stderr buffer and ProcessState are final.
 func cliFailureDetail(stderr string, exitCode int) string {
 	detail := fmt.Sprintf(" (exit %d)", exitCode)
-	if tail := stderrTail(stderr, stderrTailMax); tail != "" {
+	if tail := stderrTail(cliErrorText(stderr), stderrTailMax); tail != "" {
 		detail += ": " + tail
 	}
 	return detail
@@ -510,7 +510,7 @@ func streamIncompleteDiag(c *vfs.RawCapture) string {
 		return ""
 	}
 	stderr, _ := c.Response["stderr"].(string)
-	tail := stderrTail(stderr, stderrTailMax)
+	tail := stderrTail(cliErrorText(stderr), stderrTailMax)
 	if tail == "" {
 		return ""
 	}

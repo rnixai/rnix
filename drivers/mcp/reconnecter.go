@@ -58,6 +58,17 @@ func (p ReconnectPolicy) backoffFor(attempt int) time.Duration {
 	return p.Backoff[len(p.Backoff)-1]
 }
 
+// isClosing reports whether Close was called. A server must not be started after
+// that: nothing would stop it.
+func (t *StdioTransport) isClosing() bool {
+	select {
+	case <-t.closing:
+		return true
+	default:
+		return false
+	}
+}
+
 // reconnect drives a full backoff reconnect cycle, acquiring t.mu itself. This
 // is the entry point ATDD drives directly (and the public-ish surface). The
 // inline L2 trigger path calls reconnectLocked (it already holds t.mu).
@@ -91,12 +102,17 @@ func (t *StdioTransport) reconnectLocked(ctx context.Context) error {
 
 	var lastErr error
 	for attempt := 0; attempt < policy.MaxRetries; attempt++ {
+		if t.isClosing() {
+			break
+		}
 		// Backoff BEFORE the attempt (1s → 2s → 4s). Release t.mu while sleeping.
 		if d := policy.backoffFor(attempt); d > 0 {
 			t.mu.Unlock()
 			timer := time.NewTimer(d)
 			select {
 			case <-timer.C:
+			case <-t.closing:
+				timer.Stop()
 			case <-ctx.Done():
 				timer.Stop()
 				t.mu.Lock()
@@ -104,6 +120,9 @@ func (t *StdioTransport) reconnectLocked(ctx context.Context) error {
 				return fmt.Errorf("reconnect aborted: %w", ctx.Err())
 			}
 			t.mu.Lock()
+			if t.isClosing() {
+				break
+			}
 		}
 
 		// Tear down whatever is left of the previous attempt, then re-exec.
@@ -132,6 +151,10 @@ func (t *StdioTransport) reconnectLocked(ctx context.Context) error {
 		return nil
 	}
 
+	if t.isClosing() {
+		t.status.Store(int32(vfs.MCPStatusDisconnected))
+		return errTransportClosed
+	}
 	t.status.Store(int32(vfs.MCPStatusBackoffExhausted))
 	if lastErr == nil {
 		lastErr = fmt.Errorf("reconnect exhausted after %d attempts", policy.MaxRetries)

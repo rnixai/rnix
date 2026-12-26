@@ -238,6 +238,7 @@ func TestRender_ScrollOffsetIndicators(t *testing.T) {
 		},
 		Alerts:       alerts,
 		ScrollOffset: 5, // skip first 5
+		Cursor:       5,
 	}
 	got := Render(state, RenderContext{}, 12) // visible alerts ~6
 	if !strings.Contains(got, "more above") {

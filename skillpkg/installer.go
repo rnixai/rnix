@@ -106,6 +106,9 @@ func (inst *Installer) Install(name string, opts InstallOpts) (*InstallResult, e
 	if len(inst.scopes) == 0 {
 		return nil, errNoScopes
 	}
+	if err := checkName(name); err != nil {
+		return nil, err
+	}
 	writeReg, err := inst.resolveWriteScope()
 	if err != nil {
 		return nil, err
@@ -375,12 +378,16 @@ func (e *AlreadyInstalledError) Error() string {
 }
 
 // Update checks for a newer version of an installed skill and updates it
-// in-place at its current scope. Story 47.2 AC5: never silently migrates a
+// in-place at its current scope. An older version in the registry is reported
+// (Updated false, NewVersion the registry's) but only installed with Force. Story 47.2 AC5: never silently migrates a
 // skill across scopes — when foo lives in user/native and writeScope is
 // project/native, Update writes back to user/native.
 func (inst *Installer) Update(name string, opts UpdateOpts) (*UpdateResult, error) {
 	if len(inst.scopes) == 0 {
 		return nil, errNoScopes
+	}
+	if err := checkName(name); err != nil {
+		return nil, err
 	}
 	existing, originPath, err := inst.findExistingEntry(name)
 	if err != nil {
@@ -402,7 +409,8 @@ func (inst *Installer) Update(name string, opts UpdateOpts) (*UpdateResult, erro
 	}
 	originDir := filepath.Join(originScope.Path, name)
 
-	if existing.Version == ver.Version && !opts.Force {
+	// A registry that went back to an older version does not downgrade the skill.
+	if !opts.Force && (existing.Version == ver.Version || olderVersion(ver.Version, existing.Version)) {
 		return &UpdateResult{
 			Name:       name,
 			OldVersion: existing.Version,
@@ -541,14 +549,14 @@ func (inst *Installer) ListAll() ([]ListEntry, LoadDiagnostics, error) {
 	for idx, sp := range inst.scopes {
 		dirEntries, err := os.ReadDir(sp.Path)
 		if err != nil {
-			if os.IsNotExist(err) || os.IsPermission(err) {
-				// Silent skip per AC2 (47.1 degradation philosophy).
-				continue
+			// One unusable directory must not hide the skills of the others.
+			if !os.IsNotExist(err) {
+				diag.Skipped = append(diag.Skipped, SkipEntry{Path: sp.Path, Reason: "cannot read directory: " + err.Error()})
 			}
-			return nil, diag, fmt.Errorf("read skills directory %q: %w", sp.Path, err)
+			continue
 		}
 		for _, d := range dirEntries {
-			if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			if !skills.IsSkillDir(sp.Path, d) {
 				continue
 			}
 			register(idx, d.Name())

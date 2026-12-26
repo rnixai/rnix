@@ -70,6 +70,7 @@ type SpawnRequest struct {
 	PipelineIndex    int      `json:"pipeline_index"`
 	PipelineTotal    int      `json:"pipeline_total"`
 	Tools            []string `json:"tools,omitempty"`
+	Skills           []string `json:"skills,omitempty"`
 }
 
 type SpawnResponse struct {
@@ -178,6 +179,12 @@ type ListEventsRequest struct {
 	// fails if the two field sets diverge.
 	Offset int `json:"offset,omitempty"`
 	Limit  int `json:"limit,omitempty"`
+	// Incremental reads the log from byte SinceOffset (a NextOffset of an earlier
+	// response) and reports where the next read starts. Offset/Limit are ignored.
+	Incremental bool  `json:"incremental,omitempty"`
+	SinceOffset int64 `json:"since_offset,omitempty"`
+	// Syscalls limits an incremental read to these syscalls (empty = all).
+	Syscalls []string `json:"syscalls,omitempty"`
 }
 
 type ListEventsResponse struct {
@@ -189,6 +196,8 @@ type ListEventsResponse struct {
 	// Total is the full-file record count before pagination slicing (Story 72.2
 	// AC1). 🔴 Mirror of ipc.ListEventsResponse.Total.
 	Total int `json:"total,omitempty"`
+	// NextOffset is the SinceOffset of the next incremental read; 0 otherwise.
+	NextOffset int64 `json:"next_offset,omitempty"`
 }
 
 type SyscallEventWire struct {

@@ -231,10 +231,10 @@ func (m dashboardModel) toggleAllDiffFolds() dashboardModel {
 	if base == nil || m.inspector.Detail == nil {
 		return m
 	}
-	lines := computeLineDiff(
-		strings.Split(m.buildFullLensContent(m.inspector.Lens, base, nil), "\n"),
-		strings.Split(m.buildFullLensContent(m.inspector.Lens, m.inspector.Detail, m.inspector.PrevDetail), "\n"),
-	)
+	lines, ok := m.diffLensLines(m.inspector.Lens, base, m.inspector.Detail)
+	if !ok {
+		return m
+	}
 	// Walk lines finding fold starts (runs of >= diffFoldThreshold equal lines)
 	// and toggle each one.
 	anyFolded := false
@@ -306,6 +306,17 @@ func (m dashboardModel) ensureDiffBaseDetailCmd() tea.Cmd {
 	return fetchInspectorDetailCmd(m.inspector.PID, m.inspector.UUID, m.inspector.DiffBase)
 }
 
+// diffLensLines compares the full lens content of two steps. ok is false when it
+// is too long to compare.
+func (m dashboardModel) diffLensLines(lens inspectorLens, base, current *ipc.GetStepDetailResponse) (lines []diffLine, ok bool) {
+	baseLines := strings.Split(m.buildFullLensContent(lens, base, nil), "\n")
+	curLines := strings.Split(m.buildFullLensContent(lens, current, nil), "\n")
+	if len(baseLines) > diffMaxLines || len(curLines) > diffMaxLines {
+		return nil, false
+	}
+	return computeLineDiff(baseLines, curLines), true
+}
+
 // buildDiffLensContent produces the diff rendering of the current lens by
 // diffing the base and current lens contents line-by-line. Falls back to the
 // non-diff build if either side is nil.
@@ -313,13 +324,11 @@ func (m dashboardModel) buildDiffLensContent(lens inspectorLens, base, current *
 	if base == nil || current == nil {
 		return m.buildLensContent(lens, current, nil)
 	}
-	baseLines := strings.Split(m.buildFullLensContent(lens, base, nil), "\n")
-	curLines := strings.Split(m.buildFullLensContent(lens, current, nil), "\n")
-	if len(baseLines) > diffMaxLines || len(curLines) > diffMaxLines {
+	lines, ok := m.diffLensLines(lens, base, current)
+	if !ok {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).
 			Render(fmt.Sprintf("  content too large to diff (>%d lines) — exit diff to view", diffMaxLines))
 	}
-	lines := computeLineDiff(baseLines, curLines)
 	return renderDiff(lines, m.inspector.DiffUnfolded, ui.IsASCIIMode())
 }
 

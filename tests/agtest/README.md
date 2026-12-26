@@ -19,7 +19,7 @@ tests/agtest/
 
 - Case files live directly under `tier1/`; response scripts live under
   `tier1/scripts/`. This separation is **structural, not stylistic**:
-  `agtest.ParseDir` scans `*.yaml` non-recursively, so a script sitting beside a
+  `agtest.ParseDir` scans `*.yaml` / `*.yml` non-recursively, so a script sitting beside a
   case would be mis-parsed as a case. The `scripts/` subdirectory is immune.
 - Naming: `NN-slug.yaml` ↔ `scripts/NN-slug.responses.yaml`, `NN` a two-digit
   ordinal (keeps `ParseDir`'s lexical read order stable).

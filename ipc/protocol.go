@@ -46,7 +46,6 @@ const (
 	MethodRecordStop             Method = "record_stop"
 	MethodRecordList             Method = "record_list"
 	MethodReplayLoad             Method = "replay_load"
-	MethodForkContinue           Method = "fork_continue"
 	MethodCtxProfile             Method = "ctx_profile"
 	MethodCtxGrowth              Method = "ctx_growth"
 	MethodApplyIntent            Method = "apply_intent"
@@ -197,6 +196,9 @@ type SpawnRequest struct {
 	SystemPrompt    string    `json:"system_prompt,omitempty"` // put before the agent's instructions; compose passes upstream results here
 	ComposeDeps     []string  `json:"compose_deps,omitempty"`
 	Tools           []string  `json:"tools,omitempty"` // the only tools the process may use; empty = no limit
+	// Skills are loaded in addition to those of the agent. They add instructions
+	// and do not change which tools the process may use.
+	Skills          []string  `json:"skills,omitempty"`
 	PipelineIndex   int       `json:"pipeline_index"`
 	PipelineTotal   int       `json:"pipeline_total"`
 }
@@ -788,6 +790,8 @@ const (
 	StreamComplete     = wire.StreamComplete
 	StreamError        = wire.StreamError
 	StreamSyscallEvent = wire.StreamSyscallEvent
+	// StreamRawCapture carries one vfs.RawCapture (GetRawCaptureRequest.Stream).
+	StreamRawCapture StreamEventType = "raw_capture"
 	StreamEOF          = wire.StreamEOF
 )
 
@@ -958,6 +962,8 @@ type ExecScriptRequest struct {
 	Env        map[string]string `json:"env,omitempty"`
 	ScriptDir  string            `json:"script_dir,omitempty"`
 	ProjectDir string            `json:"project_dir,omitempty"`
+	// RnixEnv selects the project's .env file set, as in SpawnRequest.
+	RnixEnv string `json:"rnix_env,omitempty"`
 }
 
 // ExecScriptResponse is the final result of a script execution (sent as StreamComplete payload).
@@ -1026,33 +1032,6 @@ type ReplayLoadResponse struct {
 	Status      string    `json:"status"`        // Required. One of "completed", "stopped".
 }
 
-// --- Fork Continue ---
-
-// ForkContinueMessage represents a single message in a fork-continue request.
-type ForkContinueMessage struct {
-	Role       string `json:"role"`                   // Required. One of "user", "assistant", "system", "tool".
-	Content    string `json:"content"`                // Required. Message text content.
-	ToolCallID string `json:"tool_call_id,omitempty"` // Optional. Tool call ID for role="tool" messages.
-}
-
-// ForkMessageWire is an alias for ForkContinueMessage for backward compatibility.
-type ForkMessageWire = ForkContinueMessage
-
-// ForkContinueRequest is the payload for MethodForkContinue.
-type ForkContinueRequest struct {
-	Intent       string                `json:"intent"`        // Required. Intent for the new forked process.
-	SystemPrompt string                `json:"system_prompt"` // Required. System prompt to set on the new context.
-	Messages     []ForkContinueMessage `json:"messages"`      // Required. Message history to replay into the new context.
-	OriginalPID  uint64                `json:"original_pid"`  // Required. PID of the original recorded process (used as PPID).
-}
-
-// ForkContinueResponse is the response for MethodForkContinue.
-type ForkContinueResponse struct {
-	PID       types.PID `json:"pid"`        // Required. PID of the newly created forked process.
-	PPID      types.PID `json:"ppid"`       // Required. Parent PID (OriginalPID if valid, 0 otherwise).
-	PPIDValid bool      `json:"ppid_valid"` // Required. True if OriginalPID process still exists in the process table.
-}
-
 // --- Ctx Profile ---
 
 // CtxProfileRequest is the payload for MethodCtxProfile.
@@ -1113,6 +1092,9 @@ type ApplyIncrementalIntentRequest struct {
 	Intent   string `json:"intent"`
 	Model    string `json:"model,omitempty"`
 	Provider string `json:"provider,omitempty"`
+	// ProjectDir and RnixEnv select project-level providers and API keys.
+	ProjectDir string `json:"project_dir,omitempty"`
+	RnixEnv    string `json:"rnix_env,omitempty"`
 }
 
 // ApplyIncrementalIntentResponse is the response for MethodApplyIncrementalIntent.
@@ -1209,7 +1191,7 @@ type ProviderStatusResponse struct {
 type ProviderStatusWire struct {
 	Name   string `json:"name"`
 	Driver string `json:"driver"`
-	Health string `json:"health"`           // "healthy", "unhealthy", "unchecked"
+	Health string `json:"health"`           // "healthy", "unhealthy", "unchecked", "unconfigured"
 	Source string `json:"source,omitempty"` // "global", "project"
 }
 
@@ -1456,6 +1438,12 @@ type ListEventsRequest struct {
 	UUID   string    `json:"uuid,omitempty"`
 	Offset int       `json:"offset,omitempty"`
 	Limit  int       `json:"limit,omitempty"`
+	// Incremental reads the log from byte SinceOffset (a NextOffset of an earlier
+	// response) and reports where the next read starts. Offset/Limit are ignored.
+	Incremental bool  `json:"incremental,omitempty"`
+	SinceOffset int64 `json:"since_offset,omitempty"`
+	// Syscalls limits an incremental read to these syscalls (empty = all).
+	Syscalls []string `json:"syscalls,omitempty"`
 }
 
 // ListEventsResponse is the response for MethodListEvents.
@@ -1467,6 +1455,8 @@ type ListEventsResponse struct {
 	// Total is the full-file record count before pagination slicing (Story 72.2
 	// AC1). omitempty keeps wire identical when pagination is not used.
 	Total int `json:"total,omitempty"`
+	// NextOffset is the SinceOffset of the next incremental read; 0 otherwise.
+	NextOffset int64 `json:"next_offset,omitempty"`
 }
 
 // --- GetRawCapture (Story 56.4 · CAP-3 单一数据后端) ---
@@ -1483,6 +1473,10 @@ type GetRawCaptureRequest struct {
 	Step   int       `json:"step,omitempty"`
 	Offset int       `json:"offset,omitempty"`
 	Limit  int       `json:"limit,omitempty"`
+	// Stream asks for one StreamRawCapture event per record, then a StreamEOF
+	// with the ParseErrors. Offset and Limit do not apply. A single step is still
+	// answered directly.
+	Stream bool `json:"stream,omitempty"`
 }
 
 // GetRawCaptureResponse is the response for MethodGetRawCapture. 直接复用

@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// synergyMatrixFile is the matrix's file name inside the reputation directory.
+const synergyMatrixFile = "synergy-matrix.json"
+
 // SynergyComboKey represents a deterministic identifier for a set of skills.
 // Skills are sorted alphabetically and joined with commas.
 type SynergyComboKey string
@@ -48,7 +51,7 @@ type SynergyMatrix struct {
 // NewSynergyMatrix creates a new SynergyMatrix using the given reputation directory.
 func NewSynergyMatrix(reputationDir string) *SynergyMatrix {
 	return &SynergyMatrix{
-		filePath: filepath.Join(reputationDir, "synergy-matrix.json"),
+		filePath: filepath.Join(reputationDir, synergyMatrixFile),
 	}
 }
 

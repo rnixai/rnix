@@ -3,10 +3,11 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 
-	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
+	"github.com/rnixai/rnix/vfs"
 	"github.com/spf13/cobra"
 )
 
@@ -35,19 +36,10 @@ func init() {
 }
 
 func runResume(cmd *cobra.Command, args []string) error {
-	mode := resolveOutputMode()
-	renderer := ui.NewRenderer(os.Stdout, mode)
-	ui.InitStyles(renderer.Profile)
-
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		ui.RenderError(renderer,
-			"resume",
-			"no active daemon",
-			"resume failed: no active daemon",
-			"rnix daemon status  to check daemon")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, "resume", "no active daemon",
+			"resume failed: no active daemon", "rnix daemon start  to start it")
 	}
 	defer client.Close()
 
@@ -55,45 +47,25 @@ func runResume(cmd *cobra.Command, args []string) error {
 
 	// Determine if argument is PID (all digits) or UUID
 	var uuid string
-	if _, parseErr := strconv.ParseUint(arg, 10, 64); parseErr == nil {
+	if pid, parseErr := strconv.ParseUint(arg, 10, 64); parseErr == nil {
 		// Argument looks like a PID — resolve to UUID
-		pid, _ := strconv.ParseUint(arg, 10, 64)
 		if pid == 0 {
-			ui.RenderError(renderer,
-				"PID 0",
-				"reserved for init",
+			return fail(os.Stdout, "PID 0", "reserved for init",
 				"resume PID 0 failed: PID 0 is reserved for init and cannot be resumed",
 				"rnix ps  to see active processes")
-			exitCode = 1
-			return nil
 		}
 		procs, listErr := client.ListAllProcs()
 		if listErr != nil {
-			ui.RenderError(renderer,
-				fmt.Sprintf("PID %s", arg),
-				"failed to list processes",
-				fmt.Sprintf("resume PID %s failed: %v", arg, listErr),
-				"rnix ps  to see active processes")
-			exitCode = 1
-			return nil
+			return fail(os.Stdout, "PID "+arg, fmt.Sprintf("failed to list processes: %v", listErr),
+				fmt.Sprintf("resume PID %s failed", arg), "rnix ps  to see active processes")
 		}
-		found := false
-		for _, p := range procs {
-			if uint64(p.PID) == pid {
-				uuid = p.UUID
-				found = true
-				break
-			}
-		}
-		if !found {
-			ui.RenderError(renderer,
-				fmt.Sprintf("PID %s", arg),
-				"process not found",
+		i := slices.IndexFunc(procs, func(p vfs.ProcInfo) bool { return uint64(p.PID) == pid })
+		if i < 0 {
+			return fail(os.Stdout, "PID "+arg, "process not found",
 				fmt.Sprintf("PID %s: no process found with this PID", arg),
 				"rnix ps --uuid  to see processes with UUIDs")
-			exitCode = 1
-			return nil
 		}
+		uuid = procs[i].UUID
 	} else {
 		// Argument is a UUID
 		uuid = arg
@@ -115,23 +87,17 @@ func runResume(cmd *cobra.Command, args []string) error {
 		NewInput:   resumeNewInput,
 	})
 	if err != nil {
-		ui.RenderError(renderer,
-			fmt.Sprintf("UUID %s", uuid),
-			err.Error(),
-			fmt.Sprintf("resume UUID %s failed: %v", uuid, err),
-			"rnix ps --uuid  to see process states")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, "UUID "+uuid, err.Error(),
+			fmt.Sprintf("resume UUID %s failed: %v", uuid, err), "rnix ps --uuid  to see process states")
 	}
 
 	modeLabel := "resumed"
 	if resumeFork {
 		modeLabel = "forked"
 	}
-	fmt.Fprintf(os.Stdout, "Process %s: PID %d (UUID %s), continuing from step %d\n",
-		modeLabel, resp.PID, resp.UUID, resp.ResumedFromStep)
 	if resp.Warning != "" {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", resp.Warning)
 	}
-	return nil
+	return succeed(os.Stdout, resp, fmt.Sprintf("Process %s: PID %d (UUID %s), continuing from step %d",
+		modeLabel, resp.PID, resp.UUID, resp.ResumedFromStep))
 }

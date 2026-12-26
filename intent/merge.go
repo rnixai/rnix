@@ -1,6 +1,7 @@
 package intent
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 )
@@ -42,17 +43,25 @@ func MergeIncremental(existing *IntentTree, newNodes []*IntentNode) (*MergeResul
 				deps = []string{}
 			}
 			existing.Nodes[newNode.ID] = &IntentNode{
-				ID:        newNode.ID,
-				Intent:    newNode.Intent,
-				Agent:     newNode.Agent,
-				Model:     newNode.Model,
-				DependsOn: deps,
-				State:     IntentPending,
+				ID:         newNode.ID,
+				Intent:     newNode.Intent,
+				Agent:      newNode.Agent,
+				Model:      newNode.Model,
+				Provider:   newNode.Provider,
+				DependsOn:  deps,
+				State:      IntentPending,
+				MaxRetries: newNode.MaxRetries,
+				Timeout:    newNode.Timeout,
 			}
 			result.AddedNodes = append(result.AddedNodes, newNode.ID)
 		} else if existingNode.Intent != newNode.Intent {
 			// Modified node: intent changed, reset to pending
 			existingNode.Intent = newNode.Intent
+			// The update may name another agent, model or provider; without one
+			// the node keeps its own.
+			existingNode.Agent = cmp.Or(newNode.Agent, existingNode.Agent)
+			existingNode.Model = cmp.Or(newNode.Model, existingNode.Model)
+			existingNode.Provider = cmp.Or(newNode.Provider, existingNode.Provider)
 			existingNode.DependsOn = newNode.DependsOn
 			if existingNode.DependsOn == nil {
 				existingNode.DependsOn = []string{}

@@ -7,6 +7,7 @@ package llm
 // subscription driver). Implements ToolCallingDriver since Story 79.5b.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -149,7 +150,7 @@ func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMReque
 	parent := ctx
 	ctx, idle, cancel := NewIdleTimer(parent, d.timeout(req))
 	o := d.options(req)
-	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, o, tools))
+	stream := d.client.Responses.NewStreaming(ctx, buildResponsesParams(req, o, tools)).WithEventsMode()
 
 	ch := make(chan StreamEvent, streamChanBuffer)
 	go func() {
@@ -160,9 +161,14 @@ func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMReque
 		st := &responsesStream{name: d.name, model: o.Model}
 		// Stop at the terminal event: a server that keeps the connection open
 		// after it must not stall the step until the idle timeout.
+		var inBand error
 		for !st.done() && stream.Next() {
 			idle.Reset()
-			for _, ev := range st.feed(stream.Current()) {
+			cur := stream.Current()
+			if inBand = openaiInBandError(cur.RawJSON()); inBand != nil {
+				break
+			}
+			for _, ev := range st.feed(cur) {
 				select {
 				case ch <- ev:
 				case <-ctx.Done():
@@ -170,7 +176,7 @@ func (d *OpenAIResponsesDriver) streamInternal(ctx context.Context, req LLMReque
 				}
 			}
 		}
-		sendFinal(parent, ch, st.finish(stream.Err(), func(err error) error {
+		sendFinal(parent, ch, st.finish(cmp.Or(inBand, stream.Err()), func(err error) error {
 			return streamEndError(ctx, d.name, err, func(err error) error {
 				return classifyOpenAISDKError(d.name, err)
 			})

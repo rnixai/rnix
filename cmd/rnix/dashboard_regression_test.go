@@ -29,6 +29,10 @@ type dashDaemon struct {
 	steps    int
 	events   []ipc.SyscallEventWire
 	requests map[string][]string
+
+	// override answers a request instead of answer when it returns non-nil. An
+	// error value is sent as a failed response.
+	override func(method string, payload json.RawMessage) any
 }
 
 func (d *dashDaemon) setProcs(p ...vfs.ProcInfo) {
@@ -49,6 +53,11 @@ func (d *dashDaemon) answer(method string, payload json.RawMessage) any {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.requests[method] = append(d.requests[method], string(payload))
+	if d.override != nil {
+		if r := d.override(method, payload); r != nil {
+			return r
+		}
+	}
 	switch method {
 	case "list_all_procs", "list_procs":
 		var w []ipc.ProcInfoWire
@@ -99,6 +108,8 @@ func (d *dashDaemon) answer(method string, payload json.RawMessage) any {
 	}
 }
 
+func isError(v any) bool { _, ok := v.(error); return ok }
+
 func startDashDaemon(t *testing.T, steps int, procs ...vfs.ProcInfo) *dashDaemon {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -127,8 +138,14 @@ func startDashDaemon(t *testing.T, steps int, procs ...vfs.ProcInfo) *dashDaemon
 					if json.Unmarshal(sc.Bytes(), &req) != nil {
 						return
 					}
-					body, _ := json.Marshal(d.answer(string(req.Method), req.Payload))
-					line, _ := json.Marshal(ipc.Response{OK: true, Payload: body})
+					var resp ipc.Response
+					if answer := d.answer(string(req.Method), req.Payload); isError(answer) {
+						resp.Error = &ipc.ErrorPayload{Code: "ERROR", Message: answer.(error).Error()}
+					} else {
+						resp.OK = true
+						resp.Payload, _ = json.Marshal(answer)
+					}
+					line, _ := json.Marshal(resp)
 					if _, err := c.Write(append(line, '\n')); err != nil {
 						return
 					}
@@ -298,6 +315,7 @@ func TestDashboard_InspectorFooterAndLastLineVisible(t *testing.T) {
 
 func TestDashboard_AlertStripCoversAllProcesses(t *testing.T) {
 	p1, p2 := dashProc(1, "selected"), dashProc(2, "other")
+	p2.CreatedAt = p1.CreatedAt // the newer process would be selected first
 	d := startDashDaemon(t, 3, p1, p2)
 	m := startDashboard(t)
 	if m.selectedPID != 1 || len(m.alertStrip.Events) != 0 {

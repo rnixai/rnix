@@ -160,6 +160,7 @@ type Message struct {
 	Role            string           `json:"role"`
 	Content         string           `json:"content"`
 	ToolCallID      string           `json:"tool_call_id,omitempty"`
+	IsError         bool             `json:"is_error,omitempty"` // role "tool": the call failed
 	ToolCalls       []ToolCall       `json:"tool_calls,omitempty"`
 	ReasoningBlocks []ReasoningBlock `json:"reasoning_blocks,omitempty"`
 	Reasoning       string           `json:"reasoning,omitempty"`

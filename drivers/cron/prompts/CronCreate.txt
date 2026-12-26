@@ -3,6 +3,7 @@ Create a scheduled recurring task that runs on a cron schedule. The task spawns 
 Parameters:
 - schedule (required): Cron schedule expression. Supports:
   - Standard 5-field format: "minute hour day-of-month month day-of-week" (e.g., "*/15 * * * *" for every 15 minutes)
+    If both day-of-month and day-of-week are restricted, a day matching either one counts
   - Predefined macros: @every <duration> (e.g., "@every 5m"), @hourly, @daily, @weekly, @monthly
 - prompt (required): The intent/prompt to pass to the spawned agent process
 - agent (optional): Agent name to use for the spawned process (default: "stem")
@@ -11,5 +12,5 @@ Parameters:
 Notes:
 - Non-durable jobs automatically expire after 7 days
 - Maximum 50 active cron jobs allowed
-- Each trigger spawns a new agent process in the current project
+- Each trigger spawns a new agent process in the current project. If the previous run has not ended yet, the trigger is skipped (counted in skip_count)
 - Jobs run only while the rnix daemon is running; the daemon does not exit on idle while jobs are scheduled

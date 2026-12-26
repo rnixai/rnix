@@ -86,7 +86,7 @@ func FormatEvent(event types.SyscallEvent, opts Options) string {
 	if event.Syscall == "ReasonStep" {
 		return formatReasonStep(event, opts)
 	}
-	// Driver events (DriverToolCall, DriverThinking, DriverInit, DriverUser, DriverEvent)
+	// Driver events (DriverToolCall, DriverThinking, DriverInit, DriverSystem, DriverUser, DriverEvent)
 	if strings.HasPrefix(event.Syscall, "Driver") {
 		return formatDriverEvent(event, opts)
 	}

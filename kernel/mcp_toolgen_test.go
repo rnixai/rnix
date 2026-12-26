@@ -27,12 +27,16 @@ import (
 type toolgenMockTransport struct {
 	toolsList json.RawMessage // returned for "tools/list" when callErr == nil
 	callErr   error
+	pages     map[string]json.RawMessage // answers by params
 }
 
 func (m *toolgenMockTransport) Connect(_ context.Context) error { return nil }
-func (m *toolgenMockTransport) Call(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+func (m *toolgenMockTransport) Call(_ context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 	if m.callErr != nil {
 		return nil, m.callErr
+	}
+	if page, ok := m.pages[string(params)]; ok {
+		return page, nil
 	}
 	switch method {
 	case "tools/list":
@@ -295,5 +299,17 @@ func TestReattachMCPMounts_AttachesNativeToolDefs(t *testing.T) {
 	}
 	if m, ok := proc.toolMap["mcp__playwright__echo"]; !ok || m.VFSPath != mountPath+"/tools/echo" {
 		t.Errorf("toolMap[mcp__playwright__echo] = %+v ok=%v, want VFSPath %s", m, ok, mountPath+"/tools/echo")
+	}
+}
+
+func TestBuildMCPToolDefs_AllPages(t *testing.T) {
+	tr := &toolgenMockTransport{pages: map[string]json.RawMessage{
+		"":               json.RawMessage(`{"tools":[{"name":"one"}],"nextCursor":"2"}`),
+		`{"cursor":"2"}`: json.RawMessage(`{"tools":[{"name":"two"}],"nextCursor":"3"}`),
+		`{"cursor":"3"}`: json.RawMessage(`"broken"`),
+	}}
+	k, proc, _, _ := setupMCPEventKernel(t, "paged", tr)
+	if defs, _ := k.buildMCPToolDefs(proc); len(defs) != 2 {
+		t.Errorf("got %d tools, want those of the pages that could be read", len(defs))
 	}
 }

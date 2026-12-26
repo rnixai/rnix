@@ -7,7 +7,7 @@ package ipc
 // step failed (e.g. an LLM step that called Agent(failed) + Read(ok)), the step
 // was rendered as clean in the Timeline pane — masking real failures.
 //
-// Fix: handleListSteps now also inspects StepRecord.ToolCalls. Any element with
+// Fix: the step summary now also inspects StepRecord.ToolCalls. Any element with
 // a non-empty Error contributes to StepSummaryWire.HasError. Old records that
 // only have ToolError set still light up, and new records benefit from per-call
 // aggregation without changing the ToolError field semantics.
@@ -19,60 +19,6 @@ import (
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/kernel"
 )
-
-// Direct unit test of the hasToolCallError helper.
-func TestHasToolCallError_EmptySlice(t *testing.T) {
-	if hasToolCallError(nil) {
-		t.Errorf("hasToolCallError(nil) = true, want false")
-	}
-	if hasToolCallError([]types.ToolCallRecord{}) {
-		t.Errorf("hasToolCallError([]) = true, want false")
-	}
-}
-
-func TestHasToolCallError_AllSucceeded(t *testing.T) {
-	calls := []types.ToolCallRecord{
-		{Name: "Read", Result: "ok"},
-		{Name: "Edit", Result: "ok"},
-		{Name: "Grep", Result: "match"},
-	}
-	if hasToolCallError(calls) {
-		t.Errorf("hasToolCallError(all-success) = true, want false")
-	}
-}
-
-func TestHasToolCallError_FirstFailedRest_Succeeded(t *testing.T) {
-	// This is the failure pattern the fix exists for: a non-trailing call failed.
-	calls := []types.ToolCallRecord{
-		{Name: "Agent", Error: "Agent error: agent \"general-purpose\" load failed"},
-		{Name: "Read", Result: "ok"},
-		{Name: "Edit", Result: "ok"},
-	}
-	if !hasToolCallError(calls) {
-		t.Errorf("hasToolCallError(first-failed) = false, want true")
-	}
-}
-
-func TestHasToolCallError_MiddleFailed(t *testing.T) {
-	calls := []types.ToolCallRecord{
-		{Name: "Read", Result: "ok"},
-		{Name: "Bash", Error: "Tool error: exit status 1"},
-		{Name: "Edit", Result: "ok"},
-	}
-	if !hasToolCallError(calls) {
-		t.Errorf("hasToolCallError(middle-failed) = false, want true")
-	}
-}
-
-func TestHasToolCallError_LastFailed(t *testing.T) {
-	calls := []types.ToolCallRecord{
-		{Name: "Read", Result: "ok"},
-		{Name: "Bash", Error: "Tool error: exit status 1"},
-	}
-	if !hasToolCallError(calls) {
-		t.Errorf("hasToolCallError(last-failed) = false, want true")
-	}
-}
 
 // End-to-end test: a StepRecord with empty ToolError but a failed call in
 // ToolCalls must surface as HasError=true through the IPC layer. This is the

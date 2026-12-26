@@ -357,9 +357,6 @@ func TestMemoryStore_DefaultConfig(t *testing.T) {
 	if cfg.Store.UserCharLimit != 2048 {
 		t.Errorf("default UserCharLimit should be 2048, got %d", cfg.Store.UserCharLimit)
 	}
-	if cfg.Store.OverflowPolicy != "error" {
-		t.Errorf("default OverflowPolicy should be 'error', got %q", cfg.Store.OverflowPolicy)
-	}
 	if !cfg.Writeback.Enabled {
 		t.Error("default Writeback.Enabled should be true")
 	}
@@ -378,7 +375,6 @@ enabled: false
 store:
   memory_char_limit: 8192
   user_char_limit: 1024
-  overflow_policy: error
 writeback:
   enabled: false
   trigger_threshold: 10

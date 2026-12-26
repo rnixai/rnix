@@ -15,6 +15,10 @@ type Environment struct {
 	vars   map[string]string
 	arrays map[string][]string
 	maps   map[string]map[string]string
+
+	// captures holds the results of `NAME = spawn ...` for ${NAME.result} and
+	// ${NAME.exitcode}. It belongs to the script executor; nil outside a script.
+	captures map[string]*SpawnResult
 }
 
 // NewEnvironment creates an empty environment.
@@ -120,19 +124,35 @@ func (e *Environment) All() map[string]string {
 
 // Expand performs variable substitution on input.
 // Supports $VAR, ${VAR}, ${VAR[N]} (array index), ${VAR.KEY} (map property),
-// and \$ escape syntax. Undefined variables expand to empty string.
+// ${VAR.result} and ${VAR.exitcode} (spawn result), and \$ escape syntax.
+// Undefined variables expand to empty string.
 func (e *Environment) Expand(input string) string {
-	result, _ := e.expand(input, false)
+	result, _ := e.expand(input, expandLenient)
 	return result
 }
+
+// ExpandDefined is Expand for text that is not a script: references to undefined
+// variables stay as they are written.
+func (e *Environment) ExpandDefined(input string) string {
+	result, _ := e.expand(input, expandDefined)
+	return result
+}
+
+type expandMode int
+
+const (
+	expandLenient expandMode = iota // undefined becomes ""
+	expandStrict                    // undefined is an error
+	expandDefined                   // undefined is left alone
+)
 
 // ExpandStrict performs variable substitution like Expand, but returns an error
 // when an undefined variable, out-of-bounds array index, or missing map key is referenced.
 func (e *Environment) ExpandStrict(input string) (string, error) {
-	return e.expand(input, true)
+	return e.expand(input, expandStrict)
 }
 
-func (e *Environment) expand(input string, strict bool) (string, error) {
+func (e *Environment) expand(input string, mode expandMode) (string, error) {
 	var buf strings.Builder
 	i := 0
 	for i < len(input) {
@@ -161,7 +181,10 @@ func (e *Environment) expand(input string, strict bool) (string, error) {
 				if depth == 0 {
 					expr := input[start:i]
 					i++ // skip closing '}'
-					val, err := e.resolveExpr(expr, strict)
+					val, err := e.resolveExpr(expr, mode != expandLenient)
+					if err != nil && mode == expandDefined {
+						val, err = "${"+expr+"}", nil
+					}
 					if err != nil {
 						return "", err
 					}
@@ -176,16 +199,13 @@ func (e *Environment) expand(input string, strict bool) (string, error) {
 					i++
 				}
 				name := input[start:i]
-				if strict {
-					if _, ok := e.vars[name]; !ok {
-						if _, ok := e.arrays[name]; !ok {
-							if _, ok := e.maps[name]; !ok {
-								return "", fmt.Errorf("undefined variable %q", name)
-							}
-						}
-					}
-				}
 				val := e.vars[name]
+				if mode != expandLenient && e.GetValueKind(name) == "" {
+					if mode == expandStrict {
+						return "", fmt.Errorf("undefined variable %q", name)
+					}
+					val = "$" + name
+				}
 				buf.WriteString(val)
 			} else {
 				buf.WriteByte('$')
@@ -199,7 +219,7 @@ func (e *Environment) expand(input string, strict bool) (string, error) {
 }
 
 // resolveExpr resolves an expression inside ${...}.
-// Supports: VAR, VAR[N] (array index), VAR.KEY (map property).
+// Supports: VAR, VAR[N] (array index), VAR.KEY (map property or spawn result).
 func (e *Environment) resolveExpr(expr string, strict bool) (string, error) {
 	// Check for array index: VAR[N]
 	if bracketIdx := strings.IndexByte(expr, '['); bracketIdx >= 0 {
@@ -245,6 +265,11 @@ func (e *Environment) resolveExpr(expr string, strict bool) (string, error) {
 		key := after
 
 		m, ok := e.maps[varName]
+		if capture := e.captures[varName]; !ok && capture != nil {
+			if val, known := capture.property(key); known {
+				return val, nil
+			}
+		}
 		if !ok {
 			if strict {
 				if e.GetValueKind(varName) == "" {

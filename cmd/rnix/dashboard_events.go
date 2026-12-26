@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -105,7 +106,9 @@ func compactEventFromSyscall(ev ipc.SyscallEventWire) UnifiedEvent {
 // detectSpawnExitEvents compares previous and current process lists to detect spawns and exits.
 // Returns nil on the first tick (when prev is empty) to avoid spurious spawn events.
 func detectSpawnExitEvents(prev map[types.PID]vfs.ProcInfo, curr []vfs.ProcInfo) []UnifiedEvent {
-	if len(prev) == 0 {
+	// nil means there is no earlier list to compare with. An empty list is a
+	// valid one: the next process to start is a spawn like any other.
+	if prev == nil {
 		return nil
 	}
 	var events []UnifiedEvent
@@ -116,6 +119,9 @@ func detectSpawnExitEvents(prev map[types.PID]vfs.ProcInfo, curr []vfs.ProcInfo)
 
 	// Detect spawns: PID in curr but not in prev
 	for _, p := range curr {
+		if p.PID == 0 {
+			continue // a history record, not a process that just started
+		}
 		if _, existed := prev[p.PID]; !existed {
 			events = append(events, UnifiedEvent{
 				Type:      EventSpawn,
@@ -123,7 +129,7 @@ func detectSpawnExitEvents(prev map[types.PID]vfs.ProcInfo, curr []vfs.ProcInfo)
 				Timestamp: p.CreatedAt,
 				PID:       p.PID,
 				UUID:      p.UUID,
-				Summary:   fmt.Sprintf("↑ SPAWN PID %d %q", p.PID, p.Intent),
+				Summary:   fmt.Sprintf("↑ SPAWN %s %q", procLabel(p.PID, p.UUID), p.Intent),
 			})
 		}
 	}
@@ -399,7 +405,7 @@ func seedHistoricalSysEvents(processes []vfs.ProcInfo) []UnifiedEvent {
 			Timestamp: spawnTs,
 			PID:       p.PID,
 			UUID:      p.UUID,
-			Summary:   fmt.Sprintf("↑ SPAWN PID %d %q", p.PID, p.Intent),
+			Summary:   fmt.Sprintf("↑ SPAWN %s %q", procLabel(p.PID, p.UUID), p.Intent),
 		})
 
 		// Seed EXIT event only for dead processes
@@ -492,9 +498,9 @@ func pruneBudgetAlertSeen(alertSeen map[types.PID]int, processes []vfs.ProcInfo)
 func exitEventSummary(p vfs.ProcInfo) string {
 	if p.Result != "" && ui.IsProcessFailed(p.ExitCode, p.ExitCodeSet, p.Result) {
 		snippet := truncateRuneSafe(singleLine(p.Result), 70)
-		return fmt.Sprintf("↓ EXIT PID %d ✗ %s", p.PID, snippet)
+		return fmt.Sprintf("↓ EXIT %s ✗ %s", procLabel(p.PID, p.UUID), snippet)
 	}
-	return fmt.Sprintf("↓ EXIT PID %d %q", p.PID, p.Intent)
+	return fmt.Sprintf("↓ EXIT %s %q", procLabel(p.PID, p.UUID), p.Intent)
 }
 
 func getArgInt(args map[string]any, key string) int {
@@ -533,16 +539,33 @@ func getArgFloat(args map[string]any, key string) float64 {
 
 // fetchCompactEventsCmd returns a tea.Cmd that fetches syscall events for a process.
 // Creates its own IPC client to avoid racing with the synchronous dashboardTick.
-func fetchCompactEventsCmd(pid types.PID, uuid string) tea.Cmd {
+// Only the part of the log after offset is read, and only the syscalls the
+// dashboard shows are returned.
+func fetchCompactEventsCmd(pid types.PID, uuid string, offset int64, dead bool) tea.Cmd {
 	return func() tea.Msg {
+		msg := compactEventsMsg{pid: pid, uuid: uuid, from: offset, dead: dead}
 		client, err := ipc.Dial(ipc.SocketPath())
 		if err != nil {
-			return compactEventsMsg{pid: pid, uuid: uuid, err: err}
+			msg.err = err
+			return msg
 		}
 		defer client.Close()
-		events, err := client.ListEvents(pid, uuid)
-		return compactEventsMsg{pid: pid, uuid: uuid, events: events, err: err}
+		msg.events, msg.next, msg.err = client.ListEventsSince(pid, uuid, offset, dashboardSyscalls)
+		return msg
 	}
+}
+
+// dashboardSyscalls are the syscalls handleCompactEvents turns into timeline
+// events.
+var dashboardSyscalls = append([]string{"Compact"}, scriptSyscalls...)
+
+// eventsFetchDue reports whether the selected process may have events the
+// dashboard has not read yet.
+func (m dashboardModel) eventsFetchDue() bool {
+	if !m.hasProcessSelected() || !m.connected || m.fetchingCompact {
+		return false
+	}
+	return !m.eventFeed.complete || !m.isSelectedProcessDead()
 }
 
 // markPaneUnread sets the unread flag for the given pane (Story 38-4 AC#1).
@@ -748,6 +771,29 @@ func mergeAccumulatedProcs(acc, page []vfs.ProcInfo) []vfs.ProcInfo {
 	return merged
 }
 
+// mergeActiveProcs adds the active processes missing from the loaded pages.
+// Records without a UUID (old daemons) are matched by PID.
+func mergeActiveProcs(pages, active []vfs.ProcInfo) []vfs.ProcInfo {
+	listed := make(map[types.PID]bool, len(pages))
+	for _, p := range pages {
+		listed[p.PID] = true
+	}
+	active = slices.DeleteFunc(slices.Clone(active), func(p vfs.ProcInfo) bool {
+		return p.UUID == "" && listed[p.PID]
+	})
+	return mergeAccumulatedProcs(pages, active)
+}
+
+// procLabel names a process on screen. Processes that ended before the daemon
+// started, or were reaped, are listed with PID 0 and only their UUID tells them
+// apart.
+func procLabel(pid types.PID, uuid string) string {
+	if pid == 0 && uuid != "" {
+		return ui.ShortUUID(uuid)
+	}
+	return fmt.Sprintf("PID %d", pid)
+}
+
 // monitorInputProcs is the FALLBACK active-subset filter (Story 34.8 D1,
 // code-review): the tick now prefers an authoritative list_procs query and only
 // uses this cumulative-set filter when that query fails.
@@ -881,12 +927,17 @@ func (m dashboardModel) handleCompactEvents(msg compactEventsMsg) dashboardModel
 		m.statusMsgTTL = statusMsgDefaultTTL
 		return m
 	}
-	// Compare against the watermark of the previous batch: a started event
-	// and its completion can share one millisecond.
+	// An older daemon returns the whole log every time (next is 0), so skip
+	// what the previous batch had. Compare against the watermark of that batch:
+	// a started event and its completion can share one millisecond.
 	seenUntilMs := m.lastCompactEventMs
+	if msg.next > 0 {
+		seenUntilMs = 0
+	}
+	m.eventFeed.offset = msg.next
+	m.eventFeed.complete = msg.dead && (msg.next == 0 || msg.next == msg.from)
 	for _, ev := range msg.events {
 		if ev.Syscall == "Compact" && ev.TimestampMs > seenUntilMs {
-			m.compactEvents = append(m.compactEvents, ev)
 			m.lastCompactEventMs = max(m.lastCompactEventMs, ev.TimestampMs)
 			ue := compactEventFromSyscall(ev)
 			ue.UUID = msg.uuid
@@ -897,9 +948,22 @@ func (m dashboardModel) handleCompactEvents(msg compactEventsMsg) dashboardModel
 		}
 		m = m.mergeScriptEvent(ev, msg.uuid) // Story 43-3: route Script* syscalls
 	}
-	// Cap compact events FIFO
-	if len(m.compactEvents) > maxSysEvents {
-		m.compactEvents = m.compactEvents[len(m.compactEvents)-maxSysEvents:]
-	}
 	return m
+}
+
+func toggleRecordCmd(pid types.PID, uuid string, currentRecordID string) tea.Cmd {
+	return func() tea.Msg {
+		client, err := ipc.Dial(ipc.SocketPath())
+		if err != nil {
+			return recordToggleMsg{pid: pid, uuid: uuid, err: err}
+		}
+		defer client.Close()
+
+		if currentRecordID == "" {
+			recordID, err := client.RecordStart(pid)
+			return recordToggleMsg{pid: pid, uuid: uuid, recordID: recordID, err: err}
+		}
+		count, err := client.RecordStop(pid)
+		return recordToggleMsg{pid: pid, uuid: uuid, stopped: true, eventCount: count, err: err}
+	}
 }

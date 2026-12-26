@@ -3,6 +3,8 @@ package llm
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -60,6 +62,7 @@ func NewIdleTimer(parent context.Context, idleAfter time.Duration) (context.Cont
 		idleAfter: idleAfter,
 		cancel:    cancelCause,
 	}
+	ctx = context.WithValue(ctx, idleTimerCtxKey{}, t)
 	if idleAfter > 0 {
 		t.timer = time.AfterFunc(idleAfter, func() {
 			t.mu.Lock()
@@ -80,6 +83,35 @@ func NewIdleTimer(parent context.Context, idleAfter time.Duration) (context.Cont
 		cancelCause(context.Canceled)
 	}
 	return ctx, t, cancel
+}
+
+// idleTimerCtxKey carries the IdleTimer to the HTTP layer.
+type idleTimerCtxKey struct{}
+
+// idleActivityMiddleware makes every byte of a response body postpone the idle
+// deadline. The SDKs swallow keep-alives ("ping" events, ": keep-alive"
+// comments), so counting only their events would cancel a request that the
+// server is still queueing or thinking about.
+func idleActivityMiddleware(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	resp, err := next(req)
+	if t, ok := req.Context().Value(idleTimerCtxKey{}).(*IdleTimer); ok && resp != nil && resp.Body != nil {
+		t.Reset()
+		resp.Body = &idleActivityBody{ReadCloser: resp.Body, idle: t}
+	}
+	return resp, err
+}
+
+type idleActivityBody struct {
+	io.ReadCloser
+	idle *IdleTimer
+}
+
+func (b *idleActivityBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.idle.Reset()
+	}
+	return n, err
 }
 
 // Reset postpones the idle deadline by idleAfter. Safe for concurrent

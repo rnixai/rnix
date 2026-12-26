@@ -46,13 +46,13 @@ func TestATDD_56_3_CODEX001_Call_RawCaptured(t *testing.T) {
 	if !strings.Contains(joined, "model_reasoning_effort=high") {
 		t.Errorf("effort flag not in argv: %v", argv)
 	}
-	// codex 的 prompt 在 argv 里（最后一个元素），故 stdin=""
+	// codex 的 prompt 走 stdin，argv 末尾是 "-"
 	stdin, ok := cap.Request["stdin"].(string)
 	if !ok {
 		t.Fatalf("Request[stdin] not string: %T", cap.Request["stdin"])
 	}
-	if stdin != "" {
-		t.Errorf("codex stdin should be empty (prompt in argv), got %q", stdin)
+	if stdin != "summarize the repo" {
+		t.Errorf("codex stdin should be the prompt, got %q", stdin)
 	}
 
 	// Response: stdout/stderr/exit_code（裁决 3 字段）

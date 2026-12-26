@@ -593,7 +593,7 @@ func (k *KernelImpl) StartRecording(pid types.PID) (string, error) {
 	if proc.GetState() != types.StateRunning {
 		return "", NewSyscallError("StartRecording", pid, "", fmt.Errorf("process is not running (state: %s)", proc.GetState()), types.ErrInvalid)
 	}
-	recordID, err := k.recordMgr.StartRecording(pid, proc.Intent)
+	recordID, err := k.recordMgr.StartRecording(pid, proc.UUID, proc.Intent)
 	if err != nil {
 		return "", NewSyscallError("StartRecording", pid, "", err, types.ErrInternal)
 	}

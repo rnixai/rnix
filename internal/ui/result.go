@@ -18,14 +18,15 @@ func RenderResult(r *Renderer, title string, content string) {
 	maxWidth := max(min(r.Profile.Width, 120), 20)
 
 	// Build top border: ══ {title} ══...══
-	titlePart := fmt.Sprintf("══ %s ══", title)
+	bar := r.Sym("═")
+	titlePart := fmt.Sprintf("%s %s %s", bar+bar, title, bar+bar)
 	remaining := maxWidth - runeLen(titlePart)
 	if remaining > 0 {
-		titlePart += strings.Repeat("═", remaining)
+		titlePart += strings.Repeat(bar, remaining)
 	}
 
 	// Build bottom border
-	bottomBorder := strings.Repeat("═", maxWidth)
+	bottomBorder := strings.Repeat(bar, maxWidth)
 
 	// Truncate long content
 	lines := strings.Split(content, "\n")

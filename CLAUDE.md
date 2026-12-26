@@ -83,7 +83,7 @@ cmd/rnix           ← Entry point, Cobra CLI, all commands
 
 **Resume 设计哲学** (ADR Decision 40 / Bundle 1: A5 + B1 + C1): Dead 是冻结状态而非终态——进程数据保留在 `.rnix/data/steps/<uuid>/` 直到 gc 清理。Resume = 基于历史的新 Spawn，状态机零改动（参考 ADR Decision 40 / Bundle 1: A5 + B1 + C1）；通过 `rnix resume <uuid>` (续跑保 UUID) 或 `rnix resume --fork <uuid>` (分叉新 UUID) 触发。保留策略：`gc.retention_days` + `gc.max_entries` 双重退路（两者默认都不设，即永久保留）；Running/Suspended 进程永久豁免。`raw.jsonl` 单独清理：默认删 30 天未写入的，合计超过 10 GB 从最旧的删起（`gc.raw_retention_days` / `gc.raw_max_total_mb`，0 = 关闭），resume 不依赖它。磁盘恢复只有一个入口 `resumeFromDisk`（`kernel/resume.go`）：身份与限制取 `proc-info.json`（启动参数在其 `launch` 字段），system prompt 取 `process-meta.json` 并逐字节沿用，对话取 checkpoint 与 `steps.jsonl` 中较新的一份；daemon 重启后的占位进程走 `LoadSuspendedFromDisk`，两者共用 `restoreProcState` 与 rehydrate。CLI provider 的对话历史在外部 CLI 手里：`kernel/cli_session.go` 记下会话 ID（落在 `launch.cli_session`，CLI 有了第一个输出才算可用），恢复、额度重置和瞬时重试都用它续接；无法续接（会话丢失、换 provider、`--from-step`、cursor / qwen 的 `--fork`）才从头开始并发 `ResumeWarning`。🔴 续接失败看行为不看文案：打开会话之前就失败且不是已知错误类别 → `ErrSessionUnavailable`，用完整任务重发一次；旧会话保留到新会话有输出为止，否则 key 失效之类的问题会永久丢掉会话。详见 [docs/process-resumption.md](docs/process-resumption.md)。
 
-**Supervisor** (`kernel/supervisor.go`): 用户暂停不是退出，`watch` 会跳过它并跟到恢复后的新实例；预算、上下文已满、循环检测等自行挂起仍会上报：策略要重启时先结束旧进程再启动新的，策略不重启时继续 `watch`。supervisor 被暂停时 `monitor` 直接返回，恢复时由 `resumeOneForSubtree` 重新启动。停机时必须先由 `stopSupervisors` 结束整棵树，不能当成普通进程挂起，否则下一个 daemon 会自动恢复旧子进程，又按 `init.yaml` 再启动一套。
+**Supervisor** (`kernel/supervisor.go`): 用户暂停不是退出，`watch` 会跳过它并跟到恢复后的新实例；预算、上下文已满、循环检测等自行挂起仍会上报：策略要重启时先结束旧进程再启动新的，策略不重启时继续 `watch`。supervisor 被暂停时 `monitor` 直接返回，恢复时由 `resumeOneForSubtree` 重新启动。停机时必须先由 `stopSupervisors` 结束整棵树，不能当成普通进程挂起，否则下一个 daemon 会自动恢复旧子进程，又按 `init.yaml` 再启动一套。重启有退避（首次立即，之后 1、2、4…最多 30 秒，单次不超过 `MaxWindow/(2×MaxRestarts)`，否则窗口内永远数不到上限）；`max_restarts=N` 允许 N 次。
 
 **VFS** (`vfs/`): All resources (LLM, filesystem, shell, MCP) are accessed as files via Open/Read/Write/Close. Devices register path prefixes. Each process has an FD table.
 
@@ -171,7 +171,8 @@ Two-tier configuration: global (`~/.config/rnix/`) + project (`.rnix/`). Run `rn
 - agent 启动的程序（Bash、MCP 服务器）一律用 `internal/childenv.Environ()`，不要直接用 `os.Environ()`：它去掉了 rnix 自己用的 API key。MCP 需要 key 时在 `mcp.yaml` 的 `env` 里写 `${NAME}`
 - 运行数据的文件 0600、目录 0700；steps / events / raw 的 jsonl 用 `internal/jsonl.Appender` 追加（启动时截掉半行，写失败后可继续）
 - 🔴 读这三种文件一律用 `jsonl.Open` / `OpenAt` / `Stat` / `Exists`，不要用 `os.Open` / `os.Stat`：后台 gc（`kernel/gc_compress.go`，`gc.compress_after_days` 默认 1）会把已结束进程的压缩成 `.zst`，直接读会当成文件不存在。大小、修改时间和字节偏移都以未压缩内容为准，`steps.idx` 与 recall 指纹靠它保持有效；`OpenAppend` 会自动还原
-- `WebFetch` 默认拒绝本机和内网地址（`web.allow_private_network`，只认全局 `config.yaml`），在建立连接时检查真实 IP；`198.18.0.0/15` 必须放行（fake-IP 代理）。搜索后端用另一个 client，不受限
+- `WebFetch` 默认拒绝本机和内网地址（`web.allow_private_network`，只认全局 `config.yaml`），在建立连接时检查真实 IP；`198.18.0.0/15` 必须放行（fake-IP 代理）。搜索后端用另一个 client，不受限，按调用进程的项目选取。走代理时必须先在本地解析并检查 IP，再把 IP 交给代理（`drivers/web/proxy.go`）；做不到的组合（HTTP 页面、HTTPS 代理）直连
+- compose 文件严格解码：新增字段要写进 `compose/types.go`，未知字段报错，`x-` 前缀除外
 - `[CONFIRM_PLAN]` 前缀（`rnix apply` 在终端里、不带 `--yes`）：由 `/dev/intent` 驱动在确认和执行前询问用户，不依赖 LLM 照做
 - `Bash` 的危险命令检查（`drivers/shell/danger.go`）只防误操作，不是安全边界
 - 改写用户文件用 `atomicfile.Rewrite`；`Write` / `Edit` 不能写 `.rnix/`（compose 文件除外）、`.git/hooks`、`.git/config`，也不能经符号链接写到工作目录外
@@ -188,7 +189,7 @@ All prompt text (system prompts, VFS device descriptions, Action Protocol, compa
 
 VFS device registration must declare full ToolDef metadata:
 - Set IsReadOnly, IsConcurrencySafe, IsDestructive explicitly (fail-closed defaults: all false)
-- Set MaxResultTokens to prevent context overflow
+- Set MaxResultTokens to prevent context overflow; the kernel enforces it for every tool (`limitToolResult`, MCP default 25000)
 - Use ShouldDefer + SearchHint for non-core devices
 - Device descriptions use Go embed templates (not hardcoded strings)
 
@@ -293,7 +294,7 @@ Claude 5.x（Fable 5.2 / Mythos 5.x / Opus·Sonnet 5.6 / Opus·Sonnet·Haiku 5.5
   - 兼容端点（DeepSeek `/anthropic`、代理）不认识这个 beta，手工全剥又会触发 DeepSeek 的「thinking must be passed back」400，所以只能什么都不做，仍由 79.3 被动恢复兜底。
 - **compact 请求**：用的是另一套 system prompt，并且不带 tools。历史里有签名块时直接带上 `prefix_rewritten`（`compactThinkingBinding`）。**不置**进程标志，也不改 compact 快照里的 ReasoningBlocks。
 - 🔴 **生效范围**（`TestATDD_79_7_SpawnEffortScope` 钉住）：
-  - reasonStep 请求需要**任一级** effort（providers.yaml、agent.yaml、`--effort`），或者 `thinking_mode: adaptive`。
+  - reasonStep 请求需要**任一级** effort（providers.yaml、agent.yaml、`--reasoning-effort`），或者 `thinking_mode: adaptive`。
   - compact 请求不带 `ReasoningEffort`，所以只认 **provider 级**配置（providers.yaml 的 effort / thinking_mode）。
   - effort 和 thinking_mode 都不配是 rnix 的默认配置，此时 Claude 5.x 默认会思考，但主动路径**什么都不做**，只剩 79.3 被动兜底。
   - 不改的理由：给 compact 发 effort 会改变它的耗时，有触发 71.4 闩锁的风险；把「未设置」当 adaptive，前提是当前模型就是产出这些块的模型，内核证明不了。
@@ -347,7 +348,7 @@ Story artifacts live in `_bmad-output/implementation-artifacts/`. Sprint status 
 The `input_tokens` field has driver-dependent semantics:
 - **DeepSeek / OpenAI**: prompt_tokens INCLUDES cached_tokens; hit rate = cached / input
 - **Anthropic** (native API): input_tokens EXCLUDES CacheReadInputTokens; hit rate = cached / (input + cached)
-- **CLI drivers** (claude-cli / cursor-cli / codex-cli): use OpenAI fallback semantics; the value is the sum over a whole CLI session, not the size of one prompt
+- **CLI drivers** (claude-cli / cursor-cli / codex-cli): use OpenAI fallback semantics; the value is the sum over a whole CLI session, not the size of one prompt. Exception: claude-cli reports like Anthropic (`InputExcludesCache`)
 
 To compare with context limits use `promptTokens()` (`kernel/reason.go`), never raw `input_tokens`: it adds cached tokens back for Anthropic and returns 0 for CLI drivers.
 
@@ -378,7 +379,7 @@ See `internal/dashboard/inspector/meta_lens.go:ComputeCacheHitRate` for branchin
 
 ⚠️ **大小写不统一陷阱**：透传语义下 rnix 不转换大小写——Gemini 的 `ThinkingLevel` 是**大写**（`HIGH`），OpenAI/Anthropic 是**小写**（`high`）。为 gemini provider 配 `reasoning_effort` 必须写大写（agent.yaml 入口同样适用此陷阱）。
 
-**解析优先级（四级兜底，`kernel/spawn.go`，与 model 同构）**：`opts.ReasoningEffort`（per-spawn：CLI `--effort`/compose/intent）> `agent.Manifest.Models.ReasoningEffort`（`lib/agents/{name}/agent.yaml` 的 `models.reasoning_effort`）> driver 快照（`providers.yaml` 实例级）> 透传 `""`（API/CLI 原生默认）。高级别非空即胜出。⚠️ **providers.yaml 一旦设值即成该 provider 的事实地板**——agent/任务都没指定时，落到的是 provider 值而非 API 原生默认（第 4 级仅在前三级全空时到达）。
+**解析优先级（四级兜底，`kernel/spawn.go`，与 model 同构）**：`opts.ReasoningEffort`（per-spawn：CLI `--reasoning-effort`、AgentShell `spawn --effort`、compose、intent）> `agent.Manifest.Models.ReasoningEffort`（`lib/agents/{name}/agent.yaml` 的 `models.reasoning_effort`）> driver 快照（`providers.yaml` 实例级）> 透传 `""`（API/CLI 原生默认）。高级别非空即胜出。⚠️ **providers.yaml 一旦设值即成该 provider 的事实地板**——agent/任务都没指定时，落到的是 provider 值而非 API 原生默认（第 4 级仅在前三级全空时到达）。
 
 配置文档与示例见 [docs/reasoning-effort.md](docs/reasoning-effort.md)。
 

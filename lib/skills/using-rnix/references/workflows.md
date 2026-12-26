@@ -52,7 +52,7 @@ agents:
     intent: "review PR changes"
     agent: "pr-reviewer"      # optional: use a named agent definition
     model: "opus"             # optional: per-agent model override
-    skills: [pr-reviewer]
+    skills: [pr-reviewer]     # optional: load these skills as well
   analyst:
     intent: "analyze code quality"
     model: "haiku"
@@ -68,18 +68,35 @@ agents:
 ```
 
 `depends_on` is a map of `<upstream-agent>: <condition>` (e.g. `completed`).
-rnix resolves the DAG and runs independent agents in parallel.
+rnix resolves the DAG and starts each agent as soon as those it depends on have
+completed. When one fails, the agents that depend on it are skipped. An agent sees
+the output of its direct dependencies.
 
 ```bash
 rnix compose up                 # spawn all agents in dependency order
 rnix compose up -f my-flow.yaml  # use a non-default compose file
 rnix ps -a                       # watch them progress
 rnix compose down                # stop all agents from the orchestration
+rnix compose resume --node analyst  # continue a failed or suspended node and what follows it
 ```
 
-Optional per-agent fields include `provider`, `priority` (`high`/`normal`/`low`),
-`max_tokens`, `timeout_ms`, `candidates` (for auto-selection), and `sla`. The
-top-level spec also accepts `model`, `provider`, and `token_budget`.
+Optional per-agent fields:
+
+| Field | Meaning |
+|-------|---------|
+| `agent`, `model`, `provider`, `reasoning_effort` | What runs the node |
+| `skills` | Skills loaded in addition to those of the agent. They add instructions and do not change which tools it may use. A skill that is not installed fails the node |
+| `tools` | The only tools it may use, see below |
+| `max_tokens` | Token budget; the node suspends itself when it is used up |
+| `timeout_ms` | The node is stopped and counts as failed when it has not finished after this long, pauses included |
+| `priority` | `high`/`normal`/`low`: its share of `token_budget` |
+| `candidates` | Agent names to choose from; the one with the best record (`rnix reputation`) runs |
+| `sla` | `max_tokens`, `max_duration_ms`, `output_format` (`json`/`markdown`). Checked afterwards: the result is shown and recorded for the agent, it does not fail the node |
+
+The top level also accepts `model`, `provider`, `reasoning_effort`, `tools`,
+`token_budget`, and `max_parallel` (how many agents may run at once; default: no
+limit). A field rnix does not know is an error. Names starting with `x-` are
+free for your own use, for example for YAML anchors.
 
 To limit what an agent may do, list the only tools it may use, for example
 `tools: [Read, Grep, Glob]`. A top-level `tools` applies to agents without their
@@ -130,8 +147,8 @@ rnix resume --fork <uuid>
 rnix resume --fork --from-step <n> <uuid>
 ```
 
-Because rnix treats Dead as a frozen state (history persists under
-`.rnix/data/steps/<uuid>/`), you can revive crashed or completed agents until gc
+Because rnix treats Dead as a frozen state (history persists on
+disk), you can revive crashed or completed agents until gc
 reclaims them. See `references/architecture.md` for the resume design and gc
 policy.
 

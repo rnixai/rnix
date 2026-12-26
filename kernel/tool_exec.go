@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"cmp"
 	gocontext "context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rnixai/rnix/agents"
 	rnixctx "github.com/rnixai/rnix/context"
@@ -135,7 +137,21 @@ func (c *errFingerprintCounter) recordSuccess() {
 // AppendAssistantWithToolCalls, this should rarely fail; the emitted
 // ToolResultDropped event is a visibility safety net.
 func (k *KernelImpl) appendToolResult(proc *Process, step int, toolCallID, toolName, content string) error {
-	if err := k.ctxMgr.AppendToolResult(proc.CtxID, toolCallID, content); err != nil {
+	return k.appendToolOutcome(proc, step, toolCallID, toolName, content, false)
+}
+
+// appendToolError is appendToolResult for a failed call: the message is marked so
+// that providers with an error flag on tool results can pass it on.
+func (k *KernelImpl) appendToolError(proc *Process, step int, toolCallID, toolName, content string) error {
+	return k.appendToolOutcome(proc, step, toolCallID, toolName, content, true)
+}
+
+func (k *KernelImpl) appendToolOutcome(proc *Process, step int, toolCallID, toolName, content string, isErr bool) error {
+	add := k.ctxMgr.AppendToolResult
+	if isErr {
+		add = k.ctxMgr.AppendToolError
+	}
+	if err := add(proc.CtxID, toolCallID, content); err != nil {
 		k.emitEvent(proc, "ToolResultDropped", map[string]any{
 			"cid":          int(proc.CtxID),
 			"step":         step,
@@ -144,19 +160,20 @@ func (k *KernelImpl) appendToolResult(proc *Process, step int, toolCallID, toolN
 		}, nil, err, 0)
 		return err
 	}
+	proc.metaResult = &metaResultText{text: content, isErr: isErr}
 	return nil
 }
 
 // executeToolCalls processes native tool calls from the LLM response.
 //
 // 返回值（spec-step-inspector-data-fidelity）：
-//   - toolCalls：vfs 路径累积的 ToolCallRecord 列表（含成功/失败）;由 caller 在
+//   - toolCalls：vfs 与 meta 调用累积的 ToolCallRecord 列表（含成功/失败）;由 caller 在
 //     step 完成时合并写入一行 StepRecord,避免循环内多次 writeStepRecord 导致
 //     ReadStep 去重时丢前 N-1 个 call。
 //   - shouldContinue：与原返回值同语义。
 //
-// 注意：permission_denied / meta action / think 等边缘路径仍保留独立 writeStepRecord
-// 调用（向后兼容旧 reader,且这些路径单 step 内最多触发一次）。
+// 注意：permission_denied / complete / spawn / think 等路径仍保留独立 writeStepRecord
+// 调用（向后兼容旧 reader；spawn 需立即落盘,否则重启会重放）。
 // isCancellation returns true for errors that represent user/process cancellation or timeouts.
 // Such errors must not contribute to the circuit_breaker counter — they are flow control, not
 // tool failures.
@@ -301,7 +318,7 @@ toolLoop:
 	for _, tc := range resp.ToolCalls {
 		if tc.ParseError != "" {
 			errMsg := fmt.Sprintf("Tool error (%s): arguments parse failed: %s", tc.Name, tc.ParseError)
-			if err := k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg); err != nil {
+			if err := k.appendToolError(proc, step, tc.ID, tc.Name, errMsg); err != nil {
 				dropped = &droppedResult{tc.ID, tc.Name, errMsg}
 				break
 			}
@@ -340,7 +357,7 @@ toolLoop:
 		if !ok {
 			errMsg := "error: unknown tool " + tc.Name
 			appendToolStart := time.Now()
-			if err := k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg); err != nil {
+			if err := k.appendToolError(proc, step, tc.ID, tc.Name, errMsg); err != nil {
 				dropped = &droppedResult{tc.ID, tc.Name, errMsg}
 				break
 			}
@@ -396,7 +413,7 @@ toolLoop:
 				}
 				errMsg := fmt.Sprintf("Tool error (%s): %v", tc.Name, err)
 				appendToolStart := time.Now()
-				if appendErr := k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg); appendErr != nil {
+				if appendErr := k.appendToolError(proc, step, tc.ID, tc.Name, errMsg); appendErr != nil {
 					dropped = &droppedResult{tc.ID, tc.Name, errMsg}
 					break toolLoop
 				}
@@ -448,11 +465,7 @@ toolLoop:
 				break toolLoop
 			}
 			k.emitEvent(proc, "CtxWrite", map[string]any{"cid": proc.CtxID, "op": "AppendToolResult", "tool": tc.Name}, nil, nil, time.Since(appendToolStart))
-			toolContent := result
-			if len(toolContent) > 500 {
-				toolContent = toolContent[:500] + fmt.Sprintf("... (truncated, %d bytes total)", len(result))
-			}
-			k.emitLog(proc, step, types.LogTool, toolContent, mapping.VFSPath)
+			k.emitLog(proc, step, types.LogTool, resultPreview(result), mapping.VFSPath)
 			counter.recordSuccess()
 
 			inputJSON, _ := json.Marshal(tc.Input)
@@ -484,7 +497,13 @@ toolLoop:
 			}
 
 		case "meta":
+			proc.metaResult = nil
 			shouldContinue := k.executeMetaAction(proc, tc, mapping, step, stepStart, counter, seen, promptResult, rawResponseStr, &resp)
+			if res := proc.metaResult; res != nil {
+				rec := metaToolRecord(tc, string(mapping.Action), *res)
+				rec.DurationMs = float64(time.Since(stepStart).Microseconds()) / 1000.0
+				toolCalls = append(toolCalls, rec)
+			}
 			if !shouldContinue {
 				return toolCalls, false
 			}
@@ -504,8 +523,110 @@ toolLoop:
 	return toolCalls, true
 }
 
-// executeVFSTool executes a VFS tool call from native function calling.
+// metaResultText is what a kernel tool (Plan, Skill, Agent, ...) answered.
+type metaResultText struct {
+	text  string
+	isErr bool
+}
+
+// metaToolRecord describes a kernel tool call like a device tool call, with the
+// action in place of the device path.
+func metaToolRecord(tc llmToolCall, action string, res metaResultText) types.ToolCallRecord {
+	inputJSON, _ := json.Marshal(tc.Input)
+	rec := types.ToolCallRecord{ID: tc.ID, Name: tc.Name, Path: action, Input: string(inputJSON)}
+	if res.isErr {
+		rec.Error = res.text
+	} else {
+		rec.Result = res.text
+	}
+	return rec
+}
+
+// batchAction names the action of a step that ran these calls: a kernel action
+// if the step did nothing else, "tool_call" otherwise.
+func batchAction(calls []types.ToolCallRecord) string {
+	action := calls[0].Path
+	switch ActionType(action) {
+	case ActionPlan, ActionReplan, ActionSpawn, ActionSpecialize:
+	default:
+		return "tool_call"
+	}
+	for _, c := range calls[1:] {
+		if c.Path != action {
+			return "tool_call"
+		}
+	}
+	return action
+}
+
+// executeVFSTool executes a VFS tool call from native function calling and cuts
+// the result to what the tool declares as its maximum.
 func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolMapping) (string, error) {
+	result, err := k.runVFSTool(proc, tc, mapping)
+	if err != nil {
+		return result, err
+	}
+	isMCP := strings.HasPrefix(mapping.VFSPath, mcpPathPrefix)
+	limit := 0
+	for i := range proc.nativeToolDefs {
+		if proc.nativeToolDefs[i].Name == tc.Name {
+			limit = proc.nativeToolDefs[i].MaxResultTokens
+			break
+		}
+	}
+	if limit == 0 && isMCP {
+		limit = mcpToolMaxResultTokens
+	}
+	return limitToolResult(result, limit, isMCP), nil
+}
+
+// limitToolResult cuts a result to maxTokens (0 = unlimited). Tools that cut
+// their own output add a notice after it; the margin keeps that notice.
+func limitToolResult(result string, maxTokens int, isMCP bool) string {
+	if maxTokens <= 0 {
+		return result
+	}
+	original := rnixctx.EstimateTokens(result)
+	if original <= maxTokens+maxTokens/10 {
+		return result
+	}
+	if isMCP {
+		// Half a JSON document is hard to read; cut the text inside instead.
+		if text := mcpResultText(result); text != "" {
+			result = text
+			original = rnixctx.EstimateTokens(result)
+		}
+	}
+	shown, cut := rnixctx.TruncateResult(result, maxTokens)
+	if !cut {
+		return result
+	}
+	return shown + rnixctx.FormatTruncationNotice(original, maxTokens, "")
+}
+
+// mcpResultText returns the text of an MCP tools/call result, or "" if it holds
+// anything else.
+func mcpResultText(result string) string {
+	var parsed struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal([]byte(result), &parsed) != nil {
+		return ""
+	}
+	var texts []string
+	for _, c := range parsed.Content {
+		if c.Type != "text" {
+			return ""
+		}
+		texts = append(texts, c.Text)
+	}
+	return strings.Join(texts, "\n")
+}
+
+func (k *KernelImpl) runVFSTool(proc *Process, tc llmToolCall, mapping toolMapping) (string, error) {
 	// Permission model (Story 54.1 — tool-level enforcement):
 	//   ① DeniedDevices blacklist — checked first, by device path (below).
 	//   ② MCP target — additive permit, path-gated against AllowedDevices (MCP
@@ -798,6 +919,13 @@ func (k *KernelImpl) executeVFSTool(proc *Process, tc llmToolCall, mapping toolM
 			}
 		}
 		data, err := k.vfsReadWithEvent(proc, fd, 1<<20)
+		// An MCP result longer than one read is JSON cut in the middle. Other
+		// devices return the same content again on every read.
+		for chunk := data; targetIsMCP && err == nil && len(chunk) == 1<<20; {
+			if chunk, err = k.vfsReadWithEvent(proc, fd, 1<<20); err == nil {
+				data = append(data, chunk...)
+			}
+		}
 		_ = k.vfsCloseWithEvent(proc, fd)
 		if err != nil {
 			return "", fmt.Errorf("read failed: %w", err)
@@ -992,7 +1120,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			errMsg := fmt.Sprintf("spawn rejected: maximum spawn depth %d reached (current depth %d). "+
 				"Child processes inherit your device restrictions and cannot gain new permissions by spawning deeper. "+
 				"Use complete to report your results with the devices you have", MaxSpawnDepth, proc.Depth)
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 			k.emitLog(proc, step, types.LogTool, errMsg, "spawn")
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "spawn_depth_exceeded", "depth": proc.Depth, "max_depth": MaxSpawnDepth}, nil, fmt.Errorf("%s", errMsg), time.Since(stepStart))
 			k.writeSpawnFailureStepRecord(proc, step, tc, errMsg, promptResult, rawResponseStr, resp, stepStart)
@@ -1048,7 +1176,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			loader, hasLoader := k.resolveSpawnAgentLoader(proc)
 			if !hasLoader {
 				errMsg := fmt.Sprintf("Agent error: agent %q requested but no agent loader configured", agentStr)
-				_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+				_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 				k.emitLog(proc, step, types.LogTool, errMsg, "spawn")
 				k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "spawn_error"}, nil, fmt.Errorf("%s", errMsg), time.Since(stepStart))
 				k.writeSpawnFailureStepRecord(proc, step, tc, errMsg, promptResult, rawResponseStr, resp, stepStart)
@@ -1062,7 +1190,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			ai, loadErr := loader(agentStr)
 			if loadErr != nil {
 				errMsg := fmt.Sprintf("Agent error: agent %q load failed: %v", agentStr, loadErr)
-				_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+				_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 				k.emitLog(proc, step, types.LogTool, errMsg, "spawn")
 				k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "spawn_error"}, nil, loadErr, time.Since(stepStart))
 				k.writeSpawnFailureStepRecord(proc, step, tc, errMsg, promptResult, rawResponseStr, resp, stepStart)
@@ -1082,7 +1210,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		childPID, err := k.Spawn(intentStr, agentInfo, childOpts)
 		if err != nil {
 			errMsg := fmt.Sprintf("Agent failed: %v", err)
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "spawn_error"}, nil, err, time.Since(stepStart))
 			k.writeSpawnFailureStepRecord(proc, step, tc, errMsg, promptResult, rawResponseStr, resp, stepStart)
 			if !isCancellation(err) {
@@ -1192,7 +1320,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		skillName, _ := tc.Input["skill"].(string)
 		if skillName == "" {
 			errMsg := "Skill error: empty skill name"
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 			k.emitLog(proc, step, types.LogTool, errMsg, "specialize")
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "specialize_error"}, nil, nil, time.Since(stepStart))
 			return true
@@ -1200,7 +1328,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		loader, hasLoader := k.resolveSpecializeSkillLoader(proc)
 		if !hasLoader {
 			errMsg := "Skill error: no skill loader configured"
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 			k.emitLog(proc, step, types.LogTool, errMsg, "specialize")
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "specialize_error"}, nil, nil, time.Since(stepStart))
 			return true
@@ -1220,7 +1348,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		skillInfo, loadErr := loader(skillName)
 		if loadErr != nil {
 			errMsg := fmt.Sprintf("Skill error: skill %q load failed: %v", skillName, loadErr)
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 			k.emitLog(proc, step, types.LogTool, errMsg, "specialize")
 			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "specialize_error", "skill": skillName}, nil, loadErr, time.Since(stepStart))
 			return true
@@ -1309,9 +1437,9 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		if k.diffMemory != nil {
 			var ac int
 			if k.stemMatcher != nil {
-				ac, _ = k.stemMatcher.AvailableCount()
+				ac, _ = k.stemMatcherFor(proc.ProjectConfig).AvailableCount()
 			}
-			k.diffMemory.Record(proc.Intent, allSkills, ac)
+			k.diffMemory.RecordIn(projectIDFor(proc.ProjectConfig, ""), proc.Intent, allSkills, ac)
 		}
 
 		if proc.lineage != nil {
@@ -1383,7 +1511,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 				proc.mu.Unlock()
 				k.emitEvent(proc, "SpecializeRollback", map[string]any{"skill": skillName, "reason": "context_full"}, nil, nil, 0)
 				errMsg := fmt.Sprintf("skill %q load failed: context full. The skill was NOT loaded. Try again after context is compacted.", skillName)
-				_ = k.appendToolResult(proc, step, tc.ID, tc.Name, errMsg)
+				_ = k.appendToolError(proc, step, tc.ID, tc.Name, errMsg)
 				k.emitLog(proc, step, types.LogTool, errMsg, "specialize")
 				k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "specialize_rollback", "skill": skillName}, nil, nil, time.Since(stepStart))
 				return true
@@ -1428,7 +1556,7 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 		}
 		matches, err := discoverSkills(proc, query, maxResults)
 		if err != nil {
-			_ = k.appendToolResult(proc, step, tc.ID, tc.Name, "ToolSearch error: "+err.Error())
+			_ = k.appendToolError(proc, step, tc.ID, tc.Name, "ToolSearch error: "+err.Error())
 			return true
 		}
 		resultStr := discoverResultJSON(query, matches)
@@ -1465,6 +1593,8 @@ func (k *KernelImpl) executeMetaAction(proc *Process, tc llmToolCall, mapping to
 			if k.callbacks != nil {
 				k.callbacks.OnStepComplete(proc.PID, step, "text", briefTextSummary(content), false, float64(stepDur.Microseconds())/1000.0)
 			}
+			k.writeStepRecord(proc, step, promptResult, rawResponseStr, resp,
+				"text", briefTextSummary(content), "", "", "", "", stepDur, nil)
 			// Story 66.2 (code-review D1): planning-disabled plan-as-text is a
 			// completion path too — a signal-kill here must not fake-complete.
 			reason, exitCode := k.completionVerdict(proc, "completed", 0)
@@ -1556,8 +1686,8 @@ func (k *KernelImpl) vfsCloseWithEvent(proc *Process, fd types.FD) error {
 // Without this, a step whose only LLM tool call is a failing Agent() would never
 // appear in the Timeline pane — executeMetaAction does not feed toolCallsAcc, and
 // reason.go's "tool_call" writeStepRecord path only fires when toolCallsAcc is
-// non-empty. The synthetic ToolCallRecord lets the IPC layer's HasError aggregation
-// (server_observe.hasToolCallError) light up the err marker on the step row.
+// non-empty. The synthetic ToolCallRecord lights up the err marker on the step
+// row (idxEntryFromRecord).
 func (k *KernelImpl) writeSpawnFailureStepRecord(proc *Process, step int, tc llmToolCall,
 	errMsg string, promptResult *rnixctx.PromptResult, rawResponseStr string,
 	resp *llmResponse, stepStart time.Time) {
@@ -1570,14 +1700,9 @@ func (k *KernelImpl) writeSpawnStepRecord(proc *Process, step int, tc llmToolCal
 	resp *llmResponse, stepStart time.Time) {
 
 	inputJSON, _ := json.Marshal(tc.Input)
-	rec := types.ToolCallRecord{
-		ID:     tc.ID,
-		Name:   tc.Name,
-		Path:   "spawn",
-		Input:  string(inputJSON),
-		Result: result,
-		Error:  errMsg,
-	}
+	outcome := metaResultText{text: cmp.Or(errMsg, result), isErr: errMsg != ""}
+	proc.metaResult = &outcome
+	rec := metaToolRecord(tc, string(ActionSpawn), outcome)
 	k.writeStepRecord(proc, step, promptResult, rawResponseStr, resp,
 		"spawn", briefTextSummary(result+errMsg),
 		"spawn", string(inputJSON), result, errMsg, time.Since(stepStart),
@@ -1656,4 +1781,17 @@ func (k *KernelImpl) resolveSpecializeSkillLoader(proc *Process) (func(string) (
 		return k.skillLoader, true
 	}
 	return nil, false
+}
+
+// resultPreview returns the start of a tool result for the log.
+func resultPreview(result string) string {
+	const limit = 500
+	if len(result) <= limit {
+		return result
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(result[end]) {
+		end--
+	}
+	return result[:end] + fmt.Sprintf("... (truncated, %d bytes total)", len(result))
 }

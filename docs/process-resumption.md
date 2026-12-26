@@ -4,7 +4,7 @@
 
 ## 为什么 Dead 不是终态
 
-2026-05-16 EchoMatrix 长任务诊断报告暴露了一个反复出现的痛点：明明磁盘上有完整的 `.rnix/data/steps/<uuid>/` 观察数据（`steps.jsonl` / `events.jsonl` / `ctx-profile.json` / `process-meta.json` / 可选 `checkpoint.json`），但 daemon 崩溃后 / 用户手动 kill 后 / 进程自然 complete 后却无法继续——状态机锁死了恢复入口。
+2026-05-16 EchoMatrix 长任务诊断报告暴露了一个反复出现的痛点：明明磁盘上有完整的观察数据（`~/.local/share/rnix/projects/<项目>/steps/<uuid>/` 下的 `steps.jsonl` / `events.jsonl` / `ctx-profile.json` / `process-meta.json` / 可选 `checkpoint.json`），但 daemon 崩溃后 / 用户手动 kill 后 / 进程自然 complete 后却无法继续——状态机锁死了恢复入口。
 
 对抗性审查后选定 **Bundle 1（A5 + B1 + C1）** 方案：
 
@@ -21,6 +21,7 @@
 | 续跑 | `rnix resume <uuid>` | 继承原 UUID | 挂起、退出或 daemon 崩溃后接着跑 |
 | 分叉 | `rnix resume --fork <uuid>` | 新 UUID + origin_uuid | git 式探索 |
 | 截断分叉 | `rnix resume --fork --from-step N <uuid>` | 新 UUID | 从历史中段重试 |
+| 从录制处分叉 | `rnix replay <id>` 中的 `fork` | 新 UUID | 从录制里看到的那一步继续；等同于带对应步数的 `--fork --from-step` |
 | Compose 节点 | `rnix compose resume --node <name>` | 复用上述 | DAG 失败节点单独恢复 |
 
 实现层面：
@@ -94,7 +95,7 @@ intent:
 
 ## 韧性与 gc 协同
 
-daemon 崩溃时来不及写最后的 checkpoint，此时用 `steps.jsonl` 里更新的步骤，最多丢失正在进行的那一步。checkpoint.json 也是 `.rnix/data/steps/<uuid>/` 下的文件之一，gc 清理 UUID 目录时一并清除——这是预期行为，因为 gc 只清 Dead/Zombie 进程（AC#3），而 Suspended/Running 进程永久豁免（用户主动 resume 之前 checkpoint 不会被回收）。
+daemon 崩溃时来不及写最后的 checkpoint，此时用 `steps.jsonl` 里更新的步骤，最多丢失正在进行的那一步。checkpoint.json 也是进程历史目录 `steps/<uuid>/` 下的文件之一，gc 清理 UUID 目录时一并清除——这是预期行为，因为 gc 只清 Dead/Zombie 进程（AC#3），而 Suspended/Running 进程永久豁免（用户主动 resume 之前 checkpoint 不会被回收）。
 
 gc 策略（Story 42.5）：
 
@@ -102,7 +103,7 @@ gc 策略（Story 42.5）：
 # ~/.config/rnix/config.yaml
 gc:
   retention_days: 30   # 删除 dead_at 早于 30 天的条目；0 = 关闭
-  max_entries: 500     # 保留最多 500 条历史；超出按 dead_at 升序清理；0 = 关闭
+  max_entries: 500     # 每个项目保留最多 500 条历史；超出按 dead_at 升序清理；0 = 关闭
   interval_seconds: 3600  # 后台扫描周期，最小 60，默认 3600 (1h)
 ```
 
@@ -143,7 +144,7 @@ rnix gc --json           # JSON 输出（隐含 --force）
 - `ErrNotFound: process data has been garbage collected (UUID xxx)`
   — gc 已自动清理。检查 `gc.retention_days` / `max_entries` 配置；如果想保留更久，调大数值并重启 daemon。
 - `ErrNotFound: no data found for UUID xxx: never spawned or never persisted`
-  — UUID 拼写错误，或被手动 `rm -rf .rnix/data/steps/<uuid>` 删除。`rnix ps --history` 查实际可用 UUID。
+  — UUID 拼写错误，或历史目录 `steps/<uuid>` 被手动删除。`rnix ps -a --uuid` 查实际可用 UUID。
 - `ErrInvalid: from_step N invalid (must be >= 0)`
   — `--from-step` 必须非负。
 - `ErrInvalid: from_step N exceeds total steps M`
@@ -151,11 +152,11 @@ rnix gc --json           # JSON 输出（隐含 --force）
 - `ErrInvalid: from_step N requires history path; checkpoint at step M (full snapshot, no partial replay); use --fork`
   — 不带 `--fork` 不能回退到别的步，加上 `--fork` 重试。
 - `ErrInvalid: process with UUID xxx is in Running state, cannot resume`
-  — 进程还在跑。先 `rnix kill -SIGPAUSE <pid>` 暂停，或等待 complete。
+  — 进程还在跑。先 `rnix suspend <pid>` 暂停，或等待 complete。
 
 ### Dashboard 显示
 
-- `rnix top`：默认隐藏 Dead 进程；按 `H` 显示历史视图，看完整 Resume 链路。
+- `rnix top`：默认隐藏 Dead 进程；历史记录用 `rnix ps -a --uuid` 或 `rnix dashboard` 查看。
 - `rnix dashboard`：Inspector → Lineage tab 显示 `OriginUUID` 链 + 截断标记（`Truncated=true` 表示链超 32 层或检测到循环）。
 - Process detail panel: 显示 `ResumedFromStep` 字段，方便分辨续跑还是新 spawn。
 

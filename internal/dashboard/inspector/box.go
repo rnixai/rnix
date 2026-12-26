@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/rnixai/rnix/internal/ui"
 )
@@ -147,12 +148,9 @@ func RenderBoxedSection(title, content, color string, colorBody bool, width int)
 	// area 还宽时截断标题让顶边停留在 innerWidth+2 列内（与 body 行宽对齐），
 	// 否则顶边会冲出右框，box 不再矩形。
 	maxTitleRunes := max(innerWidth-2, 1) // reserve 2 cols for "h + space" prefix and trailing space
-	titleRunes := []rune(title)
-	if len(titleRunes) > maxTitleRunes {
-		title = string(titleRunes[:maxTitleRunes])
-	}
+	title = runewidth.Truncate(title, maxTitleRunes, "")
 	titleSegment := h + " " + title + " "
-	titleSegRunes := utf8.RuneCountInString(titleSegment)
+	titleSegRunes := lipgloss.Width(titleSegment)
 	fillCount := max(innerWidth+2-titleSegRunes, 1)
 	top := tl + titleSegment + strings.Repeat(h, fillCount) + tr
 
@@ -162,7 +160,8 @@ func RenderBoxedSection(title, content, color string, colorBody bool, width int)
 
 	// Body lines（每行按 innerWidth 列硬切，长行走 ChunkRunes）
 	for line := range strings.SplitSeq(content, "\n") {
-		if utf8.RuneCountInString(line) == 0 {
+		line = displayLine(line)
+		if line == "" {
 			out.WriteString(borderStyle.Render(v))
 			out.WriteString(strings.Repeat(" ", innerWidth+2))
 			out.WriteString(borderStyle.Render(v))
@@ -171,7 +170,7 @@ func RenderBoxedSection(title, content, color string, colorBody bool, width int)
 		}
 		chunks := ChunkRunes(line, innerWidth)
 		for _, chunk := range chunks {
-			padCount := max(innerWidth-utf8.RuneCountInString(StripANSIApprox(chunk)), 0)
+			padCount := max(innerWidth-lipgloss.Width(chunk), 0)
 			out.WriteString(borderStyle.Render(v))
 			out.WriteString(" ")
 			if colorBody {

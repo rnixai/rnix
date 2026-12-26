@@ -31,7 +31,7 @@ func (c ProviderConfig) keyEnv() string {
 
 // origin returns scheme and host the provider's API key is sent to.
 func (c ProviderConfig) origin() string {
-	if c.BaseURL == "" || c.Driver == DriverGemini { // the gemini driver has no base_url
+	if c.BaseURL == "" {
 		return defaultOrigin[c.Driver]
 	}
 	u, err := url.Parse(c.BaseURL)

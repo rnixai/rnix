@@ -16,7 +16,7 @@ Claude CLI driver 通过以下顺序查找可用的 Claude CLI 二进制：
 
 ## Capability 探测行为
 
-Driver 在首次 `Call()` 或 `Stream()` 调用时懒执行探测，成功的结果会一直缓存：
+Driver 在第一个使用它的进程创建时执行探测，成功的结果会一直缓存：
 
 ```
 claude -p --help   # 5 秒超时
@@ -69,7 +69,20 @@ providers:
 ## 并发与超时
 
 - **`max_concurrency`**：限制同一 provider 同时进行的请求数。API provider 默认 4；CLI provider 的一次请求就是整个 agent 会话，因此默认不限。设为正数即可限制，超出的会话最多排队 60 秒，之后失败。
-- **`timeout_sec`**：CLI 连续多久没有输出就中止会话，默认 300 秒。CLI 执行长时间无输出的命令（例如构建）时，请调大。
+- **`timeout_sec`**：CLI 连续多久没有输出就中止会话，默认 15 分钟（claude 单条 Bash 命令最长 10 分钟，期间没有输出）。命令无输出的时间可能更长时，请调大。CLI 给出最终结果后还不退出的，最多再等 30 秒。
+- **`--max-steps`**：对 claude 和 qwen 会转成 CLI 自己的轮数上限，到达后进程以 `max_turns_reached` 挂起，恢复后重新计数。codex 和 cursor 的 CLI 没有这个参数，设置后不生效，Rnix 会发出 `MaxStepsNotEnforced` 事件并写日志警告。
+
+## 认证与环境变量
+
+CLI 用自己的登录状态，并继承 daemon 启动时的环境变量。`providers.yaml` 的 `api_key_env`、`base_url` 和项目 `.env` 里的变量都不会传给 CLI；配置了前两项时 daemon 日志会有警告。需要换环境变量时，先在 shell 中设置，再重启 daemon。
+
+## 让 CLI 启动的服务继续运行
+
+进程结束后，它启动的程序如果还在运行，会在一两分钟内被 daemon 当作残留清理掉，开发服务器、tmux server 也不例外。daemon 靠环境变量 `RNIX_PROC_UUID` 识别它们，要让服务留下来，启动时去掉这个变量，并让它脱离当前会话：
+
+```bash
+env -u RNIX_PROC_UUID setsid npm run dev >dev.log 2>&1 &
+```
 
 ## 故障排查
 

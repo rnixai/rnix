@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/rnixai/rnix/internal/config"
+	"github.com/rnixai/rnix/internal/types"
+	pkgskills "github.com/rnixai/rnix/skills"
 	"github.com/rnixai/rnix/vfs"
 )
 
@@ -19,10 +22,21 @@ type skillRequest struct {
 
 // SkillManageFile implements vfs.VFSFile for /dev/skills/manage.
 type SkillManageFile struct {
-	driver        *SkillManageDriver
-	result        string   // cached last operation result
-	callerDevices []string // injected from process context
+	driver     *SkillManageDriver
+	result     string // cached last operation result
+	projectDir string
+	callerPID  types.PID
 }
+
+// SetProjectConfig implements vfs.ProjectConfigAware.
+func (f *SkillManageFile) SetProjectConfig(cfg any) {
+	if pc, ok := cfg.(*config.ProjectConfig); ok && pc != nil {
+		f.projectDir = pc.ProjectDir
+	}
+}
+
+// SetCallerProcessInfo implements vfs.CallerProcessInfoAware.
+func (f *SkillManageFile) SetCallerProcessInfo(pid types.PID, _ int) { f.callerPID = pid }
 
 // Write processes a skill manage request (create/patch/delete).
 func (f *SkillManageFile) Write(_ context.Context, data []byte) error {
@@ -31,22 +45,28 @@ func (f *SkillManageFile) Write(_ context.Context, data []byte) error {
 		return fmt.Errorf("invalid skill manage request: %w", err)
 	}
 
-	callerDevices := f.callerDevices
+	manager, err := f.driver.managerFor(f.projectDir)
+	if err != nil {
+		return err
+	}
+	var allowed pkgskills.ToolCheck
+	if f.driver.checkTools != nil {
+		allowed = func(tools []string) error { return f.driver.checkTools(f.callerPID, tools) }
+	}
 
-	var err error
 	switch req.Action {
 	case "create":
 		if req.Body == "" {
 			return fmt.Errorf("body is required for create action")
 		}
-		err = f.driver.manager.Create(req.Name, req.Description, req.AllowedTools, req.Body, callerDevices)
+		err = manager.Create(req.Name, req.Description, req.AllowedTools, req.Body, allowed)
 	case "patch":
 		if req.Body == "" {
 			return fmt.Errorf("body is required for patch action")
 		}
-		err = f.driver.manager.Patch(req.Name, req.Body, callerDevices)
+		err = manager.Patch(req.Name, req.Body, allowed)
 	case "delete":
-		err = f.driver.manager.Delete(req.Name)
+		err = manager.Delete(req.Name)
 	default:
 		return fmt.Errorf("unknown action %q: must be create, patch, or delete", req.Action)
 	}

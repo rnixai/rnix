@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	rnixctx "github.com/rnixai/rnix/context"
@@ -97,12 +98,31 @@ Context message slots are nearly exhausted. Limit yourself to a single tool call
 func registerSections(proc *Process, k *KernelImpl, agentInstructions string) *rnixctx.SectionRegistry {
 	reg := rnixctx.NewSectionRegistry()
 
+	// A CLI provider runs its own agent loop with its own tools and context. It
+	// has no VFS devices, no spawn action, and the kernel clears none of its tool
+	// results, so instructions about these would only mislead it. The driver type
+	// is known by the first Build: the LLM device is open by then.
+	kernelLoop := func(compute func() string) func() string {
+		return func() string {
+			if proc.usesCLIDriver() {
+				return ""
+			}
+			return compute()
+		}
+	}
+
 	// --- Static cached sections (from embedded templates) ---
 	reg.Register("intro", func() string { return rnixctx.LoadSection("intro") }, true)
-	reg.Register("system_rules", func() string { return rnixctx.LoadSection("system_rules") }, true)
+	reg.Register("system_rules", func() string {
+		text := rnixctx.LoadSection("system_rules")
+		if proc.usesCLIDriver() {
+			text = withoutDeviceRules(text)
+		}
+		return text
+	}, true)
 	reg.Register("doing_tasks", func() string { return rnixctx.LoadSection("doing_tasks") }, true)
 	reg.Register("actions", func() string { return rnixctx.LoadSection("actions") }, true)
-	reg.Register("using_devices", func() string { return rnixctx.LoadSection("using_devices") }, true)
+	reg.Register("using_devices", kernelLoop(func() string { return rnixctx.LoadSection("using_devices") }), true)
 	reg.Register("tone_style", func() string { return rnixctx.LoadSection("tone_style") }, true)
 	reg.Register("output_efficiency", func() string { return rnixctx.LoadSection("output_efficiency") }, true)
 
@@ -194,17 +214,17 @@ The scratchpad directory is process-specific, isolated from the user's project, 
 	}, false)
 
 	// frc: Function Result Clearing guidance (CC-aligned)
-	reg.Register("frc", func() string {
+	reg.Register("frc", kernelLoop(func() string {
 		if proc.CompactionDisabled {
 			return ""
 		}
 		return `# Function Result Clearing
 
 Old device results may be automatically cleared from context to free up space. When working with device results, write down any important information you might need later in your response, as the original result may be cleared later.`
-	}, true)
+	}), true)
 
 	// spawn_guidance: guidance on when/how to spawn child processes
-	reg.Register("spawn_guidance", func() string {
+	reg.Register("spawn_guidance", kernelLoop(func() string {
 		if !proc.FeatureFlags.Planning {
 			return ""
 		}
@@ -228,7 +248,7 @@ Best practices:
 - Provide complete context to child processes — they do not inherit your conversation history
 - Prefer fewer, well-scoped child processes over many tiny ones
 - Monitor child process results and synthesize them into a coherent response`
-	}, true)
+	}), true)
 
 	// mcp_instructions: per-MCP-server usage instructions (CC-aligned)
 	reg.Register("mcp_instructions", func() string {
@@ -308,6 +328,8 @@ Best practices:
 	// there IS a semantic change that must reach the prompt immediately — the same
 	// contract Invalidate() expresses. No hidden byte churn: DetectSynergies sorts
 	// its inputs, so identical skill sets always render identically.
+	var synergyKey, synergyText string // last result: reading the skill files on every build is wasteful
+	var synergyMu sync.Mutex
 	reg.Register("loaded_skills", func() string {
 		proc.mu.Lock()
 		skills := make([]string, len(proc.Skills))
@@ -321,19 +343,23 @@ Best practices:
 		b.WriteString(strings.Join(skills, ", "))
 		b.WriteString(".\nSkill instructions are delivered out-of-band.\n")
 		// Synergy detection via skillLoader (needs SkillInfo objects)
-		if k.skillLoader != nil {
-			var skillInfos []*skillpkg.SkillInfo
-			for _, name := range skills {
-				if si, err := k.skillLoader(name); err == nil {
-					skillInfos = append(skillInfos, si)
+		synergyMu.Lock()
+		defer synergyMu.Unlock()
+		if key := strings.Join(skills, "\x00"); key != synergyKey {
+			synergyKey, synergyText = key, ""
+			if load := k.effectiveSkillLoader(proc.ProjectConfig); load != nil {
+				var skillInfos []*skillpkg.SkillInfo
+				for _, name := range skills {
+					if si, err := load(name); err == nil {
+						skillInfos = append(skillInfos, si)
+					}
+				}
+				if found := skillpkg.DetectSynergies(skillInfos); len(found) > 0 {
+					synergyText = "\n## Skill Synergies\n\n" + strings.Join(found, "\n")
 				}
 			}
-			synergyInstructions := skillpkg.DetectSynergies(skillInfos)
-			if len(synergyInstructions) > 0 {
-				b.WriteString("\n## Skill Synergies\n\n")
-				b.WriteString(strings.Join(synergyInstructions, "\n"))
-			}
 		}
+		b.WriteString(synergyText)
 		return b.String()
 	}, false)
 
@@ -397,6 +423,17 @@ Best practices:
 	}, false)
 
 	return reg
+}
+
+// withoutDeviceRules drops the rules about VFS device calls.
+func withoutDeviceRules(rules string) string {
+	var b strings.Builder
+	for line := range strings.Lines(rules) {
+		if !strings.Contains(line, "VFS device") {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
 }
 
 // buildMCPInstructionsSection formats MCP server instructions for the system prompt.

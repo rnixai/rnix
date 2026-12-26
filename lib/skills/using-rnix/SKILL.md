@@ -114,7 +114,7 @@ These are verified against the current rnix CLI. Arguments in `<>` are required,
 | List processes | `rnix ps` (`-a/--all` includes finished; `--uuid` shows UUIDs) |
 | Trace an agent's syscalls live | `rnix strace <pid>` |
 | Stop an agent | `rnix kill <pid>` |
-| Wait / observe completion | No public `rnix wait` command; use `rnix ps -a`, `rnix strace <pid>`, or compose dependency waits |
+| Wait for completion | `rnix wait <pid>` exits with the exit code of the agent (`--timeout <d>` gives up with 124) |
 | Suspend / resume | `rnix suspend <pid>` · `rnix resume <uuid>` |
 | Fork from history (explore) | `rnix resume --fork <uuid>` |
 | Apply a high-level intent | `rnix apply "<intent>"` (add `-y` to skip the confirm step) |

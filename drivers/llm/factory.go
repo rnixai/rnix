@@ -2,10 +2,12 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rnixai/rnix/internal/childenv"
@@ -30,34 +32,36 @@ func CreateDriver(cfg ProviderConfig) (LLMDriver, error) {
 func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLMDriver, error) {
 	childenv.Hide(cfg.keyEnv()) // programs started by agents do not get the key
 	if cfg.SandboxMode != "" && cfg.Driver != DriverCodexCLI {
-		log.Printf("[llm] warning: provider %q (%s): sandbox_mode=%q ignored — "+
+		warnConfig("provider %q (%s): sandbox_mode=%q ignored — "+
 			"sandbox_mode applies only to codex-cli",
 			cfg.Name, cfg.Driver, cfg.SandboxMode)
 	}
 	if cfg.ReasoningSummary != "" && cfg.Driver != DriverOpenAIResponses {
-		log.Printf("[llm] warning: provider %q (%s): reasoning_summary=%q ignored — "+
+		warnConfig("provider %q (%s): reasoning_summary=%q ignored — "+
 			"reasoning_summary applies only to the openai-responses driver",
 			cfg.Name, cfg.Driver, cfg.ReasoningSummary)
 	}
 	if cfg.MaxTokensField != "" && cfg.Driver == DriverOpenAIResponses {
-		log.Printf("[llm] warning: provider %q (%s): max_tokens_field=%q ignored — "+
+		warnConfig("provider %q (%s): max_tokens_field=%q ignored — "+
 			"the Responses API has only max_output_tokens (max_tokens maps to it)",
 			cfg.Name, cfg.Driver, cfg.MaxTokensField)
 	} else if cfg.MaxTokensField != "" && cfg.Driver != DriverOpenAI {
-		log.Printf("[llm] warning: provider %q (%s): max_tokens_field=%q ignored — "+
+		warnConfig("provider %q (%s): max_tokens_field=%q ignored — "+
 			"max_tokens_field applies only to the openai driver",
 			cfg.Name, cfg.Driver, cfg.MaxTokensField)
 	}
 	if cfg.ThinkingBinding != "" && cfg.Driver != DriverAnthropic {
-		log.Printf("[llm] warning: provider %q (%s): thinking_binding=%q ignored — "+
+		warnConfig("provider %q (%s): thinking_binding=%q ignored — "+
 			"thinking_binding applies only to the anthropic driver",
 			cfg.Name, cfg.Driver, cfg.ThinkingBinding)
 	}
 	if (cfg.ThinkingMode != "" || cfg.ThinkingDisplay != "") && cfg.Driver != DriverAnthropic {
-		log.Printf("[llm] warning: provider %q (%s): thinking_mode=%q / thinking_display=%q ignored — "+
+		warnConfig("provider %q (%s): thinking_mode=%q / thinking_display=%q ignored — "+
 			"they apply only to the anthropic driver",
 			cfg.Name, cfg.Driver, cfg.ThinkingMode, cfg.ThinkingDisplay)
 	}
+
+	warnIgnoredCLIFields(cfg)
 
 	switch cfg.Driver {
 	case DriverClaudeCLI:
@@ -104,7 +108,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		// NOT fake support: reasoning_effort is a no-op here, with a warning so
 		// the user knows to express it via the model name instead.
 		if cfg.ReasoningEffort != "" {
-			log.Printf("[llm] warning: provider %q (cursor-cli): reasoning_effort=%q ignored — "+
+			warnConfig("provider %q (cursor-cli): reasoning_effort=%q ignored — "+
 				"Cursor CLI expresses thinking level via the model-name suffix "+
 				"(e.g. default_model: sonnet-4.5-thinking-high), not a separate effort flag",
 				cfg.Name, cfg.ReasoningEffort)
@@ -131,7 +135,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		// Qwen3-Coder has no reasoning-effort concept (non-thinking only). We do
 		// NOT fake support: reasoning_effort is a no-op here, with a warning.
 		if cfg.ReasoningEffort != "" {
-			log.Printf("[llm] warning: provider %q (qwen-cli): reasoning_effort=%q ignored — "+
+			warnConfig("provider %q (qwen-cli): reasoning_effort=%q ignored — "+
 				"Qwen3-Coder has no reasoning-effort concept (non-thinking only)",
 				cfg.Name, cfg.ReasoningEffort)
 		}
@@ -160,7 +164,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		if cfg.SandboxMode != "" {
 			opts = append(opts, CodexWithSandboxMode(cfg.SandboxMode))
 			if cfg.SandboxMode == "danger-full-access" {
-				log.Printf("[llm] warning: provider %q (codex-cli): sandbox_mode=danger-full-access disables Codex sandboxing; use only for trusted projects/worktrees",
+				warnConfig("provider %q (codex-cli): sandbox_mode=danger-full-access disables Codex sandboxing; use only for trusted projects/worktrees",
 					cfg.Name)
 			}
 		}
@@ -184,7 +188,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			if key := envLookup(cfg.APIKeyEnv); key != "" {
 				opts = append(opts, WithOpenAIKey(key))
 			} else {
-				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				warnConfig("provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
 				opts = append(opts, WithOpenAIMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
@@ -211,7 +215,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			if key := envLookup(cfg.APIKeyEnv); key != "" {
 				opts = append(opts, WithOpenAIKey(key))
 			} else {
-				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				warnConfig("provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
 				opts = append(opts, WithOpenAIMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
@@ -231,6 +235,12 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		if cfg.DefaultModel != "" {
 			opts = append(opts, WithGeminiModel(cfg.DefaultModel))
 		}
+		if cfg.BaseURL != "" {
+			opts = append(opts, WithGeminiBaseURL(cfg.BaseURL))
+		}
+		if cfg.MaxTokens > 0 {
+			opts = append(opts, WithGeminiMaxTokens(cfg.MaxTokens))
+		}
 		if cfg.ThinkingBudget > 0 {
 			opts = append(opts, WithGeminiThinkingBudget(cfg.ThinkingBudget))
 		}
@@ -241,7 +251,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			if key := envLookup(cfg.APIKeyEnv); key != "" {
 				opts = append(opts, WithGeminiAPIKey(key))
 			} else {
-				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				warnConfig("provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
 				opts = append(opts, WithGeminiMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
@@ -277,14 +287,14 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			default:
 				// Story 79.3 AC4: block_binding is a 400 with thinking off or
 				// non-adaptive, so strict mode is skipped for this provider.
-				log.Printf("[llm] warning: provider %q: thinking_binding=%q has no effect with thinking_mode=%q "+
+				warnConfig("provider %q: thinking_binding=%q has no effect with thinking_mode=%q "+
 					"(prefix_mismatch_behavior requires adaptive thinking)", cfg.Name, cfg.ThinkingBinding, cfg.ThinkingMode)
 			}
 		}
 		if cfg.ThinkingMode == "enabled" && cfg.ThinkingBudget <= 0 {
 			// Story 79.1 AC3: the API requires budget_tokens >= 1024 for type
 			// "enabled". Sent as-is (passthrough); the API reports the error.
-			log.Printf("[llm] warning: provider %q: thinking_mode=enabled without thinking_budget — "+
+			warnConfig("provider %q: thinking_mode=enabled without thinking_budget — "+
 				"the API requires budget_tokens >= 1024", cfg.Name)
 		}
 		if cfg.BaseURL != "" {
@@ -294,7 +304,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 			if key := envLookup(cfg.APIKeyEnv); key != "" {
 				opts = append(opts, WithAnthropicKey(key))
 			} else {
-				log.Printf("[llm] warning: provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
+				warnConfig("provider %q: API key env var %s not set", cfg.Name, cfg.APIKeyEnv)
 				opts = append(opts, WithAnthropicMissingKeyEnv(cfg.APIKeyEnv))
 			}
 		}
@@ -312,7 +322,7 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 		// responses) — no-op with a warning, mirroring the cursor-cli/qwen-cli
 		// pattern above.
 		if cfg.ReasoningEffort != "" {
-			log.Printf("[llm] warning: provider %q (replay): reasoning_effort=%q ignored — "+
+			warnConfig("provider %q (replay): reasoning_effort=%q ignored — "+
 				"replay has no reasoning-effort concept (deterministic scripted responses)",
 				cfg.Name, cfg.ReasoningEffort)
 		}
@@ -320,6 +330,45 @@ func CreateDriverWithEnv(cfg ProviderConfig, envLookup func(string) string) (LLM
 
 	default:
 		return nil, fmt.Errorf("unsupported driver type: %q", cfg.Driver)
+	}
+}
+
+// warnIgnoredCLIFields reports settings a CLI provider does not use. The CLI
+// brings its own login and endpoint and inherits the daemon's environment.
+func warnIgnoredCLIFields(cfg ProviderConfig) {
+	if !IsCLIDriver(cfg.Driver) {
+		return
+	}
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{
+		{"api_key_env", cfg.APIKeyEnv != ""},
+		{"base_url", cfg.BaseURL != ""},
+		{"max_tokens", cfg.MaxTokens > 0},
+		{"thinking_budget", cfg.ThinkingBudget > 0},
+	} {
+		if f.set {
+			warnConfig("provider %q (%s): %s ignored — the CLI uses its own login and settings (set variables in the environment the daemon starts with)",
+				cfg.Name, cfg.Driver, f.name)
+		}
+	}
+	if cfg.Driver == DriverCursorCLI && len(cfg.ExtraArgs) > 0 {
+		warnConfig("provider %q (cursor-cli): extra_args ignored — it applies to claude-cli, codex-cli and qwen-cli", cfg.Name)
+	}
+	if cfg.Driver != DriverClaudeCLI && cfg.PermissionMode != "" {
+		warnConfig("provider %q (%s): permission_mode ignored — it applies only to claude-cli", cfg.Name, cfg.Driver)
+	}
+}
+
+// configWarnings holds the warnings already logged. A project's drivers are
+// created again on every spawn, which would repeat them each time.
+var configWarnings sync.Map
+
+func warnConfig(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if _, seen := configWarnings.LoadOrStore(msg, true); !seen {
+		log.Print("[llm] warning: " + msg)
 	}
 }
 
@@ -338,7 +387,7 @@ func RegisterProviders(cfg *ProvidersConfig, driverReg *DriverRegistry, devReg D
 		}
 
 		vfsPath := "/dev/llm/" + pc.Name
-		if err := devReg.Register(vfsPath, FileFactory(driver, vfsPath, pc.Mode)); err != nil {
+		if err := devReg.Register(vfsPath, observedFactory(driver, vfsPath, pc, driverReg)); err != nil {
 			return fmt.Errorf("provider %q: device registry: %w", pc.Name, err)
 		}
 	}
@@ -352,6 +401,22 @@ func RegisterProviders(cfg *ProvidersConfig, driverReg *DriverRegistry, devReg D
 
 	return nil
 }
+
+// observedFactory is FileFactory with request outcomes reported to the registry.
+func observedFactory(driver LLMDriver, vfsPath string, pc ProviderConfig, reg *DriverRegistry) vfs.VFSFileFactory {
+	open := FileFactory(driver, vfsPath, pc.Mode)
+	return func(subpath string, flags vfs.OpenFlag, workDir string) (vfs.VFSFile, error) {
+		f, err := open(subpath, flags, workDir)
+		if lf, ok := f.(*LLMFile); ok {
+			lf.onResult = func(err error) { reg.observeResult(pc.Name, err) }
+		}
+		return f, err
+	}
+}
+
+// healthRetryDelays are the waits before a failed health check is repeated: a
+// provider that was slow or unreachable at startup must not stay unhealthy.
+var healthRetryDelays = []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}
 
 // RunHealthChecks performs async health checks on all registered providers
 // that implement the HealthChecker interface. CLI-based drivers are marked unchecked.
@@ -368,16 +433,33 @@ func RunHealthChecks(cfg *ProvidersConfig, reg *DriverRegistry, timeout time.Dur
 			// CLI drivers (claude-cli, cursor-cli) don't support health check
 			continue
 		}
-		go func(name string, checker HealthChecker) {
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			if err := checker.HealthCheck(ctx); err != nil {
-				reg.SetHealth(name, HealthStatusUnhealthy)
-				log.Printf("[llm] provider %q: health check failed: %v", name, err)
-			} else {
-				reg.SetHealth(name, HealthStatusHealthy)
-				log.Printf("[llm] provider %q: healthy", name)
-			}
-		}(pc.Name, hc)
+		go checkHealth(pc.Name, hc, reg, timeout, healthRetryDelays)
 	}
+}
+
+// checkHealth records the state of one provider and schedules the next check
+// after a failure that may pass.
+func checkHealth(name string, checker HealthChecker, reg *DriverRegistry, timeout time.Duration, retry []time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := checker.HealthCheck(ctx)
+	if err == nil {
+		reg.SetHealth(name, HealthStatusHealthy)
+		log.Printf("[llm] provider %q: healthy", name)
+		return
+	}
+	if missing, ok := errors.AsType[missingKeyError](err); ok {
+		reg.SetHealth(name, HealthStatusUnconfigured)
+		log.Printf("[llm] provider %q: not checked: %s is not set in the daemon's environment", name, string(missing))
+		return
+	}
+	if len(retry) < len(healthRetryDelays) && reg.GetHealth(name) == HealthStatusHealthy {
+		return // a real request went through since the first check
+	}
+	reg.SetHealth(name, HealthStatusUnhealthy)
+	log.Printf("[llm] provider %q: health check failed: %v", name, err)
+	if errors.Is(err, ErrAuth) || len(retry) == 0 {
+		return
+	}
+	time.AfterFunc(retry[0], func() { checkHealth(name, checker, reg, timeout, retry[1:]) })
 }

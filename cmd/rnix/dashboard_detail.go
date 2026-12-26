@@ -14,6 +14,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/rnixai/rnix/internal/dashboard/detail"
@@ -74,16 +76,34 @@ func (m dashboardModel) renderDetailPane(width, height int) string {
 		borderColor = lipgloss.Color(ui.ColorAgent)
 	}
 
-	innerW := max(width-2, 1)
+	lines := m.detailLines(max(width-2, 1), isActive)
+	page, pos := scrollLines(lines[1:], m.detail.Scroll, max(height-3, 1))
+	title := lines[0]
+	if pos != "" {
+		title += " | " + pos
+	}
+	content := title + "\n" + strings.Join(page, "\n")
 
+	return renderFixedPanel(content, width, height, borderColor)
+}
+
+// detailLines returns the pane content, the title line first.
+func (m dashboardModel) detailLines(innerW int, isActive bool) []string {
 	content := detail.Render(m.detail, detail.RenderContext{
 		SelectedPID:     m.selectedPID,
 		SelectedUUID:    m.selectedUUID,
 		IsActive:        isActive,
 		HeartbeatStatus: m.heartbeatStatus,
 	}, innerW)
+	return strings.Split(strings.TrimRight(content, "\n"), "\n")
+}
 
-	return renderFixedPanel(content, width, height, borderColor)
+// handleDetailKey scrolls the Detail pane.
+func (m dashboardModel) handleDetailKey(key string) (dashboardModel, bool) {
+	total := len(m.detailLines(max(m.width-2, 1), true)) - 1
+	offset, handled := scrollKey(key, m.detail.Scroll, total, max(m.rightPaneInnerHeight()-1, 1))
+	m.detail.Scroll = offset
+	return m, handled
 }
 
 // truncateUUID is a thin wrapper around detail.TruncateUUID (Story 38-5 PR11 Step 4(c))

@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `rnix ps -a` shows past processes without a running daemon, `rnix strace` works
+  on ended processes, and `rnix --version` prints the version.
+- WebFetch and web search use the proxy from `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY`. WebFetch checks the address of a page before it asks the proxy for it.
+- gemini providers support `base_url` and `max_tokens`.
+- Compose files: `skills`, `candidates`, `sla` and `max_parallel` take effect. A node
+  starts as soon as the nodes it depends on are done.
+- Dashboard: `f` forks a process, the detail pane and the help scroll, and
+  `RNIX_ASCII=1` applies everywhere.
+- `rnix skill update --force` allows a downgrade. Without it, an older version in the
+  registry is not installed.
+
+### Changed
+
+- **Compose files with unknown fields are rejected** instead of ignoring them. Use the
+  prefix `x-` for your own fields. `context_budget` never had an effect; use
+  `max_tokens`.
+- **`timeout_ms` in compose files limits the whole run of a node**, including the time
+  it is paused.
+- **`--max-steps` applies to claude and qwen**, as the number of turns of the CLI. This
+  includes the limit of 90 steps for the sub-tasks of `rnix apply`. codex and cursor
+  have no such option; the event `MaxStepsNotEnforced` says so.
+- **`kill`, `suspend`, `resume`, `strace`, `log`, `record` and `top` exit with 1 on
+  failure**, and all but `top` print an error object with `--json`. `kill --json`
+  prints `{"pid", "signal"}`.
+- **`rnix replay` forks through resume**, with the commands `append`, `show`, `continue`
+  and `cancel`. `set prompt`, `remove` and `replace` are gone.
+- A CLI provider may be silent for 15 minutes instead of 5 before it counts as hung.
+- A supervisor waits before repeated restarts of a child (up to 30 seconds), and
+  `max_restarts: N` allows N restarts.
+- When the API rejects a request as too long, the context is compacted and the
+  request sent once more. Compaction counts towards tokens and cost.
+- Results of all tools are cut at their declared limit; for MCP tools it is 25,000
+  tokens.
+- SkillManage writes to the project of the calling process, and refuses to outside
+  of a project or for tools that the caller does not have.
+- The default agent remembers which skills helped per project.
+- `memory.inject.order` accepts only `global_first` and `project_first`.
+  `overflow_policy`, which had no effect, is gone.
+- Unknown fields in `providers.yaml` are reported in the daemon log.
+- The daemon log is rotated at 10 MiB.
+
+### Fixed
+
+- **Tools**: Grep searches files with very long lines and over 50 MB; Read, Grep and
+  Glob can be cancelled and do not hang on named pipes; Bash accepts `timeout` as
+  `"30s"` and reports invalid arguments instead of running them as a command.
+- **MCP**: a server that hangs is restarted, one huge result fails only its own call,
+  and all pages of `tools/list` are read.
+- **Scheduled tasks** do not overlap, and an expression that never matches is an error.
+- **LSP** requests have time limits and no longer block other directories.
+- SkillManage could delete the whole skill directory when given the name `.`.
+- **LLM providers**: errors for invalid keys, daily quotas and long contexts are
+  recognised for gemini; a failed tool call is marked as failed for the model; large
+  integers in tool arguments keep their digits (not with gemini); codex runs outside
+  of git repositories and its file changes, searches and MCP calls appear as steps;
+  very long prompts reach the CLIs.
+- **Compose, scripts and intents**: failed and skipped nodes are shown with their
+  reason, `ok` in the JSON output is accurate, `compose resume` runs nodes that never
+  started, and quotes, empty strings and `parallel` errors work in scripts.
+- **agtest** ends its agents after a timeout or Ctrl-C.
+- **Dashboard**: cache hit rates never exceed 100%, times leave out pauses, failed
+  requests are retried, narrow terminals no longer crash it, and Ctrl+C works
+  everywhere.
+- Stopping the daemon waits for all processes at once instead of one by one.
+- A resumed process is watched by the immune system again.
+- `rnix doctor` checks the providers of the project, and `RNIX_ENV` applies to
+  `rnix run`.
+
 ## [0.19.0] - 2026-12-25
 
 Theme: **Pick Up Where You Left Off** — processes on CLI providers continue their session, finished processes take a fraction of the disk space, and agents reach less by default.

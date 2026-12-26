@@ -1,12 +1,14 @@
 package memory
 
 import (
+	"slices"
 	"strings"
 )
 
 // BuildMemoryBlock builds the memory section content for system prompt injection.
 // Returns empty string if no memory entries exist in either scope.
-// Output order: global memory first, then project memory (project is closer to conversation).
+// Global memory comes first, then project memory, unless memory.inject.order is
+// "project_first".
 func BuildMemoryBlock(store *MemoryStore, projectDir string) string {
 	globalSnap := store.Snapshot("global_memory", "")
 	projectSnap := store.Snapshot("memory", projectDir)
@@ -17,19 +19,17 @@ func BuildMemoryBlock(store *MemoryStore, projectDir string) string {
 	var b strings.Builder
 	b.WriteString("# Memory\n\nKnowledge accumulated from previous sessions. Use this context but verify against current code state.\n\n")
 
+	var parts []string
 	if globalSnap != "" {
-		b.WriteString("## Global Memory\n\n")
-		b.WriteString(globalSnap)
-		b.WriteString("\n")
-	}
-	if globalSnap != "" && projectSnap != "" {
-		b.WriteString("\n---\n\n")
+		parts = append(parts, "## Global Memory\n\n"+globalSnap+"\n")
 	}
 	if projectSnap != "" {
-		b.WriteString("## Project Memory\n\n")
-		b.WriteString(projectSnap)
-		b.WriteString("\n")
+		parts = append(parts, "## Project Memory\n\n"+projectSnap+"\n")
 	}
+	if store.cfg.Inject.Order == "project_first" {
+		slices.Reverse(parts)
+	}
+	b.WriteString(strings.Join(parts, "\n---\n\n"))
 
 	return b.String()
 }

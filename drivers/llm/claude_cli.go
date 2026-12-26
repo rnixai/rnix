@@ -30,6 +30,9 @@ const (
 	// Claude Code CLI tasks vary widely (simple: ~5s, complex with tool use: 2-3min).
 	// 5 minutes provides headroom for multi-turn agentic tasks.
 	DefaultTimeout = 5 * time.Minute
+	// CLIDefaultTimeout is how long a CLI may print nothing. It has to outlast
+	// a silent foreground command: Claude Code allows one to run 10 minutes.
+	CLIDefaultTimeout = 15 * time.Minute
 	// DefaultPermissionMode is the default Claude CLI --permission-mode value.
 	// "bypassPermissions" matches the daemon-managed, no-TTY agent loop.
 	DefaultPermissionMode = "bypassPermissions"
@@ -219,7 +222,7 @@ func NewClaudeCliDriver(opts ...ClaudeCliOption) *ClaudeCliDriver {
 	d := &ClaudeCliDriver{
 		cliCommand:        "claude",
 		defaultModel:      DefaultModel,
-		defaultTimeout:    DefaultTimeout,
+		defaultTimeout:    CLIDefaultTimeout,
 		cmdBuilder:        defaultCommandBuilder,
 		permissionMode:    DefaultPermissionMode,
 		fallbackBins:      []string{"claude", "openclaude"},
@@ -272,10 +275,10 @@ type claudeRateLimitInfo struct {
 }
 
 // claudeFailure classifies an error result. limit is the last rate_limit_event
-// of the session, if any: it is the only source of the reset time, which lets
-// the kernel wake the process by itself. It returns nil when nothing matches.
+// of the session, if any: it is the best source of the reset time, which lets
+// the kernel wake the process by itself.
 func claudeFailure(msg string, limit *claudeRateLimitInfo) error {
-	code, sentinel := classifyCliError(msg)
+	_, sentinel := classifyCliError(msg)
 	kind, limited := RateLimitKindOf(sentinel)
 	rejected := limit != nil && limit.Status == "rejected" && limit.OverageStatus != "allowed" && limit.OverageStatus != "allowed_warning"
 	if rejected && (sentinel == nil || limited && kind == KindQuota) {
@@ -284,14 +287,45 @@ func claudeFailure(msg string, limit *claudeRateLimitInfo) error {
 			resetsAt = o // either window reopening lets requests through
 		}
 		if resetsAt > 0 {
-			return NewLLMError("claude", 429, NewRateLimitErrorWithWait(KindQuota, "", 0, time.Unix(int64(resetsAt), 0), "cli_event"))
+			return NewLLMError("claude", 429, NewRateLimitErrorWithWait(KindQuota, msg, 0, time.Unix(int64(resetsAt), 0), "cli_event"))
 		}
-		return NewLLMError("claude", 429, NewRateLimitError(KindQuota, ""))
+		return NewLLMError("claude", 429, NewRateLimitError(KindQuota, msg))
 	}
-	if sentinel != nil {
-		return NewLLMError("claude", code, sentinel)
+	return cliReportedError("claude", msg)
+}
+
+// systemFrameData builds the event data of a CLI `system` frame. The init
+// frame has fixed fields. The many other subtypes (status, task and hook
+// notices, retries, ...) differ in shape, so their plain values are copied and
+// long text is cut.
+func systemFrameData(line []byte, subtype, sessionID string, tools []string) map[string]any {
+	data := map[string]any{"subtype": subtype}
+	if subtype != "init" {
+		var frame map[string]any
+		_ = json.Unmarshal(line, &frame)
+		for k, v := range frame {
+			switch v := v.(type) {
+			case string:
+				if v != "" {
+					data[k] = strings.ToValidUTF8(v[:min(len(v), 300)], "")
+				}
+			case bool, float64:
+				data[k] = v
+			}
+		}
+		delete(data, "type")
+		delete(data, "uuid")
+		// Hook notices come before the CLI has opened the conversation.
+		delete(data, "session_id")
+		return data
 	}
-	return nil
+	if sessionID != "" {
+		data["session_id"] = sessionID
+	}
+	if len(tools) > 0 {
+		data["tools"] = tools
+	}
+	return data
 }
 
 // claudeOutputTokenDetail is Anthropic wire usage.output_tokens_details
@@ -424,13 +458,7 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 				}
 				return nil, e
 			}
-			if failure := claudeFailure(errMsg, limit); failure != nil {
-				return nil, failure
-			}
-			if err != nil {
-				return nil, NewLLMError("claude", 0, fmt.Errorf("cli error (exit %d): %s", cmd.ProcessState.ExitCode(), errMsg))
-			}
-			return nil, NewLLMError("claude", 0, fmt.Errorf("%s", errMsg))
+			return nil, claudeFailure(errMsg, limit)
 		}
 		if cliResp.Result == "" {
 			return nil, NewLLMError("claude", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
@@ -451,10 +479,18 @@ func (d *ClaudeCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 
 	// stdout has no valid JSON — fall back to stderr
 	if err != nil {
-		return nil, NewLLMError("claude", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), stderr.String()))
+		return nil, NewLLMError("claude", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), cliErrorText(stderr.String())))
 	}
 
 	return nil, NewLLMError("claude", 0, fmt.Errorf("invalid json in stdout"))
+}
+
+// claudeMessageUsage is the token usage of one API round-trip.
+type claudeMessageUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
 }
 
 // claudeStreamEvent is the JSON structure for a single stream-json line.
@@ -477,12 +513,7 @@ type claudeStreamEvent struct {
 		// on `assistant` frames; used to emit a mid-stream "usage" StreamEvent
 		// so the kernel can preview token growth during a long CLI session
 		// instead of seeing 0 until the final `result`.
-		Usage struct {
-			InputTokens              int `json:"input_tokens"`
-			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-			OutputTokens             int `json:"output_tokens"`
-		} `json:"usage,omitzero"`
+		Usage claudeMessageUsage `json:"usage,omitzero"`
 	} `json:"message,omitzero"`
 	Tools        []string        `json:"tools,omitempty"` // system:init tools list
 	Event        json.RawMessage `json:"event,omitempty"` // raw API event for stream_event type
@@ -632,6 +663,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 		}
 
 		var limit *claudeRateLimitInfo
+		reported := make(map[string]claudeMessageUsage) // usage already sent, by message ID
 		scanner := newStreamScanner(scannerSrc)
 		for scanner.Scan() {
 			idle.Reset()
@@ -651,17 +683,10 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 
 			switch evt.Type {
 			case "system":
-				data := map[string]any{"subtype": evt.Subtype}
-				if evt.Subtype == "init" && evt.SessionID != "" {
-					data["session_id"] = evt.SessionID
-				}
-				if len(evt.Tools) > 0 {
-					data["tools"] = evt.Tools
-				}
 				se := StreamEvent{
 					Type:    "system",
 					Content: evt.Subtype,
-					Data:    data,
+					Data:    systemFrameData(line, evt.Subtype, evt.SessionID, evt.Tools),
 				}
 				select {
 				case ch <- se:
@@ -717,9 +742,26 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 				// are excluded to keep the tally consistent with the final `result`
 				// usage and to avoid touching the subagentTracker route. Skipped when
 				// the message carried no usage (older CLIs / non-final assistant frames).
+				// The CLI sends one frame per content block and repeats the
+				// message's usage in each, so only the part not yet reported
+				// for this message counts.
 				if evt.ParentToolUseID == "" {
-					uin := evt.Message.Usage.InputTokens
-					uout := evt.Message.Usage.OutputTokens
+					usage := evt.Message.Usage
+					if id := evt.Message.ID; id != "" {
+						seen := reported[id]
+						reported[id] = claudeMessageUsage{
+							InputTokens:              max(usage.InputTokens, seen.InputTokens),
+							CacheReadInputTokens:     max(usage.CacheReadInputTokens, seen.CacheReadInputTokens),
+							CacheCreationInputTokens: max(usage.CacheCreationInputTokens, seen.CacheCreationInputTokens),
+							OutputTokens:             max(usage.OutputTokens, seen.OutputTokens),
+						}
+						usage.InputTokens = reported[id].InputTokens - seen.InputTokens
+						usage.CacheReadInputTokens = reported[id].CacheReadInputTokens - seen.CacheReadInputTokens
+						usage.CacheCreationInputTokens = reported[id].CacheCreationInputTokens - seen.CacheCreationInputTokens
+						usage.OutputTokens = reported[id].OutputTokens - seen.OutputTokens
+					}
+					uin := usage.InputTokens
+					uout := usage.OutputTokens
 					if uin != 0 || uout != 0 {
 						select {
 						case ch <- StreamEvent{
@@ -727,8 +769,8 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 							TokensUsed:               uin + uout,
 							InputTokens:              uin,
 							OutputTokens:             uout,
-							CachedInputTokens:        evt.Message.Usage.CacheReadInputTokens,
-							CacheCreationInputTokens: evt.Message.Usage.CacheCreationInputTokens,
+							CachedInputTokens:        usage.CacheReadInputTokens,
+							CacheCreationInputTokens: usage.CacheCreationInputTokens,
 						}:
 						case <-ctx.Done():
 							return
@@ -795,16 +837,14 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 						}
 						se.Err = e
 					} else {
-						if se.Err = claudeFailure(errMsg, limit); se.Err == nil {
-							se.Err = NewLLMError("claude", 0, errors.New(errMsg))
-						}
+						se.Err = claudeFailure(errMsg, limit)
 					}
 				} else if evt.Result == "" {
 					se.Type = "error"
 					se.Err = NewLLMError("claude", 0, fmt.Errorf("response truncated: no result (possible max_turns limit)"))
 				}
 				sendFinal(parent, ch, se)
-				_ = cmd.Wait()
+				waitAfterResult(cmd, scannerSrc, cancel)
 				// 56.3 raw capture：result 事件路径，scanner 已读完 stream-json，
 				// rawStdoutBuf 已累积原样字节；cmd.Wait 拿到 exit code → 填 Response。
 				if sink != nil && rawCap != nil {
@@ -820,7 +860,7 @@ func (d *ClaudeCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 		// No result event received — check exit code and stderr for error details
 		// Always an error: text streamed so far is not a finished answer.
 		waitErr := cmd.Wait()
-		stderrText := strings.TrimSpace(stderrBuf.String())
+		stderrText := cliErrorText(stderrBuf.String())
 		var endErr error
 		switch {
 		case IsStreamTimeout(ctx):
@@ -948,6 +988,19 @@ func (d *ClaudeCliDriver) buildArgs(req LLMRequest, outputFormat string) ([]stri
 	return args, sysPromptFile, nil
 }
 
+// skillsHome returns the directory in which the CLI can read the skill files,
+// or "" when it has none: the CLI lacks --add-dir or there is no bundle.
+func (d *ClaudeCliDriver) skillsHome(req LLMRequest) string {
+	if req.ProjectDir == "" || !d.ensureCapabilities().addDir {
+		return ""
+	}
+	home := bundleSkillsHome(req.ProjectDir, req.Skills)
+	if _, err := os.Stat(home); err != nil {
+		return ""
+	}
+	return home
+}
+
 // buildPrompt constructs the prompt for a CLI Agent invocation.
 // CLI Agents manage their own agent loop internally, so each Call is an
 // independent task, or continues the CLI's own session (LLMRequest.Session).
@@ -970,11 +1023,11 @@ func (d *ClaudeCliDriver) buildPrompt(req LLMRequest) string {
 		for i, s := range req.Skills {
 			names[i] = s.Name
 		}
-		if req.ProjectDir != "" {
-			fmt.Fprintf(&sb, "Accessible skill bundle: %s/.claude/skills/%s\n\n", req.ProjectDir, strings.Join(names, ", "))
-		} else {
-			fmt.Fprintf(&sb, "Accessible skill bundle: %s\n\n", strings.Join(names, ", "))
+		where := ""
+		if home := d.skillsHome(req); home != "" {
+			where = home + ": "
 		}
+		fmt.Fprintf(&sb, "Accessible skill bundle: %s%s\n\n", where, strings.Join(names, ", "))
 	}
 	sb.WriteString("# User request\n\n")
 	sb.WriteString(req.Intent)
@@ -1050,6 +1103,11 @@ func classifyCliError(msg string) (int, error) {
 		return 429, NewRateLimitError(KindQuota, "")
 	case strings.Contains(lower, "overloaded") || strings.Contains(lower, "529") || strings.Contains(lower, "503"):
 		return 529, NewRateLimitError(KindOverload, "")
+	// codex-rs protocol/src/error.rs: ServerOverloaded, InternalServerError.
+	case strings.Contains(lower, "model is at capacity") || strings.Contains(lower, "experiencing high demand"):
+		return 529, NewRateLimitError(KindOverload, "")
+	case strings.Contains(lower, "model_not_found") || cliModelNotFoundRegex.MatchString(lower):
+		return 404, ErrModelNotFound
 	case strings.Contains(lower, "socket") || strings.Contains(lower, "connection"):
 		return 0, ErrTransient
 	// "key" alone was too broad (it matched any body mentioning a key); the
@@ -1099,6 +1157,12 @@ func isMaxTurnsStreamEvent(e claudeStreamEvent) bool {
 }
 
 var (
+	// cliModelNotFoundRegex matches Claude Code ("There's an issue with the
+	// selected model"), the OpenAI API ("The model `x` does not exist") and
+	// ChatGPT plans in codex ("The 'x' model is not supported when using ...").
+	cliModelNotFoundRegex = regexp.MustCompile(
+		`issue with the selected model|\bthe model ['"` + "`" + `]?[\w.:/-]+['"` + "`" + `]? does not exist|\bmodel is not supported when using`,
+	)
 	// claudeAuthRequiredRegex matches phrases the Claude CLI uses when the
 	// user is not authenticated. Adapted from paperclip's claude-local
 	// adapter (packages/adapters/claude-local/src/server/parse.ts).

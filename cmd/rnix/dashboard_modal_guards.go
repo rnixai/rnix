@@ -38,13 +38,18 @@ func (m dashboardModel) applyModalGuards(msg tea.KeyPressMsg) (dashboardModel, t
 		}
 	}
 
-	// C3: helpOverlay modal 守卫。仅 ?/esc/q 通过到下层；其他键忽略（不修改状态）。
+	// C3: helpOverlay modal 守卫。仅 ?/esc/q 通过到下层；导航键滚动帮助内容，其他键忽略。
 	// 与重构前 nav.go 旧 Layer 1.5 一致："overlay 期间一切返回，不处理后续 layer"。
 	if m.helpOverlay {
 		switch key {
 		case "?", "esc", "q":
 			// Layer 0 中的对应 handler 处理 close 逻辑
 		default:
+			w := m.width
+			if w == 0 {
+				w = 120
+			}
+			m.helpScroll, _ = scrollKey(key, m.helpScroll, len(m.helpLines(w)), m.helpPageLines())
 			return m, nil, true
 		}
 	}

@@ -29,9 +29,8 @@ func setupResumeKernel(t *testing.T) (*KernelImpl, string) {
 	v := vfs.NewVFS(reg)
 	ctxMgr := rnixctx.NewManager()
 	k := NewKernel(v, ctxMgr, nil)
-	t.Cleanup(k.Shutdown)
-
 	_, projBaseDir := TestSetupDataDir(t, k)
+	t.Cleanup(k.Shutdown) // runs before the data directory is removed
 
 	return k, projBaseDir
 }

@@ -13,11 +13,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,9 +54,12 @@ type pendingCodexRolloutTool struct {
 }
 
 type codexRolloutChild struct {
-	threadID  string
-	filePath  string
-	seenLines int
+	threadID string
+	filePath string
+	offset   int64 // read position in filePath, always at the start of a line
+	// knownUntil is the size of filePath when a child recorded by an earlier
+	// run was found again. Its records up to there are already on disk.
+	knownUntil int64
 
 	uuid      string
 	createdAt time.Time
@@ -73,11 +78,13 @@ type codexRolloutTracker struct {
 	baseDir        string
 	parentThreadID string
 	rolloutDir     string
+	dirs           []string               // rolloutDir, then that of each later day
+	dirForNow      func(time.Time) string // nil = only rolloutDir
 
 	children     map[string]*codexRolloutChild // keyed by child thread id
 	childByFile  map[string]*codexRolloutChild
 	rejectedFile map[string]bool // negative cache for unrelated rollout files
-	warnedBadDir bool
+	warned       map[string]bool // paths whose read error was logged
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -91,9 +98,11 @@ func newCodexRolloutTracker(k *KernelImpl, host *Process, baseDir, parentThreadI
 		baseDir:        baseDir,
 		parentThreadID: parentThreadID,
 		rolloutDir:     rolloutDir,
+		dirs:           []string{rolloutDir},
 		children:       make(map[string]*codexRolloutChild),
 		childByFile:    make(map[string]*codexRolloutChild),
 		rejectedFile:   make(map[string]bool),
+		warned:         make(map[string]bool),
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
 	}
@@ -111,12 +120,10 @@ func defaultCodexRolloutDir(now time.Time) string {
 	return filepath.Join(root, "sessions", now.Format("2006"), now.Format("01"), now.Format("02"))
 }
 
+// start polls until stop is called. The thread has only just begun, so its
+// subagents do not exist yet.
 func (t *codexRolloutTracker) start() {
 	_ = t.scanOnce()
-	if len(t.children) == 0 {
-		close(t.doneCh)
-		return
-	}
 	go func() {
 		defer close(t.doneCh)
 		ticker := time.NewTicker(codexRolloutPollInterval)
@@ -145,43 +152,51 @@ func (t *codexRolloutTracker) scanOnce() error {
 	if t == nil || t.rolloutDir == "" || t.parentThreadID == "" {
 		return nil
 	}
-	entries, err := os.ReadDir(t.rolloutDir)
-	if err != nil {
-		if !t.warnedBadDir {
-			log.Printf("[codex-rollout] parent_thread_id=%s: cannot read %s: %v — subagent reconstruction disabled",
-				t.parentThreadID, t.rolloutDir, err)
-			t.warnedBadDir = true
-		}
-		return nil
-	}
-	var paths []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") {
-			paths = append(paths, filepath.Join(t.rolloutDir, name))
+	if t.dirForNow != nil {
+		// Codex files a rollout under the day its thread began.
+		if dir := t.dirForNow(time.Now()); dir != "" && !slices.Contains(t.dirs, dir) {
+			t.dirs = append(t.dirs, dir)
 		}
 	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		if t.rejectedFile[path] {
+	for _, dir := range t.dirs {
+		entries, err := os.ReadDir(dir) // sorted by name
+		if err != nil {
+			t.warnOnce(dir, err)
 			continue
 		}
-		if err := t.scanFile(path); err != nil {
-			if errors.Is(err, errCodexRolloutUnrelated) {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if t.rejectedFile[path] {
+				continue
+			}
+			if err := t.scanFile(path); errors.Is(err, errCodexRolloutUnrelated) {
 				t.rejectedFile[path] = true
-			} else {
-				log.Printf("[codex-rollout] scan %s: %v", path, err)
+			} else if err != nil {
+				t.warnOnce(path, err)
 			}
 		}
 	}
 	return nil
 }
 
+// warnOnce logs a read error the first time it occurs for path. A missing
+// directory is normal: codex creates it with the first thread of the day.
+func (t *codexRolloutTracker) warnOnce(path string, err error) {
+	if t.warned[path] || errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	t.warned[path] = true
+	log.Printf("[codex-rollout] parent_thread_id=%s: cannot read %s: %v", t.parentThreadID, path, err)
+}
+
 var errCodexRolloutUnrelated = errors.New("codex rollout unrelated")
 
+// scanFile processes the lines added to path since the last scan. Codex may be
+// in the middle of writing the last one; it is left for the next scan.
 func (t *codexRolloutTracker) scanFile(path string) error {
 	child := t.childByFile[path]
 	f, err := os.Open(path)
@@ -190,48 +205,51 @@ func (t *codexRolloutTracker) scanFile(path string) error {
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 256*1024), 16*1024*1024)
-	lineNo := 0
-	lastGoodLine := 0
+	var offset int64
 	if child != nil {
-		lastGoodLine = child.seenLines
+		offset = child.offset
+		if info, err := f.Stat(); err == nil && info.Size() == offset {
+			return nil
+		}
 	}
-	processed := false
-	for sc.Scan() {
-		lineNo++
-		if child != nil && lineNo <= child.seenLines {
-			continue
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return err
+	}
+	r := bufio.NewReaderSize(f, 256*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		start := offset
+		offset += int64(len(line))
 		var rec codexRolloutRecord
-		if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
-			continue
-		}
+		parseErr := json.Unmarshal(line, &rec)
 		if child == nil {
+			// The first line says whose thread this is.
 			meta, ok := parseCodexSubagentMeta(rec)
-			if !ok {
-				continue
-			}
-			if meta.parentThreadID != t.parentThreadID {
+			if parseErr != nil || !ok || meta.parentThreadID != t.parentThreadID {
 				return errCodexRolloutUnrelated
 			}
 			child = t.getOrCreate(meta, path, parseRolloutTimestamp(rec.Timestamp))
 			t.childByFile[path] = child
 		}
+		child.offset = offset
+		if parseErr != nil {
+			continue
+		}
+		if start < child.knownUntil {
+			switch stringOf(rec.Payload["type"]) {
+			case "function_call", "custom_tool_call":
+				child.driverStep++
+			}
+			continue
+		}
 		t.processRecord(child, rec)
-		processed = true
-		lastGoodLine = lineNo
 	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	if child != nil {
-		child.seenLines = lastGoodLine
-	}
-	if !processed && child == nil {
-		return errCodexRolloutUnrelated
-	}
-	return nil
 }
 
 type codexSubagentMeta struct {
@@ -317,22 +335,45 @@ func (t *codexRolloutTracker) getOrCreate(meta codexSubagentMeta, path string, c
 		info:      info,
 		pending:   make(map[string]*pendingCodexRolloutTool),
 	}
-	if t.baseDir != "" {
-		if sw, err := NewStepWriter(t.baseDir, childUUID); err == nil {
-			c.sw = sw
-		} else {
-			log.Printf("[codex-rollout] uuid=%s: NewStepWriter failed: %v", childUUID, err)
-		}
-		if ew, err := NewEventWriter(t.baseDir, childUUID); err == nil {
-			c.ew = ew
-		} else {
-			log.Printf("[codex-rollout] uuid=%s: NewEventWriter failed: %v", childUUID, err)
-		}
-	}
 	t.children[key] = c
+	if known := t.k.procHistory.FindByUUID(childUUID); known != nil {
+		// A continued thread finds the subagents of its earlier run again.
+		c.info = *known
+		c.finalized = true
+		if st, err := os.Stat(path); err == nil {
+			c.knownUntil = st.Size()
+		}
+		return c
+	}
+	t.openWriters(c)
 	t.k.procHistory.Upsert(info)
 	_ = SaveProcInfo(t.baseDir, info)
 	return c
+}
+
+func (t *codexRolloutTracker) openWriters(c *codexRolloutChild) {
+	if t.baseDir == "" {
+		return
+	}
+	if sw, err := NewStepWriter(t.baseDir, c.uuid); err == nil {
+		c.sw = sw
+	} else {
+		log.Printf("[codex-rollout] uuid=%s: NewStepWriter failed: %v", c.uuid, err)
+	}
+	if ew, err := NewEventWriter(t.baseDir, c.uuid); err == nil {
+		c.ew = ew
+	} else {
+		log.Printf("[codex-rollout] uuid=%s: NewEventWriter failed: %v", c.uuid, err)
+	}
+}
+
+// reopen continues a subagent that had finished: it can be given more work. It
+// stays listed as finished (the history never revives an entry) until the next
+// finalize updates its result.
+func (t *codexRolloutTracker) reopen(c *codexRolloutChild) {
+	c.finalized = false
+	c.pending = make(map[string]*pendingCodexRolloutTool)
+	t.openWriters(c)
 }
 
 func (t *codexRolloutTracker) processRecord(c *codexRolloutChild, rec codexRolloutRecord) {
@@ -340,21 +381,33 @@ func (t *codexRolloutTracker) processRecord(c *codexRolloutChild, rec codexRollo
 		return
 	}
 	ts := parseRolloutTimestamp(rec.Timestamp)
+	payloadType := stringOf(rec.Payload["type"])
+	if c.finalized {
+		switch {
+		case rec.Type == "event_msg" && (payloadType == "task_started" || payloadType == "turn_started"),
+			rec.Type == "response_item" && (payloadType == "function_call" || payloadType == "custom_tool_call"):
+			t.reopen(c)
+		default:
+			return // what codex writes after the end of a turn
+		}
+	}
 	switch rec.Type {
 	case "response_item":
-		switch stringOf(rec.Payload["type"]) {
-		case "function_call":
+		switch payloadType {
+		case "function_call", "custom_tool_call":
 			t.processFunctionCall(c, rec.Payload, ts)
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			t.processFunctionCallOutput(c, rec.Payload, ts)
 		case "message", "reasoning":
 			t.writeChildEvent(c, rec.Type, rec.Payload, ts, 0)
 		}
 	case "event_msg":
-		payloadType := stringOf(rec.Payload["type"])
 		switch payloadType {
-		case "task_complete", "task_completed", "task_failed":
-			report := stringOf(rec.Payload["message"])
+		case "task_complete", "turn_complete", "task_completed", "task_failed":
+			report := stringOf(rec.Payload["last_agent_message"])
+			if report == "" {
+				report = stringOf(rec.Payload["message"])
+			}
 			t.finalize(c, report)
 		default:
 			t.writeChildEvent(c, payloadType, rec.Payload, ts, 0)
@@ -367,6 +420,9 @@ func (t *codexRolloutTracker) processFunctionCall(c *codexRolloutChild, payload 
 	name := stringOf(payload["name"])
 	callID := stringOf(payload["call_id"])
 	input := stringOf(payload["arguments"])
+	if input == "" {
+		input = stringOf(payload["input"]) // custom_tool_call
+	}
 	if name == "" {
 		name = "function_call"
 	}
@@ -400,7 +456,7 @@ func (t *codexRolloutTracker) processFunctionCallOutput(c *codexRolloutChild, pa
 		c.driverStep++
 		p = &pendingCodexRolloutTool{step: c.driverStep, name: "function_call", start: ts, callID: callID}
 	}
-	result := stringOf(payload["output"])
+	result := codexOutputText(payload["output"])
 	dur := ts.Sub(p.start)
 	if wall, ok := parseCodexWallTime(result); ok {
 		dur = wall
@@ -432,6 +488,22 @@ func (t *codexRolloutTracker) processFunctionCallOutput(c *codexRolloutChild, pa
 	if callID != "" {
 		delete(c.pending, callID)
 	}
+}
+
+// codexOutputText returns a tool output, which is a string or a list of content
+// items.
+func codexOutputText(output any) string {
+	items, ok := output.([]any)
+	if !ok {
+		return stringOf(output)
+	}
+	var parts []string
+	for _, item := range items {
+		if text := stringOf(mapOf(item)["text"]); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 func (t *codexRolloutTracker) writeChildEvent(c *codexRolloutChild, evtType string, args map[string]any, ts time.Time, dur time.Duration) {

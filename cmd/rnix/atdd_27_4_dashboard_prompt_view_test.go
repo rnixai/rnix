@@ -333,13 +333,14 @@ t.Errorf("buildToolCallNameMap should map tc2 to write_file, got %q", names["tc2
 }
 }
 
-// --- 36.1-AC10: rebuildInspectorContents populates all 5 viewports ---
+// --- 36.1-AC10: every lens has content once it is opened ---
 
 func TestInspector_RebuildContentsPopulatesAllLenses(t *testing.T) {
 m := newTestInspectorModelWithDetail()
 m.rebuildInspectorContents()
 
 for i := range inspectorLensCount {
+m = m.switchInspectorLens(inspectorLens(i))
 if m.inspector.Contents[i] == "" {
 t.Errorf("rebuildInspectorContents should populate lens %d content", i)
 }

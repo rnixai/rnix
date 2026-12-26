@@ -1,4 +1,4 @@
-#\!/bin/bash
+#!/bin/bash
 
 while true; do
   clear
@@ -18,7 +18,7 @@ while true; do
   # 2. 进程列表
   echo "⚙️  活跃进程:"
   if command -v rnix &> /dev/null; then
-    PROC_COUNT=$(timeout 2 rnix list-procs 2>/dev/null | grep -c "\"pid\"" || echo "0")
+    PROC_COUNT=$(timeout 2 rnix ps --json 2>/dev/null | grep -o '"pid":' | wc -l)
     echo "   进程总数: $PROC_COUNT"
   else
     echo "   (rnix 命令不可用)"

@@ -341,7 +341,16 @@ func isTransientLLMError(err error) bool {
 		strings.Contains(lower, "stream ended without result")
 }
 
-// attemptFallback tries the fallback provider when primary LLM call fails.
+// finishMaxTurns ends a process whose CLI agent used up its turns. The exit
+// reason is a distinct one so the dashboard and a parent can tell it from a
+// failure.
+func (k *KernelImpl) finishMaxTurns(proc *Process, step int, prompt *rnixctx.PromptResult, rawResponse string, resp *llmResponse, stepStart time.Time) {
+	k.writeStepRecord(proc, step, prompt, rawResponse, resp,
+		"error", "max_turns_reached", "", "", "", "", 0, nil)
+	k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "max_turns_reached"}, nil, nil, time.Since(stepStart))
+	k.finishProcess(proc, ExitStatus{Code: ExitSuspended, Reason: "max_turns_reached"})
+}
+
 // maxExitReasonDetailBytes caps the driver-error detail merged into an exit
 // reason (Story 66.1), mirroring the 200-byte precedent in cli_subagent.go.
 const maxExitReasonDetailBytes = 200
@@ -453,6 +462,15 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 		fbFD, err = k.vfs.Open(proc.PID, proc.FallbackDevice, vfs.O_RDWR)
 	}
 	if err != nil {
+		k.emitEvent(proc, "ReasonStep", map[string]any{
+			"step":            step,
+			"action":          "fallback_exhausted",
+			"primary_device":  primaryDevice,
+			"primary_error":   primaryErr.Error(),
+			"fallback_device": proc.FallbackDevice,
+			"fallback_error":  err.Error(),
+			"code":            llmErrCode(primaryErr),
+		}, nil, err, time.Since(fallbackStart))
 		return nil, primaryErr
 	}
 	defer func() { _ = k.vfs.Close(proc.PID, fbFD) }()
@@ -490,6 +508,7 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	proc.mu.Unlock()
 	req.Intent = proc.intentFor(fbType, step > 1)
 	req.Session = nil // belongs to the primary provider
+	req.MaxTurns = proc.cliMaxTurns(fbType)
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
 		return nil, primaryErr
@@ -568,7 +587,7 @@ func (k *KernelImpl) attemptFallback(proc *Process, req llmRequest, primaryDevic
 	}, nil, nil, time.Since(fallbackStart))
 
 	// Story 56.7 (G4): successful fallback record (no outcome marker). Same
-	// step as the primary-failure record — ReadRawForStep resolves via
+	// step as the primary-failure record — ReadRawForStepWithErrors resolves via
 	// last-match (terminal outcome wins).
 	k.captureRawLLMCall(proc, fbFD, step, nil)
 
@@ -619,6 +638,11 @@ func (k *KernelImpl) recoverProcessPanic(proc *Process) {
 // reasonStep executes the reasoning loop for a process.
 func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 	maxSteps := proc.MaxSteps
+	if maxSteps > 0 && proc.usesCLIDriver() && opts.StartStep > 1 {
+		// The limit is passed to the CLI and counts its turns. A resumed
+		// session gets a new allowance, like the CLI itself gives it.
+		maxSteps += opts.StartStep - 1
+	}
 
 	// Idempotent: when resume.go / load_suspended.go has already attached
 	// the writers via attachStepObservation, this call is a fast no-op
@@ -660,9 +684,16 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 	if !k.settlePendingChild(proc, startStep) {
 		return
 	}
-	contextFullCompacted := false // one compaction attempt per over-budget episode
+	contextFullCompacted := false   // one compaction attempt per over-budget episode
+	contextLengthCompacted := false // the same for a request the provider rejects as too long
+	retrying := false               // this iteration sends the current step again
+	// retryStep makes the next iteration repeat the step: a request that got no
+	// usable answer must not use up MaxSteps.
+	retryStep := func(step *int) { *step--; retrying = true }
 	for step := startStep; maxSteps == 0 || step <= maxSteps; step++ {
 		stepStart := time.Now()
+		isRetry := retrying
+		retrying = false
 
 		// Check previous checkpoint write error (Story 30.2 AC#10)
 		if proc.checkpointErrCh != nil {
@@ -715,7 +746,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		}
 
 		// Check gdb reasoning breakpoint
-		if hit := proc.CheckBreakpoint(BreakpointContext{BPType: BPReasoning, StepNumber: step}); hit != nil {
+		if hit := proc.CheckBreakpoint(BreakpointContext{BPType: BPReasoning, StepNumber: step}); hit != nil && !isRetry {
 			proc.GdbPause(fmt.Sprintf("reasoning breakpoint hit at step %d", step), hit)
 			select {
 			case <-proc.ctx.Done():
@@ -829,7 +860,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			Model:           model,
 			ReasoningEffort: proc.ReasoningEffort,
 			ThinkingBinding: thinkingBindingFor(proc),
-			MaxTurns:        0,
+			MaxTurns:        proc.cliMaxTurns(proc.driverType()),
 			TimeoutMs:       opts.TimeoutMs,
 			Messages:        promptResult.Messages,
 			Skills:          skillList,
@@ -846,10 +877,8 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			return
 		}
 
-		// Write request to LLM device — use step-level context (Story 30.6)
-		stepCtx, stepCancel := gocontext.WithCancel(proc.ctx)
-		proc.SetStepCancel(stepCancel)
-
+		// Write request to LLM device
+		//
 		// Story 73.5 / D3: acquire the per-provider gate slot BEFORE the
 		// write (the request is already marshalled — a slot is only worth
 		// holding once the request is ready). The slot is held exactly for
@@ -859,8 +888,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		writeStart := time.Now()
 		var respData []byte
 		answeredBy := proc.driverType()
-		if gateErr := k.acquireProviderGate(stepCtx, proc, proc.Provider); gateErr == nil {
-			err = k.gatedWrite(stepCtx, proc, llmFD, reqJSON, proc.Provider)
+		answeredProvider := proc.Provider
+		if gateErr := k.acquireProviderGate(proc.ctx, proc, proc.Provider); gateErr == nil {
+			err = k.gatedWrite(proc.ctx, proc, llmFD, reqJSON, proc.Provider)
 		} else {
 			// Story 73.5 / D5: a gate error is kernel-local — the write never
 			// reached the driver, so it must NOT enter the transient / LLM
@@ -872,20 +902,6 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		}
 		if err != nil {
 			proc.RunStreamCleanups()
-			proc.SetStepCancel(nil)
-
-			// Check if this was a step-level cancel (heartbeat retry), not process cancel
-			// Must check BEFORE calling stepCancel() to distinguish real cancellation from cleanup
-			if stepCtx.Err() != nil && proc.ctx.Err() == nil {
-				stepCancel()
-				k.emitEvent(proc, "ReasonStep", map[string]any{
-					"step":   step,
-					"action": "step_retry",
-					"reason": "heartbeat_monitor_retry",
-				}, nil, nil, time.Since(stepStart))
-				continue // retry current step
-			}
-			stepCancel()
 
 			// Story 44.5 AC1 — when SIGPAUSE arrives while the LLM Write is in
 			// flight, suspendOneForSubtree (subtree.go) flips suspendRequested
@@ -923,10 +939,16 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			// (proxy stripped the header, or thinking is off) — fall through
 			// to the terminal path instead of looping.
 			if k.latchThinkingBindingDrop(proc, step, "reason", err) {
-				continue // retry current step with drop_block
+				retryStep(&step) // with drop_block
+				continue
 			}
 			if k.restartLostCLISession(proc, err) {
-				continue // retry current step with the full task
+				retryStep(&step) // with the full task
+				continue
+			}
+			if errors.Is(err, llm.ErrMaxTurns) {
+				k.finishMaxTurns(proc, step, promptResult, "", nil, stepStart)
+				return
 			}
 
 			// Transient error retry. Story 73.2 / D5: the rate-limit family
@@ -1094,7 +1116,8 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 							k.handleInterruptedWrite(proc, step, promptResult, err, stepStart)
 							return
 						}
-						continue // retry current step
+						retryStep(&step)
+						continue
 					}
 					// Rate-limit budget exhausted with the wait still inside
 					// the cap: fall through to attemptFallback — fallback
@@ -1108,7 +1131,27 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 						"reason":  err.Error(),
 					}
 					k.emitEvent(proc, "ReasonStep", retryFields, nil, nil, time.Since(stepStart))
-					continue // retry current step (zero-delay, unchanged)
+					retryStep(&step) // zero-delay, unchanged
+					continue
+				}
+			}
+
+			// The provider rejected the request as too long, so the token count
+			// that drives compaction was too low. Compact once and send the step
+			// again. Without a fallback provider the process would end here, so
+			// clearing old tool results is worth trying if compaction fails.
+			if errors.Is(err, llm.ErrContextLength) && !contextLengthCompacted &&
+				!proc.CompactionDisabled && !proc.GetCompactLatched() && !proc.usesCLIDriver() {
+				contextLengthCompacted = true
+				if k.compactForContextFull(proc, step, "context_length", proc.FallbackDevice == "") {
+					retryStep(&step)
+					continue
+				}
+				if proc.ctx.Err() != nil {
+					if !proc.IsSuspendRequested() {
+						k.handleInterruptedWrite(proc, step, promptResult, err, stepStart)
+					}
+					return
 				}
 			}
 
@@ -1122,6 +1165,10 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 						return
 					}
 					k.handleInterruptedWrite(proc, step, promptResult, fbErr, stepStart)
+					return
+				}
+				if errors.Is(fbErr, llm.ErrMaxTurns) {
+					k.finishMaxTurns(proc, step, promptResult, "", nil, stepStart)
 					return
 				}
 				reason := "llm write failed"
@@ -1173,14 +1220,14 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			}
 			respData = fbData
 			answeredBy = proc.getFallbackDriverType()
+			answeredProvider = strings.TrimPrefix(proc.FallbackDevice, "/dev/llm/")
 		} else {
-			proc.SetStepCancel(nil)
-			stepCancel()
 			consecutiveTransientRetries = 0 // reset on success
 			// Story 73.2 / D5: both counters reset together — a success after
 			// a rate-limit wait proves the window recovered, clearing the
 			// family budget for the next throttle.
 			consecutiveRateLimitRetries = 0
+			contextLengthCompacted = false
 
 			k.emitEvent(proc, "Write", map[string]any{"fd": llmFD, "size": len(reqJSON), "model": eventModel, "reasoning_effort": proc.ReasoningEffort}, nil, nil, time.Since(writeStart))
 			readStart := time.Now()
@@ -1255,16 +1302,9 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			return
 		}
 
-		// max_turns: agentic loop (CLI side) hit its turn limit. Record and exit
-		// with a distinct reason so the Dashboard / parent process can react
-		// differently from a true "empty response" configuration error. (R2)
-		if resp.StopReason == "max_turns" && len(resp.ToolCalls) == 0 {
-			k.writeStepRecord(proc, step, promptResult, rawResponseStr, &resp,
-				"error", "max_turns_reached", "", "", "", "", 0, nil)
-			k.emitEvent(proc, "ReasonStep", map[string]any{"step": step, "action": "max_turns_reached"}, nil, nil, time.Since(stepStart))
-			k.finishProcess(proc, ExitStatus{Code: ExitSuspended, Reason: "max_turns_reached"})
-			return
-		}
+		// max_turns: agentic loop (CLI side) hit its turn limit. Handled below,
+		// after the usage of the call is accounted for.
+		maxTurns := resp.StopReason == "max_turns" && len(resp.ToolCalls) == 0
 
 		// Story 79.2: surface abnormal stop reasons (truncated / refusal /
 		// incomplete / unknown). Observation only — behaviour unchanged.
@@ -1272,7 +1312,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		k.observeThinkingDropped(proc, step, &resp)
 
 		// Guard: detect empty LLM response (common symptom of misconfigured provider)
-		if resp.Content == "" && resp.TokensUsed == 0 && len(resp.ToolCalls) == 0 {
+		if resp.Content == "" && resp.TokensUsed == 0 && len(resp.ToolCalls) == 0 && !maxTurns {
 			emptyErr := fmt.Errorf("LLM returned empty response (content=\"\", tokens=0, no tool_calls) — check provider/model configuration")
 			k.writeStepRecord(proc, step, promptResult, rawResponseStr, &resp,
 				"error", "empty_llm_response", "", "", "", "", 0, nil)
@@ -1312,7 +1352,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 		proc.StreamTokensUsed = 0
 		proc.StreamInputTokens = 0
 		stepProvenance := vfs.UsageProvenanceAPIResponse
-		if llm.IsCLIDriver(proc.DriverType) {
+		if llm.IsCLIDriver(answeredBy) {
 			stepProvenance = vfs.UsageProvenanceCLIStream
 		}
 		proc.UsageProvenance = mergeProvenance(proc.UsageProvenance, stepProvenance)
@@ -1362,6 +1402,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			if !contextFullCompacted && !proc.CompactionDisabled && !proc.GetCompactLatched() && !proc.usesCLIDriver() {
 				contextFullCompacted = true
 				if k.compactForContextFull(proc, step, "context_full", false) {
+					retryStep(&step)
 					continue
 				}
 				if proc.ctx.Err() != nil {
@@ -1389,18 +1430,31 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 				// Bedrock / subscription accounts where cost_per_token is unknown.
 				proc.Budget.UsedCost += resp.CostUSD
 			} else {
-				cpt := k.getCostPerToken(proc.Provider)
+				cpt := k.getCostPerToken(answeredProvider)
 				if cpt < 0 {
 					cpt = 0
 				}
 				if cpt == 0 {
-					log.Printf("[kernel] pid=%d warning: MaxCost=$%.2f set but no CostUSD reported and costPerToken=0 for provider %q — cost budget will not trigger", proc.PID, proc.Budget.MaxCost, proc.Provider)
+					log.Printf("[kernel] pid=%d warning: MaxCost=$%.2f set but no CostUSD reported and costPerToken=0 for provider %q — cost budget will not trigger", proc.PID, proc.Budget.MaxCost, answeredProvider)
 				}
 				proc.Budget.UsedCost += float64(resp.TokensUsed) * cpt
 			}
 		}
 		budgetCheck := proc.Budget
 		proc.mu.Unlock()
+
+		if maxTurns {
+			// A distinct reason lets the dashboard and the parent react
+			// differently from an empty response. What was said so far is kept.
+			if resp.Content != "" {
+				proc.mu.Lock()
+				proc.Result = resp.Content
+				proc.mu.Unlock()
+			}
+			k.finishMaxTurns(proc, step, promptResult, rawResponseStr, &resp, stepStart)
+			return
+		}
+
 		exhausted := (budgetCheck.MaxTokens > 0 && int64(tokens) >= budgetCheck.MaxTokens) ||
 			(budgetCheck.MaxCost > 0 && budgetCheck.UsedCost >= budgetCheck.MaxCost)
 		if final && exhausted {
@@ -1466,7 +1520,8 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 			// 缺陷 2 修复：Messages 用 step 结束后的完整快照（含本步 assistant
 			// + N 个 tool_result),而非 promptResult（调用前快照）。BuildPrompt 失败
 			// 时降级使用 promptResult。
-			if len(toolCallsAcc) > 0 {
+			// A lone spawn has written its own record, right when the child ended.
+			if len(toolCallsAcc) > 1 || len(toolCallsAcc) == 1 && toolCallsAcc[0].Path != string(ActionSpawn) {
 				freshPrompt := promptResult
 				if fp, fpErr := k.ctxMgr.BuildPrompt(proc.CtxID); fpErr == nil {
 					freshPrompt = fp
@@ -1474,7 +1529,7 @@ func (k *KernelImpl) reasonStep(proc *Process, llmFD types.FD, opts SpawnOpts) {
 				last := toolCallsAcc[len(toolCallsAcc)-1]
 				summary := buildBatchToolSummary(toolCallsAcc)
 				k.writeStepRecord(proc, step, freshPrompt, rawResponseStr, &resp,
-					"tool_call", summary,
+					batchAction(toolCallsAcc), summary,
 					last.Path, last.Input, last.Result, last.Error,
 					time.Duration(last.DurationMs*float64(time.Millisecond)), toolCallsAcc)
 			}

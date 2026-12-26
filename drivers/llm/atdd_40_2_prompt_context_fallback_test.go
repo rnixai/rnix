@@ -42,14 +42,21 @@ func TestATDD_40_2_AC1_BuildPrompt_WithProjectDirAndSkills(t *testing.T) {
 	// WHEN:  buildPrompt 构造 prompt
 	// THEN:  包含 # Instructions、Working directory、skill 名列表、# User request
 
-	d := NewClaudeCliDriver(WithCommandBuilder(mockCmdBuilder("success")))
+	d := NewClaudeCliDriver(WithCommandBuilder(mockCmdBuilder("cap_probe_full")))
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".rnix"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	req := LLMRequest{
 		Intent:     "analyze code quality",
-		ProjectDir: "/home/user/myproject",
+		ProjectDir: projectDir,
 		Skills: []Skill{
-			{Name: "code-analyst", Body: "skill body 1"},
-			{Name: "reviewer", Body: "skill body 2"},
+			{Name: "code-analyst", Body: "skill body 1", Dir: t.TempDir()},
+			{Name: "reviewer", Body: "skill body 2", Dir: t.TempDir()},
 		},
+	}
+	if _, _, err := d.buildArgs(req, "json"); err != nil {
+		t.Fatal(err)
 	}
 
 	prompt := d.buildPrompt(req)
@@ -57,14 +64,18 @@ func TestATDD_40_2_AC1_BuildPrompt_WithProjectDirAndSkills(t *testing.T) {
 	if !strings.Contains(prompt, "# Instructions") {
 		t.Error("AC1 FAIL: prompt missing '# Instructions' header")
 	}
-	if !strings.Contains(prompt, "Working directory: /home/user/myproject") {
+	if !strings.Contains(prompt, "Working directory: "+projectDir) {
 		t.Error("AC1 FAIL: prompt missing 'Working directory' with correct path")
 	}
 	if !strings.Contains(prompt, "Accessible skill bundle:") {
 		t.Error("AC1 FAIL: prompt missing 'Accessible skill bundle:' label")
 	}
-	if !strings.Contains(prompt, "/home/user/myproject/.claude/skills/") {
-		t.Error("AC1 FAIL: prompt missing bundleRoot path prefix")
+	_, rest, _ := strings.Cut(prompt, "Accessible skill bundle: ")
+	home, _, _ := strings.Cut(rest, ": ")
+	for _, s := range req.Skills {
+		if _, err := os.Stat(filepath.Join(home, s.Name)); err != nil {
+			t.Errorf("AC1 FAIL: announced skill path is not there: %v", err)
+		}
 	}
 	if !strings.Contains(prompt, "code-analyst") || !strings.Contains(prompt, "reviewer") {
 		t.Error("AC1 FAIL: prompt missing skill names")

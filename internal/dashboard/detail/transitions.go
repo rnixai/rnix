@@ -37,6 +37,7 @@ import (
 //
 // nil safety：state.Cache 为 nil 时安全（Go map[k] 零值返回零值，ok = false）。
 func HandlePIDChangeWithCache(state DetailState, pid types.PID, uuid string) DetailState {
+	state.Scroll = 0
 	if cached, ok := state.Cache[uuid]; ok {
 		state.Detail = cached
 		state.PID = pid

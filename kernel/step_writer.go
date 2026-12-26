@@ -46,7 +46,7 @@ func NewStepWriter(baseDir string, procUUID string) (*StepWriter, error) {
 	}
 	sw := &StepWriter{steps: steps, idx: idx}
 	if idx.Size() == 0 {
-		if err := sw.writeIdxHeader(); err != nil {
+		if err := sw.writeIdxHeader(0); err != nil {
 			_ = sw.Close()
 			return nil, err
 		}
@@ -55,12 +55,14 @@ func NewStepWriter(baseDir string, procUUID string) (*StepWriter, error) {
 }
 
 // writeIdxHeader writes the idx header line. Called once at idx creation.
-func (sw *StepWriter) writeIdxHeader() error {
+// covered is how much of the jsonl the entries written so far describe; what the
+// file already holds when its idx is missing does not count.
+func (sw *StepWriter) writeIdxHeader(covered int64) error {
 	mtime, err := sw.steps.ModTime()
 	if err != nil {
 		return err
 	}
-	_, err = sw.idx.Append(fmt.Appendf(nil, `{"v":1,"jsonl_size":%d,"jsonl_mtime_ms":%d}`, sw.steps.Size(), mtime.UnixMilli()))
+	_, err = sw.idx.Append(fmt.Appendf(nil, `{"v":1,"jsonl_size":%d,"jsonl_mtime_ms":%d}`, covered, mtime.UnixMilli()))
 	return err
 }
 
@@ -93,8 +95,8 @@ func (sw *StepWriter) WriteStep(rec types.StepRecord) error {
 	}
 
 	// The record is in the jsonl now. A failed idx write leaves a gap in the idx,
-	// which readers detect (header size) and repair with a full scan.
-	idxData, err := json.Marshal(idxEntryFromRecord(rec, offset))
+	// which readers detect (covered) and repair with a full scan.
+	idxData, err := json.Marshal(idxLine{idxEntryFromRecord(rec, offset), int64(len(data)) + 1})
 	if err != nil {
 		return err
 	}
@@ -117,9 +119,16 @@ type idxEntry struct {
 	TimestampMs int64   `json:"ts"`          // timestamp in ms from process start
 }
 
+// idxLine is an idxEntry as the StepWriter stores it: with the length of the
+// record, newline included. An entry thus says where the next record starts, and
+// a reader can tell whether records are missing from the idx.
+type idxLine struct {
+	idxEntry
+	Length int64 `json:"n,omitempty"`
+}
+
 // idxEntryFromRecord builds an idxEntry from a (already truncated) StepRecord.
-// has_error logic is equivalent to ipc/server_observe.go hasToolCallError but
-// computed inline in kernel (no cross-package call).
+// A step has an error when any of its tool calls failed, not only the last one.
 func idxEntryFromRecord(rec types.StepRecord, offset int64) idxEntry {
 	hasErr := rec.ToolError != ""
 	if !hasErr {
@@ -252,7 +261,7 @@ func ReadStep(path string, targetStep int) (*types.StepRecord, error) {
 //
 // Thin wrapper over ReadAllStepsWithErrors — existing callers keep the 3-value
 // signature; the parse-error count is discarded here (Story 72.1 AC4, mirroring
-// ReadAllRaw/ReadAllRawWithErrors).
+// ReadAllRawWithErrors).
 func ReadAllSteps(path string, afterStep int) ([]types.StepRecord, int, error) {
 	records, total, _, err := ReadAllStepsWithErrors(path, afterStep)
 	return records, total, err

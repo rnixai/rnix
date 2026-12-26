@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"errors"
 	"sort"
 
 	"github.com/rnixai/rnix/internal/xsync"
@@ -13,6 +14,9 @@ const (
 	HealthStatusHealthy   HealthStatus = "healthy"
 	HealthStatusUnhealthy HealthStatus = "unhealthy"
 	HealthStatusUnchecked HealthStatus = "unchecked"
+	// HealthStatusUnconfigured: the API key variable is not set in the daemon's
+	// environment. A project's .env may still provide it.
+	HealthStatusUnconfigured HealthStatus = "unconfigured"
 )
 
 // ProviderStatus represents a provider's name, driver type, and health status.
@@ -74,6 +78,21 @@ func (r *DriverRegistry) Len() int {
 // SetHealth updates the health status of a named provider.
 func (r *DriverRegistry) SetHealth(name string, status HealthStatus) {
 	r.health.Store(name, status)
+}
+
+// observeResult updates the health of a provider from the outcome of a real
+// request. Only clear signs count: rate limits, timeouts or a bad request say
+// nothing lasting about the provider.
+func (r *DriverRegistry) observeResult(name string, err error) {
+	if _, ok := errors.AsType[missingKeyError](err); ok {
+		return
+	}
+	switch {
+	case err == nil:
+		r.SetHealth(name, HealthStatusHealthy)
+	case errors.Is(err, ErrAuth):
+		r.SetHealth(name, HealthStatusUnhealthy)
+	}
 }
 
 // GetHealth returns the health status of a named provider.

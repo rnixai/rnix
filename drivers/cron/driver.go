@@ -22,7 +22,9 @@ type CronDriver struct {
 	store   *JobStore
 	spawn   SpawnFunc
 	limits  func(job *CronJob) error
+	running func(pid types.PID) bool
 	timers  map[string]*time.Timer
+	lastPID map[string]types.PID // job ID → process of its latest run
 	mu      sync.Mutex
 	done    chan struct{}
 	closed  bool
@@ -37,6 +39,7 @@ func NewDriver(dataDir string, spawn SpawnFunc) *CronDriver {
 		store:  NewJobStore(dataDir),
 		spawn:  spawn,
 		timers: make(map[string]*time.Timer),
+		lastPID: make(map[string]types.PID),
 		done:   make(chan struct{}),
 	}
 }
@@ -44,6 +47,11 @@ func NewDriver(dataDir string, spawn SpawnFunc) *CronDriver {
 // SetLimitsFunc sets the function that fills in the restrictions of the process
 // job.CreatorPID when it creates a job. Call it before the device is used.
 func (d *CronDriver) SetLimitsFunc(fn func(job *CronJob) error) { d.limits = fn }
+
+// SetRunningFunc sets the function that reports whether the process of an earlier
+// run has not ended yet. A job whose previous run is still going skips the due
+// run, so that slow jobs do not pile up. Call it before the device is used.
+func (d *CronDriver) SetRunningFunc(fn func(pid types.PID) bool) { d.running = fn }
 
 // LoadAndStart loads persisted jobs and starts their timers.
 func (d *CronDriver) LoadAndStart() error {
@@ -277,6 +285,9 @@ func (f *CronFile) opCreate(raw map[string]any) (*CronJob, error) {
 	}
 
 	nextRun := expr.NextAfter(time.Now())
+	if nextRun.IsZero() {
+		return nil, &types.DriverError{Op: "CronCreate", Device: f.devicePath, Err: fmt.Errorf("invalid schedule: no date matches %q", schedule), Code: types.ErrInvalid}
+	}
 
 	spec := CronJob{Schedule: schedule, Prompt: prompt, Agent: agent, ProjectDir: f.projectDir, Durable: durable, NextRun: nextRun}
 	if f.driver.limits != nil && f.callerPID > 0 {
@@ -361,6 +372,24 @@ func (d *CronDriver) fireJob(job *CronJob) {
 		return
 	}
 
+	if d.store.Get(job.ID) == nil {
+		return // deleted while the timer fired
+	}
+	expr, err := ParseCron(job.Schedule)
+	if err != nil {
+		log.Printf("[cron] job %s: invalid schedule: %v", job.ID, err)
+		return
+	}
+
+	d.mu.Lock()
+	last := d.lastPID[job.ID]
+	d.mu.Unlock()
+	if last > 0 && d.running != nil && d.running(last) {
+		log.Printf("[cron] job %s: previous run (PID %d) has not ended, skipping this one", job.ID, last)
+		d.scheduleJob(d.store.RecordSkip(job.ID, expr.NextAfter(time.Now())))
+		return
+	}
+
 	// Spawn the agent process
 	if d.spawn != nil {
 		pid, err := d.spawn(*job)
@@ -368,15 +397,12 @@ func (d *CronDriver) fireJob(job *CronJob) {
 			log.Printf("[cron] job %s spawn failed (agent=%s): %v", job.ID, job.Agent, err)
 		} else {
 			log.Printf("[cron] job %s spawned PID %d", job.ID, pid)
+			d.mu.Lock()
+			d.lastPID[job.ID] = pid
+			d.mu.Unlock()
 		}
 	}
 
-	// Compute next run
-	expr, err := ParseCron(job.Schedule)
-	if err != nil {
-		log.Printf("[cron] job %s: invalid schedule on reschedule: %v", job.ID, err)
-		return
-	}
 	d.scheduleJob(d.store.RecordRun(job.ID, expr.NextAfter(time.Now())))
 }
 
@@ -388,6 +414,7 @@ func (d *CronDriver) deleteJob(id string) bool {
 		timer.Stop()
 		delete(d.timers, id)
 	}
+	delete(d.lastPID, id)
 	return d.store.Delete(id)
 }
 

@@ -106,7 +106,7 @@ func TestGopls_SeesEdits(t *testing.T) {
 	symbols := func(name string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
-		if err := client.SyncFiles(path); err != nil {
+		if err := client.SyncFiles(context.Background(), path); err != nil {
 			t.Fatal(err)
 		}
 		res, err := client.Call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": map[string]any{"uri": fileURI(path)}})

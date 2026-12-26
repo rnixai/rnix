@@ -2,7 +2,6 @@
 package fs
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -259,6 +258,14 @@ func (f *HostFSFile) Read(length int) ([]byte, error) {
 		return nil, readErr
 	}
 
+	if isBinary(data) {
+		size := int64(len(data))
+		if info, err := f.file.Stat(); err == nil {
+			size = info.Size()
+		}
+		return []byte(binaryNotice(size)), nil
+	}
+
 	// Apply token-based truncation for read_file results.
 	content := string(data)
 	truncated, didTruncate := rnixctx.TruncateResult(content, maxReadFileTokens)
@@ -283,7 +290,7 @@ func (f *HostFSFile) Read(length int) ([]byte, error) {
 
 // Write executes a filesystem command in command mode.
 // Accepts JSON: {"content": "..."} to write a file, or {"op": "read"|"edit"|"glob"|"grep"} for other operations.
-func (f *HostFSFile) Write(_ context.Context, data []byte) error {
+func (f *HostFSFile) Write(ctx context.Context, data []byte) error {
 	if f.closed {
 		return fmt.Errorf("write to closed hostfs file: %s", f.path)
 	}
@@ -298,17 +305,42 @@ func (f *HostFSFile) Write(_ context.Context, data []byte) error {
 
 	switch {
 	case req.Op == "read":
-		return f.execRead(req)
+		return f.runCancelable(ctx, req, f.execRead)
 	case req.Op == "edit":
 		return f.execEdit(req)
 	case req.Op == "glob":
-		return f.execGlob(req)
+		return f.runCancelable(ctx, req, f.execGlob)
 	case req.Op == "grep":
-		return f.execGrep(req)
+		return f.runCancelable(ctx, req, f.execGrep)
 	case req.Content != nil:
 		return f.execWrite(*req.Content)
 	default:
 		return &types.DriverError{Op: "Write", Device: "/dev/fs", Err: fmt.Errorf("unknown operation: payload must contain \"content\", or \"op\" must be one of: read, edit, glob, grep"), Code: types.ErrDriver}
+	}
+}
+
+// runCancelable runs an operation that only reads. It returns when ctx ends even
+// if a system call hangs, as on a network mount that went away; op then finishes
+// on its own and its result is dropped.
+func (f *HostFSFile) runCancelable(ctx context.Context, req writeRequest, op func(context.Context, writeRequest) ([]byte, error)) error {
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := op(ctx, req)
+		done <- result{data, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			return r.err
+		}
+		f.response = r.data
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -414,11 +446,11 @@ type globEntry struct {
 }
 
 // execGlob finds files matching a glob pattern within the sandbox.
-func (f *HostFSFile) execGlob(req writeRequest) error {
+func (f *HostFSFile) execGlob(ctx context.Context, req writeRequest) ([]byte, error) {
 	device := "/dev/fs"
 
 	if req.Pattern == "" {
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("glob requires \"pattern\" field"), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("glob requires \"pattern\" field"), Code: types.ErrDriver}
 	}
 
 	searchRoot := f.workDir
@@ -434,7 +466,7 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 		absRoot, _ := filepath.Abs(searchRoot)
 		absWork, _ := filepath.Abs(f.workDir)
 		if !isWithin(absRoot, absWork) {
-			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search root outside sandbox"), Code: types.ErrPermission}
+			return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search root outside sandbox"), Code: types.ErrPermission}
 		}
 	}
 
@@ -446,15 +478,15 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 	matches := []globEntry{} // "[]", not "null", for the model
 	pattern, err := compileGlob(req.Pattern)
 	if err != nil {
-		return &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
 	}
 
 	err = filepath.WalkDir(searchRoot, func(p string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil // skip inaccessible dirs
-		}
-		if len(matches) >= limit {
-			return filepath.SkipAll
 		}
 
 		rel, _ := filepath.Rel(searchRoot, p)
@@ -478,12 +510,15 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 		}
 		return nil
 	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		return mapOSError("Write", device, err)
+		return nil, mapOSError("Write", device, err)
 	}
 
 	// Sort by mtime descending (newest first)
-	sort.Slice(matches, func(i, j int) bool {
+	sort.SliceStable(matches, func(i, j int) bool {
 		return matches[i].Mtime > matches[j].Mtime
 	})
 
@@ -492,16 +527,16 @@ func (f *HostFSFile) execGlob(req writeRequest) error {
 		Notice  string      `json:"notice,omitempty"`
 	}
 	out := globResult{Matches: matches}
-	if len(matches) >= limit {
-		out.Notice = fmt.Sprintf("Results limited to %d entries. Use a more specific pattern.", limit)
+	if len(matches) > limit { // cut only now: the walk does not meet the newest first
+		out.Matches = matches[:limit]
+		out.Notice = fmt.Sprintf("Results limited to %d entries, the newest of %d. Use a more specific pattern.", limit, len(matches))
 	}
 
 	b, err := json.Marshal(out)
 	if err != nil {
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("marshal glob result: %w", err), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("marshal glob result: %w", err), Code: types.ErrDriver}
 	}
-	f.response = b
-	return nil
+	return b, nil
 }
 
 // grepMatch represents a single grep match.
@@ -513,11 +548,11 @@ type grepMatch struct {
 }
 
 // execGrep searches file contents for a regex pattern.
-func (f *HostFSFile) execGrep(req writeRequest) error {
+func (f *HostFSFile) execGrep(ctx context.Context, req writeRequest) ([]byte, error) {
 	device := "/dev/fs"
 
 	if req.Pattern == "" {
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("grep requires \"pattern\" field"), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("grep requires \"pattern\" field"), Code: types.ErrDriver}
 	}
 
 	flags := ""
@@ -526,7 +561,7 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 	}
 	re, err := regexp.Compile(flags + req.Pattern)
 	if err != nil {
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("invalid regex pattern: %w", err), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("invalid regex pattern: %w", err), Code: types.ErrDriver}
 	}
 
 	searchRoot := f.workDir
@@ -544,7 +579,7 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 		absRoot, _ := filepath.Abs(searchRoot)
 		absWork, _ := filepath.Abs(f.workDir)
 		if !isWithin(absRoot, absWork) {
-			return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search path outside sandbox"), Code: types.ErrPermission}
+			return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("search path outside sandbox"), Code: types.ErrPermission}
 		}
 	}
 
@@ -556,7 +591,7 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 	case "content", "files_with_matches", "count":
 		// valid
 	default:
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("unrecognized output_mode: %q", outputMode), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("unrecognized output_mode: %q", outputMode), Code: types.ErrDriver}
 	}
 
 	limit := req.HeadLimit
@@ -573,7 +608,7 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 	if req.Glob != "" {
 		glob, err := compileGlob(req.Glob)
 		if err != nil {
-			return &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
+			return nil, &types.DriverError{Op: "Write", Device: device, Err: err, Code: types.ErrInvalid}
 		}
 		hasDir := strings.Contains(req.Glob, "/")
 		globFilter = func(p string) bool {
@@ -592,13 +627,23 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 
 	protect := newProtection(f.workDir)
 	if err := protect.check("Write", searchRoot); err != nil {
-		return err
+		return nil, err
+	}
+	// The walk skips what it cannot open, which would hide a wrong path.
+	if info, err := os.Stat(searchRoot); err != nil {
+		return nil, mapOSError("Write", device, err)
+	} else if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("%s is neither a file nor a directory", searchRoot), Code: types.ErrInvalid}
 	}
 
 	results := []grepMatch{} // "[]", not "null", for the model
 	totalMatches := 0
+	var unreadable, cutFiles []string
 
 	walkErr := filepath.WalkDir(searchRoot, func(p string, d os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}
@@ -631,37 +676,48 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 			return nil
 		}
 
-		// Skip binary files (simple heuristic: check first 512 bytes)
-		if isBinaryFile(p) {
-			return nil
+		// Opening a named pipe blocks until something writes to it.
+		if !d.Type().IsRegular() {
+			if info, err := os.Stat(p); err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
 		}
 
+		matcher := lineMatcher{re: re, mode: outputMode, context: req.Context, limit: limit - totalMatches}
+		if err := matcher.scan(ctx, p); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			unreadable = append(unreadable, rel)
+			return nil
+		}
+		if matcher.cut {
+			cutFiles = append(cutFiles, rel)
+		}
 		switch outputMode {
 		case "files_with_matches":
-			if fileContainsPattern(p, re) {
+			if matcher.count > 0 {
 				results = append(results, grepMatch{File: rel})
 				totalMatches++
 			}
 		case "count":
-			count := countMatches(p, re)
-			if count > 0 {
-				results = append(results, grepMatch{File: rel, Count: count})
+			if matcher.count > 0 {
+				results = append(results, grepMatch{File: rel, Count: matcher.count})
 				totalMatches++
 			}
 		case "content":
-			lines := matchLines(p, re, req.Context)
-			for _, l := range lines {
-				if totalMatches >= limit {
-					break
-				}
+			for _, l := range matcher.lines {
 				results = append(results, grepMatch{File: rel, Line: l.Line, Content: l.Content})
 				totalMatches++
 			}
 		}
 		return nil
 	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if walkErr != nil {
-		return mapOSError("Write", device, walkErr)
+		return nil, mapOSError("Write", device, walkErr)
 	}
 
 	type grepResult struct {
@@ -669,126 +725,23 @@ func (f *HostFSFile) execGrep(req writeRequest) error {
 		Notice  string      `json:"notice,omitempty"`
 	}
 	out := grepResult{Matches: results}
+	var notices []string
 	if totalMatches >= limit {
-		out.Notice = fmt.Sprintf("Results limited to %d. Use glob filter or more specific pattern.", limit)
+		notices = append(notices, fmt.Sprintf("Results limited to %d. Use glob filter or more specific pattern.", limit))
 	}
+	if len(unreadable) > 0 {
+		notices = append(notices, fmt.Sprintf("Not searched because they cannot be read: %s.", listSome(unreadable)))
+	}
+	if len(cutFiles) > 0 {
+		notices = append(notices, fmt.Sprintf("Lines over %d bytes were searched only up to there: %s.", maxGrepLineBytes, listSome(cutFiles)))
+	}
+	out.Notice = strings.Join(notices, " ")
 
 	b, err := json.Marshal(out)
 	if err != nil {
-		return &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("marshal grep result: %w", err), Code: types.ErrDriver}
+		return nil, &types.DriverError{Op: "Write", Device: device, Err: fmt.Errorf("marshal grep result: %w", err), Code: types.ErrDriver}
 	}
-	f.response = b
-	return nil
-}
-
-// isBinaryFile checks if a file appears to be binary by scanning first 512 bytes for null bytes.
-func isBinaryFile(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return true // can't open → skip
-	}
-	defer f.Close()
-	buf := make([]byte, 512)
-	n, _ := f.Read(buf)
-	for i := range n {
-		if buf[i] == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// fileContainsPattern checks if any line in the file matches the regex.
-func fileContainsPattern(path string, re *regexp.Regexp) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 256*1024), 256*1024)
-	for scanner.Scan() {
-		if re.MatchString(scanner.Text()) {
-			return true
-		}
-	}
-	return false
-}
-
-// countMatches returns the number of matching lines in a file.
-func countMatches(path string, re *regexp.Regexp) int {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-	count := 0
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 256*1024), 256*1024)
-	for scanner.Scan() {
-		if re.MatchString(scanner.Text()) {
-			count++
-		}
-	}
-	return count
-}
-
-// matchedLine represents a matched line for content output mode.
-type matchedLine struct {
-	Line    int
-	Content string
-}
-
-// matchLines returns matching lines with optional context from a file.
-func matchLines(path string, re *regexp.Regexp, contextLines int) []matchedLine {
-	// Clamp negative context
-	if contextLines < 0 {
-		contextLines = 0
-	}
-
-	// Skip files larger than 50MB
-	info, err := os.Stat(path)
-	if err != nil || info.Size() > 50*1024*1024 {
-		return nil
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	const maxLineLen = 500
-	var allLines []string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 256*1024), 256*1024)
-	for scanner.Scan() {
-		allLines = append(allLines, scanner.Text())
-	}
-
-	var results []matchedLine
-	included := make(map[int]bool) // track which lines are already included
-
-	for i, line := range allLines {
-		if re.MatchString(line) {
-			start := max(i-contextLines, 0)
-			end := i + contextLines
-			if end >= len(allLines) {
-				end = len(allLines) - 1
-			}
-			for j := start; j <= end; j++ {
-				if !included[j] {
-					included[j] = true
-					content := allLines[j]
-					if len(content) > maxLineLen {
-						content = content[:maxLineLen] + "…"
-					}
-					results = append(results, matchedLine{Line: j + 1, Content: content})
-				}
-			}
-		}
-	}
-	return results
+	return b, nil
 }
 
 // checkWritable returns the path to write to, with symlinks resolved, or an error
@@ -934,20 +887,9 @@ func FileFactory() vfs.VFSFileFactory {
 		if err := newProtection(workDir).check("Open", resolved); err != nil {
 			return nil, err
 		}
-		f, err := os.Open(resolved)
+		f, _, err := openRegular("Open", device, resolved)
 		if err != nil {
-			return nil, mapOSError("Open", device, err)
-		}
-
-		// Reject directories — only regular files allowed in read mode.
-		info, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, mapOSError("Open", device, err)
-		}
-		if info.IsDir() {
-			f.Close()
-			return nil, types.NewDriverError("Open", device, fmt.Errorf("is a directory; use Glob with pattern \"*\" to enumerate"), types.ErrIsDirectory)
+			return nil, err
 		}
 
 		return &HostFSFile{

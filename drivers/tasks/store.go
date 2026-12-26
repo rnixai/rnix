@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sync"
@@ -110,7 +111,7 @@ func (s *TaskStore) Update(id string, fn func(t *Task)) *Task {
 	return &clone
 }
 
-// List returns all tasks, optionally filtered by status.
+// List returns all tasks, optionally filtered by status, oldest first.
 func (s *TaskStore) List(statusFilter TaskStatus) []*Task {
 	var result []*Task
 	s.tasks.Range(func(id string, t *Task) bool {
@@ -118,6 +119,9 @@ func (s *TaskStore) List(statusFilter TaskStatus) []*Task {
 			result = append(result, t)
 		}
 		return true
+	})
+	slices.SortFunc(result, func(a, b *Task) int {
+		return cmp.Or(cmp.Compare(len(a.ID), len(b.ID)), cmp.Compare(a.ID, b.ID)) // task-9 before task-10
 	})
 	return result
 }

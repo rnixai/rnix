@@ -105,8 +105,8 @@ func EstimateMessageTokens(msg Message) int {
 		// item; its Data repeats Content / tool arguments already counted
 		// above and carries encrypted_content, an opaque credential (same
 		// treatment as Signature). Residual: encrypted reasoning does occupy
-		// context, which backpressure / compact see via the provider-reported
-		// LastInputTokens instead.
+		// context; the backpressure section sees it through the
+		// provider-reported LastInputTokens, compaction does not.
 		if rb.Type != "openai_item" {
 			total += EstimateTokens(rb.Data)
 		}

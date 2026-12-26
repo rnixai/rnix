@@ -257,7 +257,7 @@ func pathStatus(path string) string {
 		return "existed-but-empty"
 	}
 	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+		if skills.IsSkillDir(path, e) {
 			return "existed-non-empty"
 		}
 	}
@@ -678,6 +678,9 @@ func renderUpdateLine(renderer *ui.Renderer, mode ui.OutputMode, result skillpkg
 		}
 		if result.Updated {
 			fmt.Fprintf(renderer.Writer, "%s Updated %s v%s → v%s%s\n",
+				prefix, result.Name, result.OldVersion, result.NewVersion, meta)
+		} else if result.NewVersion != result.OldVersion {
+			fmt.Fprintf(renderer.Writer, "%s Kept %s v%s: the registry has the older v%s ('skill install --force' installs it)%s.\n",
 				prefix, result.Name, result.OldVersion, result.NewVersion, meta)
 		} else {
 			fmt.Fprintf(renderer.Writer, "%s %s is already up to date (v%s)%s.\n",

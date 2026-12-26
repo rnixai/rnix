@@ -13,6 +13,12 @@ func SupportsSessionFork(driverType string) bool {
 	return driverType == DriverClaudeCLI || driverType == DriverCodexCLI
 }
 
+// SupportsMaxTurns reports whether the CLI can limit how many turns its agent
+// loop takes (LLMRequest.MaxTurns).
+func SupportsMaxTurns(driverType string) bool {
+	return driverType == DriverClaudeCLI || driverType == DriverQwenCLI
+}
+
 // opensSession reports whether evt shows that the CLI got past loading the
 // conversation. Hook notices and error lines can come before that.
 func opensSession(evt StreamEvent) bool {

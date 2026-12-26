@@ -14,7 +14,7 @@ import (
 //
 // ReadRawForStepWithErrors 在单步查询路径也返回全文件 malformed 行计数，使
 // dashboard lens / strace --raw --step N 也能暴露 "N lines skipped"。修复前
-// 单步路径走 ReadRawForStep（丢弃计数）→ ParseErrors 恒 0。
+// 单步路径走 ReadRawForStepWithErrors（丢弃计数）→ ParseErrors 恒 0。
 // ============================================================================
 
 // writeRawLines 写一个含 good/malformed 混合行的 raw.jsonl，返回路径。
@@ -69,19 +69,5 @@ func TestATDD_56_4_ReadRawForStepWithErrors_StepNotFound_StillCounts(t *testing.
 	}
 	if parseErrors != 1 {
 		t.Errorf("expected ParseErrors=1 even when step absent, got %d", parseErrors)
-	}
-}
-
-func TestATDD_56_4_ReadRawForStep_ThinWrapper_Unchanged(t *testing.T) {
-	// 薄封装 ReadRawForStep 仍返回正确记录（2-值签名零破坏）。
-	content := rawLine(t, 1, "api") + "\n" + rawLine(t, 2, "cli") + "\n"
-	path := writeRawLines(t, content)
-
-	rec, err := ReadRawForStep(path, 1)
-	if err != nil {
-		t.Fatalf("ReadRawForStep: %v", err)
-	}
-	if rec == nil || rec.Step != 1 || rec.Kind != "api" {
-		t.Errorf("ReadRawForStep(1) = %+v, want step=1 kind=api", rec)
 	}
 }

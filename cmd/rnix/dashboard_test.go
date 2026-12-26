@@ -2002,6 +2002,7 @@ func TestStepInspector_JKeyScrollsNotTree(t *testing.T) {
 
 func TestStepInspector_YKeyCopy(t *testing.T) {
 	m := newTestStepInspectorModel()
+	m.inspector.Detail = &ipc.GetStepDetailResponse{Step: 1, Messages: []ipc.MessageWire{{Role: "user", Content: "x"}}}
 
 	_, cmd := m.Update(tea.KeyPressMsg{Code: 'y'})
 

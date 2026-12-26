@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -253,7 +254,7 @@ func runReplay(cmd *cobra.Command, args []string) error {
 			}
 
 		case "fork":
-			forkCtx, forkErr := session.Fork()
+			point, forkErr := session.Fork()
 			if forkErr != nil {
 				if jsonMode {
 					resp := JSONResponse{OK: false, Error: map[string]string{"message": forkErr.Error()}}
@@ -263,18 +264,7 @@ func runReplay(cmd *cobra.Command, args []string) error {
 					fmt.Fprintf(w, "[fork] error: %v\n", forkErr)
 				}
 			} else {
-				if !jsonMode {
-					fmt.Fprintf(w, "[fork] Creating fork from event #%03d...\n", forkCtx.SeqNum)
-					fmt.Fprintf(w, "[fork] Original PID: %d\n", forkCtx.OriginalPID)
-					fmt.Fprintf(w, "[fork] Intent: %q\n", forkCtx.Intent)
-					fmt.Fprintf(w, "[fork] Messages: %d\n", len(forkCtx.Messages))
-					if forkCtx.SystemPrompt != "" {
-						fmt.Fprintf(w, "[fork] System Prompt: len:%d\n", len(forkCtx.SystemPrompt))
-					}
-					fmt.Fprintln(w, "[fork]")
-					printForkHelp(w)
-				}
-				runForkSubMode(w, scanner, forkCtx, jsonMode)
+				runForkSubMode(w, scanner, point, jsonMode)
 			}
 
 		case "quit", "q":
@@ -305,7 +295,7 @@ func runReplay(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func printReplayEvent(w interface{ Write([]byte) (int, error) }, ev *debug.RecordEvent, session *debug.ReplaySession, jsonMode bool) {
+func printReplayEvent(w io.Writer, ev *debug.RecordEvent, session *debug.ReplaySession, jsonMode bool) {
 	if jsonMode {
 		data, _ := json.Marshal(ev)
 		fmt.Fprintln(w, string(data))
@@ -316,7 +306,7 @@ func printReplayEvent(w interface{ Write([]byte) (int, error) }, ev *debug.Recor
 	fmt.Fprintf(w, "[%d/%d]\n", current+1, total)
 }
 
-func printReplayHelp(w interface{ Write([]byte) (int, error) }) {
+func printReplayHelp(w io.Writer) {
 	fmt.Fprintln(w, "  next / n            - Forward one event")
 	fmt.Fprintln(w, "  prev / p            - Backward one event")
 	fmt.Fprintln(w, "  goto <seq_num>      - Jump to event by sequence number")
@@ -329,7 +319,7 @@ func printReplayHelp(w interface{ Write([]byte) (int, error) }) {
 	fmt.Fprintln(w, "  quit / q            - Exit replay")
 }
 
-func printDiffResult(w interface{ Write([]byte) (int, error) }, d *debug.ContextDiff, jsonMode bool) {
+func printDiffResult(w io.Writer, d *debug.ContextDiff, jsonMode bool) {
 	if jsonMode {
 		data, err := debug.FormatContextDiffJSON(d)
 		if err != nil {
@@ -348,196 +338,108 @@ func findRecordBaseDir() string {
 	return dataSubdir("records")
 }
 
-func printForkHelp(w interface{ Write([]byte) (int, error) }) {
+func printForkHelp(w io.Writer) {
 	fmt.Fprintln(w, "[fork] Available commands:")
-	fmt.Fprintln(w, "[fork]   set prompt <text>  - Change system prompt")
-	fmt.Fprintln(w, "[fork]   append <role> <msg> - Add a message")
-	fmt.Fprintln(w, "[fork]   remove <n>         - Remove last n messages")
-	fmt.Fprintln(w, "[fork]   replace <text>     - Replace last message")
-	fmt.Fprintln(w, "[fork]   show               - Show fork context summary")
-	fmt.Fprintln(w, "[fork]   continue / go      - Execute with LLM (requires daemon)")
-	fmt.Fprintln(w, "[fork]   cancel             - Cancel and return to replay")
+	fmt.Fprintln(w, "[fork]   append <msg>  - Add a user message for the new process")
+	fmt.Fprintln(w, "[fork]   show          - Show what will be forked")
+	fmt.Fprintln(w, "[fork]   continue / go - Start the new process (requires daemon)")
+	fmt.Fprintln(w, "[fork]   cancel        - Cancel and return to replay")
 }
 
-// runForkSubMode runs the fork sub-mode interactive loop.
-// The user can modify the fork context and then either continue (execute with daemon)
-// or cancel to return to replay mode.
-func runForkSubMode(w interface{ Write([]byte) (int, error) }, scanner *bufio.Scanner, forkCtx *debug.ForkContext, jsonMode bool) {
+// runForkSubMode asks what to do with a fork point. 'continue' starts a new
+// process there, the same way as 'rnix resume --fork --from-step'.
+func runForkSubMode(w io.Writer, scanner *bufio.Scanner, point *debug.ForkPoint, jsonMode bool) {
+	var input []string
+	say := func(format string, args ...any) {
+		if !jsonMode {
+			fmt.Fprintf(w, "[fork] "+format+"\n", args...)
+		}
+	}
+	show := func() {
+		if jsonMode {
+			data, _ := json.Marshal(struct {
+				*debug.ForkPoint
+				NewInput string `json:"new_input,omitempty"`
+			}{point, strings.Join(input, "\n")})
+			fmt.Fprintln(w, string(data))
+			return
+		}
+		say("Original: PID %d (UUID %s)", point.PID, point.UUID)
+		say("Intent: %q", point.Intent)
+		say("Continues after step %d", point.Step)
+		for _, msg := range input {
+			say("New message: %s", msg)
+		}
+	}
 	if !jsonMode {
+		show()
+		printForkHelp(w)
 		fmt.Fprint(w, "fork> ")
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		parts := strings.Fields(line)
-		if len(parts) == 0 {
-			if !jsonMode {
-				fmt.Fprint(w, "fork> ")
-			}
-			continue
-		}
-
-		switch parts[0] {
-		case "set":
-			if len(parts) >= 3 && parts[1] == "prompt" {
-				// Join remaining parts as the prompt text
-				promptText := strings.Join(parts[2:], " ")
-				forkCtx.SetSystemPrompt(promptText)
-				if !jsonMode {
-					fmt.Fprintf(w, "[fork] System prompt updated (len:%d)\n", len(promptText))
-				}
-			} else {
-				if !jsonMode {
-					fmt.Fprintln(w, "[fork] usage: set prompt <text>")
-				}
-			}
-
+		command, rest, _ := strings.Cut(strings.TrimSpace(scanner.Text()), " ")
+		rest = strings.TrimSpace(rest)
+		switch command {
+		case "":
 		case "append":
-			if len(parts) >= 3 {
-				role := parts[1]
-				content := strings.Join(parts[2:], " ")
-				forkCtx.AppendMessage(role, content)
-				if !jsonMode {
-					fmt.Fprintf(w, "[fork] Message appended: [%s] %s\n", role, content)
-				}
-			} else {
-				if !jsonMode {
-					fmt.Fprintln(w, "[fork] usage: append <role> <content>")
-				}
+			if rest == "" {
+				say("usage: append <msg>")
+				break
 			}
-
-		case "remove":
-			if len(parts) >= 2 {
-				n, parseErr := strconv.Atoi(parts[1])
-				if parseErr != nil || n < 1 {
-					if !jsonMode {
-						fmt.Fprintln(w, "[fork] usage: remove <n> (n must be a positive integer)")
-					}
-				} else {
-					forkCtx.RemoveLastMessages(n)
-					if !jsonMode {
-						fmt.Fprintf(w, "[fork] Removed last %d message(s). Messages remaining: %d\n", n, len(forkCtx.Messages))
-					}
-				}
-			} else {
-				if !jsonMode {
-					fmt.Fprintln(w, "[fork] usage: remove <n>")
-				}
-			}
-
-		case "replace":
-			if len(parts) >= 2 {
-				content := strings.Join(parts[1:], " ")
-				forkCtx.ReplaceLastMessage(content)
-				if !jsonMode {
-					fmt.Fprintf(w, "[fork] Last message replaced with: %s\n", content)
-				}
-			} else {
-				if !jsonMode {
-					fmt.Fprintln(w, "[fork] usage: replace <content>")
-				}
-			}
-
+			input = append(input, rest)
+			say("Message added: %s", rest)
 		case "show":
-			if !jsonMode {
-				fmt.Fprint(w, forkCtx.Summary())
-			} else {
-				data, _ := json.Marshal(forkCtx)
-				fmt.Fprintln(w, string(data))
-			}
-
+			show()
 		case "continue", "go":
-			if !jsonMode {
-				fmt.Fprintln(w, "[fork] Connecting to daemon...")
-			}
-			executeForkContinue(w, forkCtx, jsonMode)
-			// Return to replay mode after continue
+			startFork(w, point, strings.Join(input, "\n"), jsonMode)
 			return
-
 		case "cancel":
-			if !jsonMode {
-				fmt.Fprintln(w, "[fork] Fork cancelled. Returning to replay mode.")
-			}
+			say("Fork cancelled. Returning to replay mode.")
 			return
-
 		case "help", "h":
 			printForkHelp(w)
-
 		default:
-			if !jsonMode {
-				fmt.Fprintf(w, "[fork] unknown command: %s (type 'help' for commands)\n", parts[0])
-			}
+			say("unknown command: %s (type 'help' for commands)", command)
 		}
-
 		if !jsonMode {
 			fmt.Fprint(w, "fork> ")
 		}
 	}
 }
 
-// executeForkContinue connects to the daemon and sends the fork-continue request.
-func executeForkContinue(w interface{ Write([]byte) (int, error) }, forkCtx *debug.ForkContext, jsonMode bool) {
-	socketPath := ipc.SocketPath()
-	client, err := ipc.Dial(socketPath)
-	if err != nil {
-		if jsonMode {
-			resp := JSONResponse{OK: false, Error: map[string]string{"message": fmt.Sprintf("daemon not running: %v", err)}}
-			data, _ := json.Marshal(resp)
-			fmt.Fprintln(w, string(data))
-		} else {
-			fmt.Fprintf(w, "[fork] error: daemon not running (%v)\n", err)
-			fmt.Fprintln(w, "[fork] The 'continue' command requires a running daemon.")
-			fmt.Fprintln(w, "[fork] Start the daemon with 'rnix daemon' in another terminal.")
+// startFork starts a new process at a fork point.
+func startFork(w io.Writer, point *debug.ForkPoint, input string, jsonMode bool) {
+	resp, err := func() (*ipc.ResumeResponse, error) {
+		client, err := ipc.Dial(ipc.SocketPath())
+		if err != nil {
+			return nil, fmt.Errorf("daemon not running, start it with 'rnix daemon start': %w", err)
 		}
-		return
-	}
-	defer client.Close()
-
-	// Convert ForkContext messages to IPC format
-	ipcMessages := make([]ipc.ForkContinueMessage, len(forkCtx.Messages))
-	for i, msg := range forkCtx.Messages {
-		ipcMessages[i] = ipc.ForkContinueMessage{
-			Role:       msg.Role,
-			Content:    msg.Content,
-			ToolCallID: msg.ToolCallID,
-		}
-	}
-
-	req := ipc.ForkContinueRequest{
-		Intent:       forkCtx.Intent,
-		SystemPrompt: forkCtx.SystemPrompt,
-		Messages:     ipcMessages,
-		OriginalPID:  uint64(forkCtx.OriginalPID),
-	}
-
-	if !jsonMode {
-		fmt.Fprintln(w, "[fork] Creating forked process...")
-	}
-
-	fcResp, err := client.ForkContinue(req, nil)
-	if err != nil {
-		if jsonMode {
-			resp := JSONResponse{OK: false, Error: map[string]string{"message": err.Error()}}
-			data, _ := json.Marshal(resp)
-			fmt.Fprintln(w, string(data))
-		} else {
-			fmt.Fprintf(w, "[fork] error: %v\n", err)
-		}
-		return
-	}
-
-	if jsonMode {
-		data, _ := json.Marshal(fcResp)
+		defer client.Close()
+		return client.ResumeWithRequest(ipc.ResumeRequest{
+			UUID:       point.UUID,
+			Fork:       true,
+			FromStep:   point.Step,
+			ProjectDir: spawnDir(),
+			RnixEnv:    os.Getenv("RNIX_ENV"),
+			NewInput:   input,
+		})
+	}()
+	switch {
+	case jsonMode && err != nil:
+		data, _ := json.Marshal(JSONResponse{OK: false, Error: map[string]string{"message": err.Error()}})
 		fmt.Fprintln(w, string(data))
-	} else {
-		ppidStr := fmt.Sprintf("%d", fcResp.PPID)
-		if !fcResp.PPIDValid {
-			ppidStr = fmt.Sprintf("%d (original process no longer exists)", forkCtx.OriginalPID)
+	case jsonMode:
+		data, _ := json.Marshal(resp)
+		fmt.Fprintln(w, string(data))
+	case err != nil:
+		fmt.Fprintf(w, "[fork] error: %v\n", err)
+	default:
+		if resp.Warning != "" {
+			fmt.Fprintf(w, "[fork] warning: %s\n", resp.Warning)
 		}
-		fmt.Fprintf(w, "[fork] New process spawned: PID %d (PPID: %s)\n", fcResp.PID, ppidStr)
-		fmt.Fprintln(w, "[fork] Process is now running with real LLM calls.")
-		fmt.Fprintf(w, "[fork] Use 'rnix ps' to check status, 'rnix strace %d' to trace.\n", fcResp.PID)
-		fmt.Fprintln(w, "[fork] Returning to replay mode.")
+		fmt.Fprintf(w, "[fork] New process: PID %d (UUID %s), continuing from step %d\n", resp.PID, resp.UUID, resp.ResumedFromStep)
+		fmt.Fprintf(w, "[fork] Use 'rnix ps' to check status, 'rnix strace %d' to trace.\n", resp.PID)
 	}
 }
 
@@ -572,7 +474,7 @@ func findStepsByUUIDPrefix(prefix string) string {
 	return match
 }
 
-func runStepReplay(w interface{ Write([]byte) (int, error) }, recordID, stepsPath string, jsonMode bool) error {
+func runStepReplay(w io.Writer, recordID, stepsPath string, jsonMode bool) error {
 	records, total, err := kernel.ReadAllSteps(stepsPath, 0)
 	if err != nil {
 		if jsonMode {
@@ -701,10 +603,20 @@ func runStepReplay(w interface{ Write([]byte) (int, error) }, recordID, stepsPat
 				fmt.Fprintln(w, "  prev / p            - Backward one step")
 				fmt.Fprintln(w, "  goto <step_num>     - Jump to step by number")
 				fmt.Fprintln(w, "  list / l            - Show steps around current position")
+				fmt.Fprintln(w, "  fork                - Continue after this step in a new process")
 				fmt.Fprintln(w, "  info / i            - Show session info")
 				fmt.Fprintln(w, "  help / h            - Show this help")
 				fmt.Fprintln(w, "  quit / q            - Exit replay")
 			}
+
+		case "fork":
+			if cursor < 0 || cursor >= len(records) {
+				if !jsonMode {
+					fmt.Fprintln(w, "[fork] go to a step first, for example with 'next'")
+				}
+				break
+			}
+			runForkSubMode(w, scanner, &debug.ForkPoint{UUID: dirName, PID: pid, Step: records[cursor].Step}, jsonMode)
 
 		case "quit", "q":
 			if !jsonMode {
@@ -725,7 +637,7 @@ func runStepReplay(w interface{ Write([]byte) (int, error) }, recordID, stepsPat
 	return nil
 }
 
-func printStepRecord(w interface{ Write([]byte) (int, error) }, rec types.StepRecord, idx, total int, jsonMode bool) {
+func printStepRecord(w io.Writer, rec types.StepRecord, idx, total int, jsonMode bool) {
 	if jsonMode {
 		data, _ := json.Marshal(rec)
 		fmt.Fprintln(w, string(data))

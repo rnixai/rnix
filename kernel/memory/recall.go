@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -141,6 +142,8 @@ type RecallIndex struct {
 	// Persisted alongside the postings; InvalidateStale compares it against the
 	// current on-disk state to decide whether a restored entry can be trusted.
 	fprints map[string]indexFingerprint
+
+	defaultMaxResults int // see SetDefaultMaxResults
 
 	memSources map[string]*memorySource // key → MEMORY.md source (parallel to session index)
 }
@@ -300,6 +303,7 @@ func (ri *RecallIndex) BuildAllFromDisksAsync(stepsDirs []string, concurrency in
 			}()
 		}
 		wg.Wait()
+		ri.logBuilt()
 	}()
 }
 
@@ -308,6 +312,9 @@ func (ri *RecallIndex) BuildAllFromDisksAsync(stepsDirs []string, concurrency in
 // Marks the index as ready upon completion.
 func (ri *RecallIndex) BuildFromDisk(stepsDir string) error {
 	err := ri.scanStepsDir(stepsDir)
+	if err == nil {
+		ri.logBuilt()
+	}
 	ri.markReady()
 	return err
 }
@@ -331,36 +338,43 @@ func (ri *RecallIndex) scanStepsDir(stepsDir string) error {
 		ri.indexProcessDir(uuid, processDir)
 	}
 
+	return nil
+}
+
+func (ri *RecallIndex) logBuilt() {
 	ri.mu.RLock()
 	docCount := len(ri.indexed)
 	termCount := len(ri.index)
 	ri.mu.RUnlock()
 	log.Printf("[recall] index built: %d processes, %d terms", docCount, termCount)
-
-	return nil
 }
 
-// IndexProcess indexes a single process by UUID. Idempotent: no-op if already indexed.
+// SetDefaultMaxResults sets how many results Search returns when the caller
+// does not say (memory.recall.max_results). Call it before the index is shared.
+func (ri *RecallIndex) SetDefaultMaxResults(n int) { ri.defaultMaxResults = n }
+
+// IndexProcess indexes a single process by UUID. It is a no-op if its
+// steps.jsonl is unchanged since it was indexed; a process that was resumed and
+// wrote more steps is indexed again.
 // stepsDir is the directory containing the steps.jsonl file for this process.
 func (ri *RecallIndex) IndexProcess(uuid string, stepsDir string) error {
-	ri.mu.RLock()
-	if ri.indexed[uuid] {
-		ri.mu.RUnlock()
-		return nil
-	}
-	ri.mu.RUnlock()
-
 	// Verify the directory exists
 	if _, err := os.Stat(stepsDir); err != nil {
 		return fmt.Errorf("steps dir for %s: %w", uuid, err)
 	}
 
-	ri.indexProcessDir(uuid, stepsDir)
+	ri.indexProcess(uuid, stepsDir, true)
 	return nil
 }
 
 // indexProcessDir reads steps.jsonl from processDir and indexes all steps.
 func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
+	ri.indexProcess(uuid, processDir, false)
+}
+
+// indexProcess is indexProcessDir; with refresh it also replaces an entry whose
+// file has changed.
+func (ri *RecallIndex) indexProcess(uuid, processDir string, refresh bool) {
 	stepsPath := filepath.Join(processDir, "steps.jsonl")
 	f, err := jsonl.Open(stepsPath)
 	if err != nil {
@@ -368,19 +382,28 @@ func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
 	}
 	defer f.Close()
 
-	// Quick check under read lock — avoid parsing file if already indexed
-	ri.mu.RLock()
-	if ri.indexed[uuid] {
-		ri.mu.RUnlock()
-		return
-	}
-	ri.mu.RUnlock()
-
 	// Use file mod time as the base timestamp for this process
 	baseTime := f.ModTime
 	// Story 72.4: the fingerprint describes the file as it was before parsing.
 	// Compressing the file later does not change it.
 	fp := indexFingerprint{Size: f.Size, MTimeMs: f.ModTime.UnixMilli()}
+
+	// upToDate reports whether the entry in the index may stay. Caller holds ri.mu.
+	upToDate := func() bool {
+		if !ri.indexed[uuid] {
+			return false
+		}
+		old := ri.fprints[uuid]
+		return !refresh || old == fp || old.MTimeMs > fp.MTimeMs
+	}
+
+	// Quick check under read lock — avoid parsing file if already indexed
+	ri.mu.RLock()
+	skip := upToDate()
+	ri.mu.RUnlock()
+	if skip {
+		return
+	}
 
 	// Collect all entries and postings without holding the lock
 	var entries []docEntry
@@ -435,8 +458,11 @@ func (ri *RecallIndex) indexProcessDir(uuid string, processDir string) {
 	defer ri.mu.Unlock()
 
 	// Double-check under write lock (another goroutine may have indexed this UUID)
-	if ri.indexed[uuid] {
+	if upToDate() {
 		return
+	}
+	if ri.indexed[uuid] {
+		ri.purgeUUIDLocked(uuid)
 	}
 	ri.indexed[uuid] = true
 	ri.fprints[uuid] = fp
@@ -576,6 +602,9 @@ func (ri *RecallIndex) InvalidateStale(stepsDirs []string) int {
 // Works regardless of the ready state (sync BuildFromDisk callers can search immediately).
 func (ri *RecallIndex) Search(query string, maxResults int) []RecallResult {
 	if maxResults <= 0 {
+		maxResults = ri.defaultMaxResults
+	}
+	if maxResults <= 0 {
 		maxResults = 20
 	}
 
@@ -618,20 +647,14 @@ func (ri *RecallIndex) Search(query string, maxResults int) []RecallResult {
 		}
 	}
 
-	// Build results with best summary per UUID
 	var results []RecallResult
 	for _, us := range uuidScores {
 		// Only include results that matched ALL query tokens (intersection)
 		if us.Score < len(queryTokens) {
 			continue
 		}
-		summary := ""
-		if docs, ok := ri.docs[us.UUID]; ok && len(docs) > 0 {
-			summary = docs[0].Summary
-		}
 		results = append(results, RecallResult{
 			UUID:      us.UUID,
-			Summary:   summary,
 			Timestamp: us.Timestamp,
 			Source:    "session",
 		})
@@ -682,7 +705,45 @@ func (ri *RecallIndex) Search(query string, maxResults int) []RecallResult {
 		results = results[:maxResults]
 	}
 
+	// Only the results that are returned need a summary. A committed docs slice
+	// is replaced, never changed, so it can be read without the lock.
+	docs := make([][]docEntry, len(results))
+	ri.mu.RLock()
+	for i := range results {
+		if results[i].Source == "session" {
+			docs[i] = ri.docs[results[i].UUID]
+		}
+	}
+	ri.mu.RUnlock()
+	for i := range results {
+		if len(docs[i]) > 0 {
+			results[i].Summary = bestSummary(docs[i], queryTokens)
+		}
+	}
+
 	return results
+}
+
+// bestSummary returns the summary of the first step that contains the most
+// query tokens.
+func bestSummary(docs []docEntry, queryTokens []string) string {
+	best, bestHits := 0, -1
+	for i := range docs {
+		stepTokens := tokenize(docs[i].Summary + " " + docs[i].Action)
+		hits := 0
+		for _, tok := range queryTokens {
+			if slices.Contains(stepTokens, tok) {
+				hits++
+			}
+		}
+		if hits > bestHits {
+			best, bestHits = i, hits
+		}
+		if hits == len(queryTokens) {
+			break
+		}
+	}
+	return docs[best].Summary
 }
 
 // SaveIndex persists the index to disk as a JSON file.

@@ -76,6 +76,7 @@ type Process struct {
 	Children        []types.PID
 	FDTable         map[types.FD]vfs.VFSFile // per architecture doc; VFS manages actual FD state internally
 	DebugChan       chan types.SyscallEvent
+	debugDropped    atomic.Int64 // events DebugChan had no room for
 	LogChan         chan types.LogEntry
 	Done            chan ExitStatus
 	CreatedAt       time.Time
@@ -385,9 +386,6 @@ type Process struct {
 	ReadFileState          map[string]rnixctx.ReadFileEntry // tracks recently read files for post-compact restore
 	compactMu              sync.Mutex                       // prevents concurrent compact operations (auto + manual IPC)
 
-	// Step-level cancel (Story 30.6) — cancel current LLM call without killing process
-	stepCancel context.CancelFunc // mu protected; cancel for current step's LLM call
-
 	// Tool calling support (immutable after Spawn)
 	HasSections bool                     // true when SectionRegistry is attached to context
 	sections    *rnixctx.SectionRegistry // prompt section registry (nil for bare spawns)
@@ -401,6 +399,7 @@ type Process struct {
 	synthesizedPrompt bool
 	toolMap           map[string]toolMapping // tool name → VFS path mapping; immutable after Spawn
 	nativeToolDefs    []vfs.ToolDef          // collected ToolDefs for req.Tools; immutable after Spawn
+	metaResult        *metaResultText        // answer to the last tool call; only used by the reasoning goroutine
 	mcpDevicePaths    []string               // MCP device paths for mixed mode text injection; immutable after Spawn
 	mcpConfigs        []vfs.MCPConfig        // MCP server configs for Instructions injection; immutable after Spawn
 
@@ -695,12 +694,23 @@ func (p *Process) SetNativeToolDefs(defs []vfs.ToolDef) {
 	p.nativeToolDefs = defs
 }
 
-// Finish is a test convenience that records a result, writes to Done, and transitions to Zombie.
+// Finish ends a process that has no reasoning loop (a script runner): it records
+// the result, writes to Done, and transitions to Zombie.
 func (p *Process) Finish(result string, code int, err error) {
+	reason := "completed"
+	switch {
+	case err != nil:
+		reason = err.Error()
+	case code != 0:
+		reason = fmt.Sprintf("exit code %d", code)
+	}
+	if result == "" && code != 0 {
+		result = reason
+	}
 	p.mu.Lock()
 	p.Result = result
 	p.mu.Unlock()
-	exit := ExitStatus{Code: code, Reason: result, Err: err}
+	exit := ExitStatus{Code: code, Reason: reason, Err: err, Result: result}
 	_ = p.Terminate(exit)
 	select {
 	case p.Done <- exit:
@@ -758,6 +768,10 @@ func (p *Process) Terminate(exit ExitStatus) error {
 func (p *Process) Reap() error {
 	return p.Transition(types.StateDead)
 }
+
+// DebugDropped returns how many events the buffer of DebugChan has dropped so far,
+// always the oldest ones.
+func (p *Process) DebugDropped() int64 { return p.debugDropped.Load() }
 
 // ReplacedCh is closed when a resume replaced this instance by a new one.
 func (p *Process) ReplacedCh() <-chan struct{} {
@@ -1278,22 +1292,6 @@ func (p *Process) ResumedCh() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.resumedCh
-}
-
-// SetStepCancel sets the cancel function for the current step's LLM call.
-func (p *Process) SetStepCancel(cancel context.CancelFunc) {
-	p.mu.Lock()
-	p.stepCancel = cancel
-	p.mu.Unlock()
-}
-
-// CancelStep cancels the current step's LLM call without affecting the process context.
-func (p *Process) CancelStep() {
-	p.mu.Lock()
-	if p.stepCancel != nil {
-		p.stepCancel()
-	}
-	p.mu.Unlock()
 }
 
 // AddStreamCleanup registers best-effort cleanup for stream observers attached

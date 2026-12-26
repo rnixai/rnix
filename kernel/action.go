@@ -1,8 +1,11 @@
 package kernel
 
 import (
+	"encoding/json"
+
 	rnixctx "github.com/rnixai/rnix/context"
 	"github.com/rnixai/rnix/drivers/llm"
+	"github.com/rnixai/rnix/internal/jsonnum"
 	"github.com/rnixai/rnix/vfs"
 )
 
@@ -61,6 +64,24 @@ type llmToolCall struct {
 	Name       string         `json:"name"`
 	Input      map[string]any `json:"input,omitempty"`
 	ParseError string         `json:"parse_error,omitempty"`
+}
+
+// UnmarshalJSON keeps integers in Input that float64 would round.
+func (tc *llmToolCall) UnmarshalJSON(data []byte) error {
+	type plain llmToolCall
+	aux := struct {
+		*plain
+		Input json.RawMessage `json:"input"`
+	}{plain: (*plain)(tc)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.Input) == 0 {
+		return nil
+	}
+	input, err := jsonnum.Object(aux.Input)
+	tc.Input = input
+	return err
 }
 
 // reasoningBlock mirrors llm.ReasoningBlock for the JSON wire format

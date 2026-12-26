@@ -93,6 +93,7 @@ func (m dashboardModel) enterStepInspector() (tea.Model, tea.Cmd) {
 		)
 		m.inspector.Contents[i] = ""
 	}
+	m.inspector.Stale = [inspectorLensCount]bool{}
 
 	return m, fetchInspectorStepListCmd(m.selectedPID, m.selectedUUID)
 }
@@ -261,6 +262,7 @@ func (m dashboardModel) handleInspectorRawMsg(msg inspectorRawMsg) (dashboardMod
 	}
 	m.inspector.RawByStep[msg.step] = msg.capture
 	m.inspector.RawParseErrByStep[msg.step] = msg.parseErrors
+	m.inspector.Stale[lensRaw] = true
 	if m.inspector.Lens == lensRaw && msg.step == m.inspector.Step {
 		m.rebuildInspectorContents()
 	}
@@ -419,7 +421,12 @@ func (m dashboardModel) inspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Copy
 	case "y":
-		content := m.inspector.Contents[m.inspector.Lens]
+		content, ok := m.inspectorPlainContent()
+		if !ok {
+			m.statusMsg = "No step data to copy"
+			m.statusMsgTTL = statusMsgDefaultTTL
+			return m, nil
+		}
 		charCount := utf8.RuneCountInString(content)
 		m.statusMsg = fmt.Sprintf("copied %s chars", formatCharCount(charCount))
 		m.statusMsgTTL = statusMsgDefaultTTL
@@ -439,10 +446,7 @@ func (m dashboardModel) inspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.inspector.Lens == lensSystem && !m.inspector.SystemExpanded {
 			m.inspector.SystemExpanded = true
 			if m.inspector.Detail != nil {
-				content := m.buildLensContent(lensSystem, m.inspector.Detail, m.inspector.PrevDetail)
-				m.inspector.Contents[lensSystem] = content
-				m.inspector.Viewports[lensSystem].SetContent(content)
-				m.inspector.Viewports[lensSystem].GotoTop()
+				m.rebuildInspectorContents()
 			}
 			return m, nil
 		}
@@ -571,7 +575,11 @@ func (m dashboardModel) handleInspectorSearchKey(key string) (tea.Model, tea.Cmd
 		if m.search.Query == "" {
 			return m, nil
 		}
-		m.refreshInspectorSearchMatches()
+		if m.inspector.Detail != nil {
+			m.rebuildInspectorContents() // search the full text, not the shortened one
+		} else {
+			m.refreshInspectorSearchMatches()
+		}
 		if len(m.search.Matches) == 0 {
 			m.statusMsg = fmt.Sprintf("No matches for %q", m.search.Query)
 			m.statusMsgTTL = statusMsgDefaultTTL
@@ -585,7 +593,7 @@ func (m dashboardModel) handleInspectorSearchKey(key string) (tea.Model, tea.Cmd
 		} else {
 			m.search.MatchIdx = 0
 		}
-		m.rebuildInspectorContents()
+		m.showInspectorContent()
 		m.scrollInspectorToCurrentMatch()
 		return m, nil
 	case "backspace", " ", "space":
@@ -603,10 +611,19 @@ func (m dashboardModel) handleInspectorSearchKey(key string) (tea.Model, tea.Cmd
 }
 
 func (m *dashboardModel) refreshInspectorSearchMatches() {
-	content := m.inspector.Contents[m.inspector.Lens]
-	m.search.Matches = ui.FindMatches(content, m.search.Query)
-	// Story 38-3 AC#8: also collect byte positions for word-level highlighting.
-	m.inspector.SearchPos = findInspectorMatchesByPos(content, m.search.Query)
+	// One entry per occurrence: a line can be longer than the screen, so n/N has
+	// to stop at each match in it.
+	m.inspector.SearchPos = findInspectorMatchesByPos(m.inspector.Contents[m.inspector.Lens], m.search.Query)
+	m.search.Matches = nil
+	for _, p := range m.inspector.SearchPos {
+		m.search.Matches = append(m.search.Matches, p.LineIdx)
+	}
+	m.search.MatchIdx = max(min(m.search.MatchIdx, len(m.search.Matches)-1), 0)
+}
+
+// inspectorSearchActive reports whether a confirmed search is shown.
+func (m dashboardModel) inspectorSearchActive() bool {
+	return m.search.Query != "" && !m.search.Mode
 }
 
 // findInspectorMatchesByPos locates every case-insensitive substring match of
@@ -648,19 +665,21 @@ func (m dashboardModel) inspectorJumpSearchMatch(dir int) dashboardModel {
 	if !m.search.JumpMatch(dir) {
 		return m
 	}
+	m.showInspectorContent() // the current match has its own color
 	m.scrollInspectorToCurrentMatch()
 	return m
 }
 
 func (m *dashboardModel) scrollInspectorToCurrentMatch() {
-	if len(m.search.Matches) == 0 {
+	if m.search.MatchIdx >= len(m.inspector.SearchPos) {
 		return
 	}
-	line := m.search.Matches[m.search.MatchIdx]
-	vp := m.inspector.Viewports[m.inspector.Lens]
-	vp.SetYOffset(line)
-	m.inspector.Viewports[m.inspector.Lens] = vp
+	row := inspector.WrappedRow(m.inspector.Contents[m.inspector.Lens],
+		m.inspector.SearchPos[m.search.MatchIdx], m.inspectorWrapWidth())
+	m.inspector.Viewports[m.inspector.Lens].SetYOffset(row)
 }
+
+func (m dashboardModel) inspectorWrapWidth() int { return max(m.width-2, 1) }
 
 func (m dashboardModel) switchInspectorLens(lens inspectorLens) dashboardModel {
 	m.inspector.Lens = lens
@@ -671,24 +690,43 @@ func (m dashboardModel) switchInspectorLens(lens inspectorLens) dashboardModel {
 		// Story 38-3 AC#7: refresh diff-mark cache for tab indicators.
 		m.refreshInspectorDiffLensMarks()
 	}
-	// Story 36-6 fix (AC-9): search matches are line-indexed per lens; rebuild
-	// them before rebuildInspectorContents so highlights stay correct.
-	if m.search.Query != "" {
-		// Rebuild without highlights first so FindMatches sees raw content; the
-		// subsequent rebuildInspectorContents re-applies highlights.
-		content := m.buildLensContent(lens, m.inspector.Detail, m.inspector.PrevDetail)
-		m.inspector.Contents[lens] = content
-		m.search.Matches = ui.FindMatches(content, m.search.Query)
-		// Story 38-3 AC#8: keep word-level positions in sync with line matches.
-		m.inspector.SearchPos = findInspectorMatchesByPos(content, m.search.Query)
-		if len(m.search.Matches) == 0 {
-			m.search.MatchIdx = 0
-		} else if m.search.MatchIdx >= len(m.search.Matches) {
-			m.search.MatchIdx = len(m.search.Matches) - 1
+	if m.inspector.DiffMode || m.inspectorSearchActive() {
+		// The diff and the matches belong to one lens.
+		m.rebuildInspectorContents()
+	} else if m.inspector.Stale[lens] || m.inspector.Contents[lens] == "" {
+		vp := &m.inspector.Viewports[lens]
+		offset := vp.YOffset()
+		m.buildInspectorLens()
+		vp.SetYOffset(offset) // each lens keeps its scroll position
+	}
+	return m
+}
+
+// inspectorPlainContent returns the whole content of the current lens (the diff
+// in diff mode) as plain text for the clipboard and the pager: not shortened to
+// what the lens shows, and without colors. ok is false before a step is loaded.
+func (m dashboardModel) inspectorPlainContent() (content string, ok bool) {
+	detail := m.inspector.Detail
+	if detail == nil {
+		return "", false
+	}
+	if m.inspector.DiffMode {
+		if base := m.lookupDiffBaseDetail(); base != nil {
+			return inspector.StripANSI(m.buildDiffLensContent(m.inspector.Lens, base, detail)), true
 		}
 	}
-	m.rebuildInspectorContents()
-	return m
+	switch m.inspector.Lens {
+	case lensMeta:
+		return inspector.StripANSI(m.buildMetaLens(detail)), true
+	case lensRawJSON:
+		data, err := json.MarshalIndent(detail, "", "  ")
+		if err != nil {
+			return fmt.Sprintf("JSON marshal error: %v", err), true
+		}
+		return string(data), true
+	default:
+		return m.buildFullLensContent(m.inspector.Lens, detail, nil), true
+	}
 }
 
 // openInspectorInPager writes current lens full content to a temp file and opens $PAGER.
@@ -701,7 +739,7 @@ func (m dashboardModel) openInspectorInPager() (tea.Model, tea.Cmd) {
 	}
 
 	lensNames := [inspectorLensCount]string{"conversation", "system", "toolio", "meta", "rawjson", "raw"}
-	content := m.buildFullLensContent(m.inspector.Lens, detail, m.inspector.PrevDetail)
+	content, _ := m.inspectorPlainContent()
 
 	tmpFile := fmt.Sprintf("/tmp/rnix-step-%s-%d-%s.txt",
 		m.inspector.UUID, m.inspector.Step, lensNames[m.inspector.Lens])
@@ -712,13 +750,11 @@ func (m dashboardModel) openInspectorInPager() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	pager := os.Getenv("PAGER")
-	if pager == "" {
-		pager = "less"
-	}
-
 	// Split PAGER to support flags (e.g. "less -R")
-	parts := strings.Fields(pager)
+	parts := strings.Fields(os.Getenv("PAGER"))
+	if len(parts) == 0 {
+		parts = []string{"less"}
+	}
 	args := append(parts[1:], tmpFile)
 	c := exec.Command(parts[0], args...)
 	return m, tea.ExecProcess(c, func(err error) tea.Msg {
@@ -825,8 +861,12 @@ func (m dashboardModel) renderStepRail(w int) string {
 	b.WriteString(" ")
 	b.WriteString(titleStyle.Render("Step Inspector"))
 	b.WriteString(sep)
-	b.WriteString(dim.Render("PID "))
-	fmt.Fprintf(&b, "%d", m.inspector.PID)
+	if m.inspector.PID == 0 && m.inspector.UUID != "" {
+		b.WriteString(ui.ShortUUID(m.inspector.UUID))
+	} else {
+		b.WriteString(dim.Render("PID "))
+		fmt.Fprintf(&b, "%d", m.inspector.PID)
+	}
 
 	// Wall clock (HH:MM only, sourced from process CreatedAt)
 	for _, p := range m.processes {
@@ -1198,60 +1238,67 @@ func (m dashboardModel) renderInspectorFooter() string {
 	return dimStyle.Render(" h/l step · 1-6 lens · j/k scroll · / ? search · d diff · F follow · y copy · o open · Esc back")
 }
 
-// rebuildInspectorContents rebuilds all lens content from the current detail.
-//
-// Story 38-3 AC#8 changes the search highlight from line-level reverse video
-// to word-level: only the matched substring(s) are reverse-rendered. The
-// current match (the one `searchMatchIdx` points to) uses ColorWarning yellow,
-// other matches use ColorMuted grey, both with reverse video. The current
-// match is identified by mapping `searchMatchIdx` (a line-number index into
-// `searchMatches`) to the corresponding line, then highlighting any
-// `inspectorSearchPos` entry on that line with the current style.
+// rebuildInspectorContents renders the current lens after the step, the diff or
+// the search changed. The other lenses are rendered when they are opened: a step
+// can hold megabytes, and most lenses are never looked at.
 func (m *dashboardModel) rebuildInspectorContents() {
-	curStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorWarning)).Reverse(true)
-	otherStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Reverse(true)
-	// Story 36-6: when diff mode is active, render diff for the current lens
-	// against the captured base step; other lenses still render their normal
-	// contents (user sees diff for the lens they've focused, switching lenses
-	// recomputes diff for the new lens via switchInspectorLens).
-	var baseDetail *ipc.GetStepDetailResponse
-	if m.inspector.DiffMode {
-		baseDetail = m.lookupDiffBaseDetail()
+	for i := range m.inspector.Stale {
+		m.inspector.Stale[i] = true
 	}
+	m.buildInspectorLens()
+}
+
+// buildInspectorLens renders the current lens and scrolls it to the top, or to
+// the current match while a search is active.
+func (m *dashboardModel) buildInspectorLens() {
+	lens, detail := m.inspector.Lens, m.inspector.Detail
 
 	// Spec step-inspector-data-fidelity 缺陷 4 修复：System lens 的 prev detail 应该是
 	// "current step - 1"（时间上的前一步）,而不是 m.inspector.PrevDetail（用户上次浏览
 	// 过的 step）。反向浏览 step 2 → 1 时,m.inspector.PrevDetail 指向 step 2,导致 step 1
 	// 显示 "unchanged from step 2" 违和。改从 timeline.StepDetailCache 中查 step-1。
 	var prevDetail *ipc.GetStepDetailResponse
-	if m.inspector.Detail != nil {
-		prevStepNum := m.inspector.Detail.Step - 1
-		if prevStepNum > 0 && m.timeline.StepDetailCache != nil {
-			if d, ok := m.timeline.StepDetailCache[prevStepNum]; ok {
-				prevDetail = d
-			}
-		}
+	if detail != nil && detail.Step > 1 {
+		prevDetail = m.timeline.StepDetailCache[detail.Step-1]
+	}
+	var baseDetail *ipc.GetStepDetailResponse
+	if m.inspector.DiffMode {
+		baseDetail = m.lookupDiffBaseDetail()
 	}
 
-	for i := range inspectorLensCount {
-		var content string
-		if m.inspector.DiffMode && inspectorLens(i) == m.inspector.Lens && baseDetail != nil {
-			content = m.buildDiffLensContent(inspectorLens(i), baseDetail, m.inspector.Detail)
-		} else {
-			content = m.buildLensContent(inspectorLens(i), m.inspector.Detail, prevDetail)
-		}
-		// Story 38-3 AC#8: word-level reverse-video highlight on the active lens.
-		if inspectorLens(i) == m.inspector.Lens && m.search.Query != "" && len(m.inspector.SearchPos) > 0 {
-			content = applyWordLevelHighlight(content, m.inspector.SearchPos, m.search.Matches, m.search.MatchIdx, curStyle, otherStyle)
-		}
-		m.inspector.Contents[i] = content
-		m.inspector.Viewports[i].SetContent(inspector.WrapContent(content, max(m.width-2, 1)))
-		// Story 36-5 fix: only reset scroll on the active lens; preserve per-lens
-		// scroll position on other lenses (Story 36-1 invariant).
-		if inspectorLens(i) == m.inspector.Lens {
-			m.inspector.Viewports[i].GotoTop()
-		}
+	var content string
+	switch {
+	case baseDetail != nil:
+		content = m.buildDiffLensContent(lens, baseDetail, detail)
+	case detail != nil && m.inspectorSearchActive():
+		content = m.buildFullLensContent(lens, detail, prevDetail)
+	default:
+		content = m.buildLensContent(lens, detail, prevDetail)
 	}
+	m.inspector.Contents[lens] = content
+	m.inspector.Stale[lens] = false
+	if m.inspectorSearchActive() {
+		m.refreshInspectorSearchMatches()
+	}
+	m.showInspectorContent()
+	m.inspector.Viewports[lens].GotoTop()
+	if m.inspectorSearchActive() {
+		m.scrollInspectorToCurrentMatch()
+	}
+}
+
+// showInspectorContent puts the content of the current lens into its viewport.
+//
+// Story 38-3 AC#8: matches are highlighted word by word, the current one in
+// ColorWarning and the others in ColorMuted, both in reverse video.
+func (m *dashboardModel) showInspectorContent() {
+	content := m.inspector.Contents[m.inspector.Lens]
+	if m.inspectorSearchActive() {
+		curStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorWarning)).Reverse(true)
+		otherStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Reverse(true)
+		content = applyWordLevelHighlight(content, m.inspector.SearchPos, m.search.Matches, m.search.MatchIdx, curStyle, otherStyle)
+	}
+	m.inspector.Viewports[m.inspector.Lens].SetContent(inspector.WrapContent(content, m.inspectorWrapWidth()))
 }
 
 // applyWordLevelHighlight — thin wrapper · 见 internal/dashboard/inspector.ApplyWordLevelHighlight
@@ -1294,7 +1341,10 @@ func (m dashboardModel) buildFullLensContent(lens inspectorLens, detail, prevDet
 	case lensSystem:
 		return detail.SystemPrompt
 	case lensToolIO:
-		return m.buildToolIOLensFull(detail)
+		if full := m.buildToolIOLensFull(detail); full != "" {
+			return full
+		}
+		return "No tool information for this step."
 	case lensMeta:
 		return m.buildMetaLens(detail)
 	case lensRawJSON:
@@ -1633,6 +1683,32 @@ func (m dashboardModel) buildToolIOLensFull(detail *ipc.GetStepDetailResponse) s
 	if detail.Summary != "" {
 		b.WriteString("Summary: " + detail.Summary + "\n")
 	}
+	if len(detail.ToolCalls) > 0 {
+		stepErrorShown := false
+		for i, c := range detail.ToolCalls {
+			fmt.Fprintf(&b, "\n[%d/%d] %s\n", i+1, len(detail.ToolCalls), c.Name)
+			if c.Path != "" && c.Path != c.Name {
+				b.WriteString("Path: " + c.Path + "\n")
+			}
+			if c.DurationMs > 0 {
+				fmt.Fprintf(&b, "Duration: %.0fms\n", c.DurationMs)
+			}
+			if c.Input != "" {
+				b.WriteString("\nInput:\n" + c.Input + "\n")
+			}
+			if c.Result != "" {
+				b.WriteString("\nResult:\n" + c.Result + "\n")
+			}
+			if c.Error != "" {
+				stepErrorShown = true
+				b.WriteString("\nError:\n" + c.Error + "\n")
+			}
+		}
+		if !stepErrorShown && detail.ToolError != "" {
+			b.WriteString("\nStep Error:\n" + detail.ToolError + "\n")
+		}
+		return b.String()
+	}
 	if detail.ToolPath != "" {
 		b.WriteString("Path: " + detail.ToolPath + "\n")
 	}
@@ -1736,62 +1812,75 @@ func (m dashboardModel) buildMetaLens(detail *ipc.GetStepDetailResponse) string 
 	hasSplit := detail.InputTokens > 0 || detail.OutputTokens > 0 || detail.CachedInputTokens > 0 || detail.CacheCreationInputTokens > 0 || detail.ReasoningTokens > 0
 	switch {
 	case hasSplit:
-		b.WriteString(renderTokenLine("Input:", detail.InputTokens, ctxWindow, false))
-		b.WriteString("\n")
+		// A CLI driver reports the sum over all turns of its session, which says
+		// nothing about how full the context window is.
+		isCLI := inspector.IsCLIDriver(detail.DriverType)
+		tokenLine := func(label string, count int) {
+			if isCLI {
+				b.WriteString(inspector.RenderTokenCount(label, count, ""))
+			} else {
+				b.WriteString(renderTokenLine(label, count, ctxWindow, false))
+			}
+			b.WriteString("\n")
+		}
+		rateOf := "of input"
+		if inspector.InputExcludesCache(detail.DriverType) {
+			rateOf = "of (input + cached)"
+		}
+		rate, prompt := inspector.ComputeCacheHitRate(detail.DriverType, detail.InputTokens, detail.CachedInputTokens)
+
+		tokenLine("Input:", detail.InputTokens)
 		if detail.CachedInputTokens > 0 {
-			cachedSuffix := fmt.Sprintf("of input  (/ %s context)", inspector.FormatThousands(ctxWindow))
-			if detail.InputTokens > 0 {
-				b.WriteString(inspector.RenderRateLine("Cached:", detail.CachedInputTokens, detail.InputTokens, cachedSuffix))
+			if prompt > 0 {
+				suffix := rateOf
+				if rateOf == "of input" && !isCLI {
+					suffix += fmt.Sprintf("  (/ %s context)", inspector.FormatThousands(ctxWindow))
+				}
+				b.WriteString(inspector.RenderRateLine("Cached:", detail.CachedInputTokens, prompt, suffix))
 				b.WriteString("\n")
 			} else {
-				b.WriteString(renderTokenLine("Cached:", detail.CachedInputTokens, ctxWindow, false))
-				b.WriteString("\n")
+				tokenLine("Cached:", detail.CachedInputTokens)
 			}
 		}
 		// Story 74.1 AC3: Cache Create 行（Cached 之后、Cache Hit 之前）。
 		// 仅 >0 渲染（NFR5：旧数据 0 值不显示），复用 renderTokenLine 同形态。
 		if detail.CacheCreationInputTokens > 0 {
-			b.WriteString(renderTokenLine("Cache Create:", detail.CacheCreationInputTokens, ctxWindow, false))
-			b.WriteString("\n")
+			tokenLine("Cache Create:", detail.CacheCreationInputTokens)
 		}
 		// Story 41.2 AC#1 + #5: 注入 Cache Hit 行（位于 Cached 之后、Output 之前）。
-		if detail.InputTokens > 0 || detail.CachedInputTokens > 0 {
-			rate, denom := inspector.ComputeCacheHitRate(detail.DriverType, detail.InputTokens, detail.CachedInputTokens)
-			if rate > 0 || denom > 0 {
-				suffix := "of input"
-				if inspector.IsAnthropicDriver(detail.DriverType) {
-					suffix = "of (input + cached)"
+		if prompt > 0 {
+			hitLine := inspector.RenderRateLine("Cache Hit:", detail.CachedInputTokens, prompt, rateOf)
+			if detail.Step <= 1 && !isCLI {
+				label := "[first step · prefix shared]"
+				if rate <= inspector.FirstStepWarmHitRateThreshold {
+					label = "[first step · cold start]"
 				}
-				hitLine := inspector.RenderRateLine("Cache Hit:", detail.CachedInputTokens, denom, suffix)
-				if hitLine != "" {
-					if detail.Step <= 1 {
-						label := "[first step · prefix shared]"
-						if rate <= inspector.FirstStepWarmHitRateThreshold {
-							label = "[first step · cold start]"
-						}
-						hitLine = dimStyle.Render(hitLine + "  " + label)
-					}
-					b.WriteString(hitLine + "\n")
-				}
+				hitLine = dimStyle.Render(hitLine + "  " + label)
 			}
+			b.WriteString(hitLine + "\n")
 		}
-		b.WriteString(renderTokenLine("Output:", detail.OutputTokens, ctxWindow, false))
-		b.WriteString("\n")
+		tokenLine("Output:", detail.OutputTokens)
 		// Story 79.6: provider-reported reasoning tokens, only when > 0 (old
 		// rows and providers without a count show nothing). Informational:
 		// not part of the total below.
 		if detail.ReasoningTokens > 0 {
-			b.WriteString(renderTokenLine("Reasoning:", detail.ReasoningTokens, ctxWindow, false))
-			b.WriteString("\n")
+			tokenLine("Reasoning:", detail.ReasoningTokens)
 		}
 		total := detail.TokenCount
+		if inspector.InputExcludesCache(detail.DriverType) {
+			total = detail.InputTokens + detail.CachedInputTokens + detail.CacheCreationInputTokens + detail.OutputTokens
+		}
 		if total == 0 {
 			total = detail.InputTokens + detail.OutputTokens
 		}
 		if total == 0 && detail.CachedInputTokens > 0 {
 			total = detail.CachedInputTokens
 		}
-		b.WriteString(renderTokenLine("Total:", total, ctxWindow, true))
+		if isCLI {
+			b.WriteString(inspector.RenderTokenCount("Total:", total, "(all turns of the CLI session)"))
+		} else {
+			b.WriteString(renderTokenLine("Total:", total, ctxWindow, true))
+		}
 		b.WriteString("\n")
 	case detail.RequestTokens == 0 && detail.ResponseTokens == 0 && detail.TokenCount == 0:
 		b.WriteString("Tokens: (no data)\n")

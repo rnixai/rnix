@@ -2,7 +2,7 @@
 //
 // KeyLayer / StateProvider 行为测试。验证：
 //
-//  1. KeyLayer 返回的 Docs 键集合（4 个键）与 38-1 落地完全一致
+//  1. KeyLayer 不声明面板没有实现的键
 //  2. ActiveModesFn 在 Expanded true/false 下返回正确 Mode
 //  3. nil 安全：ctx 不实现 StateProvider 时返回 nil（不 panic）
 //  4. fallback nil 安全
@@ -28,14 +28,10 @@ func TestKeyLayer_DocsRegistered(t *testing.T) {
 	if l == nil {
 		t.Fatal("KeyLayer returned nil")
 	}
-	expectedKeys := []string{"=", "%", "t", "f"}
-	for _, k := range expectedKeys {
-		if _, ok := l.Docs[k]; !ok {
-			t.Errorf("Docs missing key %q", k)
+	for k := range l.Docs {
+		if k != "enter" {
+			t.Errorf("Docs has %q, which the pane does not handle", k)
 		}
-	}
-	if len(l.Docs) != len(expectedKeys) {
-		t.Errorf("Docs has %d entries, want %d (38-1 four-key contract)", len(l.Docs), len(expectedKeys))
 	}
 	if l.Name != "Heatmap Pane" {
 		t.Errorf("Name = %q, want %q", l.Name, "Heatmap Pane")
@@ -47,26 +43,6 @@ func TestKeyLayer_FallbackNilSafe(t *testing.T) {
 	l := KeyLayer(nil)
 	if l.Fallback != nil {
 		t.Errorf("KeyLayer(nil).Fallback should be nil, got non-nil")
-	}
-}
-
-func TestKeyLayer_DocKeyDescriptions(t *testing.T) {
-	t.Parallel()
-	l := KeyLayer(nil)
-	expected := map[string]string{
-		"=": "Absolute scale",
-		"%": "Relative scale",
-		"t": "Toggle totals",
-		"f": "Filter by segment kind",
-	}
-	for k, want := range expected {
-		got := l.Docs[k]
-		if got.Description != want {
-			t.Errorf("Docs[%q].Description = %q, want %q", k, got.Description, want)
-		}
-		if got.Key != k {
-			t.Errorf("Docs[%q].Key = %q, want %q", k, got.Key, k)
-		}
 	}
 }
 

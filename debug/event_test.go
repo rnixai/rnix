@@ -61,10 +61,30 @@ func TestEmitEvent_BufferFull(t *testing.T) {
 		t.Fatal("EmitEvent blocked on full channel")
 	}
 
-	// Only the first event should be in the channel.
+	// The oldest event makes room for the new one.
 	got := <-ch
-	if got.Syscall != "First" {
-		t.Fatalf("expected 'First', got %q", got.Syscall)
+	if got.Syscall != "Second" {
+		t.Fatalf("expected 'Second', got %q", got.Syscall)
+	}
+}
+
+func TestEmitEvent_ReportsDropped(t *testing.T) {
+	ch := make(chan types.SyscallEvent, 2)
+	dropped := 0
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		dropped += EmitEvent(ch, types.SyscallEvent{Syscall: name})
+	}
+	if dropped != 3 {
+		t.Errorf("dropped = %d, want 3", dropped)
+	}
+	if first, second := <-ch, <-ch; first.Syscall != "d" || second.Syscall != "e" {
+		t.Errorf("kept %q, %q; want the newest two", first.Syscall, second.Syscall)
+	}
+}
+
+func TestEmitEvent_UnbufferedWithoutReceiver(t *testing.T) {
+	if n := EmitEvent(make(chan types.SyscallEvent), types.SyscallEvent{}); n != 1 {
+		t.Errorf("dropped = %d, want 1", n)
 	}
 }
 

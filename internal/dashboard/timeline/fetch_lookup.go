@@ -25,11 +25,13 @@ package timeline
 //   - visStart: filtered 中可视窗口起始索引;
 //   - visEnd:   filtered 中可视窗口结束索引（不含）.
 //
+// 刚拉取失败的 step 在到达重试时间前跳过。
+//
 // 返回 -1 表示无 step 需要拉取。
 func FindNextDetailToFetch(state TimelineState, filtered []*StepEntry, visStart, visEnd int) int {
 	// Priority 1: expanded steps without cached detail
 	for _, entry := range state.StepEntries {
-		if entry.Level >= LevelExpanded && state.StepDetailCache[entry.Summary.Step] == nil {
+		if entry.Level >= LevelExpanded && state.needsDetail(entry.Summary.Step) {
 			return entry.Summary.Step
 		}
 	}
@@ -45,7 +47,7 @@ func FindNextDetailToFetch(state TimelineState, filtered []*StepEntry, visStart,
 		if entry == nil {
 			continue
 		}
-		if entry.Level < LevelExpanded && state.StepDetailCache[entry.Summary.Step] == nil {
+		if entry.Level < LevelExpanded && state.needsDetail(entry.Summary.Step) {
 			return entry.Summary.Step
 		}
 	}

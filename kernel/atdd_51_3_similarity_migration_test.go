@@ -355,11 +355,11 @@ func TestATDD_51_3_AC5_ControlGroup_TaskLost(t *testing.T) {
 // =============================================================================
 
 func TestATDD_51_3_AC5_ExperimentGroup_MigrationSuccess(t *testing.T) {
-	// Per-Open factory: first 2 opens → crash (initial spawn + 1 restart = 2 opens
-	// before MaxRestarts=2 is reached), then normal "done" for the migrated backup-agent.
+	// Per-Open factory: first 3 opens → crash (initial spawn + 2 restarts = 3 opens
+	// before MaxRestarts=2 is exceeded), then normal "done" for the migrated backup-agent.
 	var openCount atomic.Int32
 	k, daemon := newImmuneMigrationKernel(t, func() vfs.VFSFile {
-		if openCount.Add(1) <= 2 {
+		if openCount.Add(1) <= 3 {
 			return &alwaysCrashFile{}
 		}
 		return &normalFile{}
@@ -442,10 +442,10 @@ func TestATDD_51_3_AC5_ExperimentGroup_MigrationSuccess(t *testing.T) {
 // =============================================================================
 
 func TestATDD_51_3_AC6_SimilarityTargetSelection(t *testing.T) {
-	// Per-Open factory: first 2 crash (initial + 1 restart before MaxRestarts=2), then normal
+	// Per-Open factory: first 3 crash (initial + 2 restarts, MaxRestarts=2), then normal
 	var openCount atomic.Int32
 	k, daemon := newImmuneMigrationKernel(t, func() vfs.VFSFile {
-		if openCount.Add(1) <= 2 {
+		if openCount.Add(1) <= 3 {
 			return &alwaysCrashFile{}
 		}
 		return &normalFile{}

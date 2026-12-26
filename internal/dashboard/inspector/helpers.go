@@ -14,8 +14,10 @@ package inspector
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 )
 
 // StripANSIApprox 移除字符串中的所有 ANSI 转义序列，返回纯文本。
@@ -45,152 +47,199 @@ func StripANSIApprox(s string) string {
 	return b.String()
 }
 
-// TruncateANSIRunes 按可见列数 maxCols 截断字符串，跳过 ANSI SGR 序列字节，
-// 当截断时若仍有未关闭的 SGR 着色，自动追加 "\x1b[0m" reset，避免颜色泄漏。
-//
-// 用途：Step Rail / Thumbnail Bar 等需要按显示列数硬截断含 ANSI 着色的内容时
-// 调用。空 / 0 / 负 maxCols 返回空串。
-//
-// 注意：不识别宽字符（CJK/emoji 仍按 1 列计算），这是 38-3 落地行为，CJK 多列
-// 显示由调用方通过更宽的 maxCols 兜底；专门的宽字符切块走 ChunkRunes。
+// TruncateANSIRunes cuts s to maxCols terminal columns without splitting an ANSI
+// sequence or a wide character, and resets the color if one was open at the cut.
+// Returns "" for maxCols <= 0.
 func TruncateANSIRunes(s string, maxCols int) string {
 	if maxCols <= 0 {
 		return ""
 	}
-	visible := 0
-	inEsc := false
-	hasOpenSGR := false
-	var b strings.Builder
-	for _, r := range s {
-		if r == 0x1b {
-			inEsc = true
-			b.WriteRune(r)
-			continue
-		}
-		if inEsc {
-			b.WriteRune(r)
-			if r == 'm' {
-				inEsc = false
-				snapshot := b.String()
-				if idx := strings.LastIndex(snapshot, "\x1b["); idx >= 0 {
-					seq := snapshot[idx:]
-					if seq == "\x1b[0m" || seq == "\x1b[m" {
-						hasOpenSGR = false
-					} else {
-						hasOpenSGR = true
-					}
-				}
-			}
-			continue
-		}
-		if visible >= maxCols {
-			if hasOpenSGR {
-				b.WriteString("\x1b[0m")
-			}
-			return b.String()
-		}
-		b.WriteRune(r)
-		visible++
+	if chunks := ChunkRunes(s, maxCols); len(chunks) > 1 {
+		return chunks[0]
+	} else if openSGR(s, "") != "" {
+		return s + "\x1b[0m"
 	}
-	if hasOpenSGR {
-		b.WriteString("\x1b[0m")
-	}
-	return b.String()
+	return s
 }
 
-// WrapContent 对多行文本内容按 maxWidth 显示宽度逐行包裹。
-// 每行如果超出 maxWidth 则用 ChunkRunes 切块后以换行符拼接。
-// 已在 maxWidth 内的行不改动。用于 Inspector viewport 内容设置前
-// 确保所有行不超出终端宽度。
+// WrapContent breaks lines longer than maxWidth terminal columns.
+//
+// Control characters that would move the cursor are removed and tabs become
+// spaces: the terminal would draw them in a way the width does not account for.
 func WrapContent(content string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return content
 	}
-	lines := strings.Split(content, "\n")
 	var b strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		if lipgloss.Width(line) <= maxWidth {
-			b.WriteString(line)
-			continue
-		}
-		chunks := ChunkRunes(line, maxWidth)
-		for j, chunk := range chunks {
-			if j > 0 {
+	first := true
+	for line := range strings.SplitSeq(content, "\n") {
+		for _, chunk := range ChunkRunes(displayLine(line), maxWidth) {
+			if !first {
 				b.WriteByte('\n')
 			}
+			first = false
 			b.WriteString(chunk)
 		}
 	}
 	return b.String()
 }
 
-// ChunkRunes 把 s 按显示宽度切块（每块 ≤ maxCols 列），跳过 ANSI 转义并跨块续色。
-//
-// 用途：renderBoxedSection 在 box 内换行长行时调用，确保 box 右边线列对齐。
-//
-// Story 38-3 review fixes 保留：
-//   - P16: SGR 跨块时在块尾发 "\x1b[0m" reset、块首再开同 SGR，颜色不泄漏。
-//   - P17: 用 lipgloss.Width 统计宽度，CJK / emoji 占 2 列正确生效。
-//
-// 边界：
-//   - maxCols ≤ 0 / lipgloss.Width(s) ≤ maxCols → 返回单元素 [s]
-//   - 空串 s 走第二个分支返回 [""]（保留原行为）
-func ChunkRunes(s string, maxCols int) []string {
-	if maxCols <= 0 {
-		return []string{s}
+// WrappedRow returns the row on which the match starts after WrapContent.
+func WrappedRow(content string, match SearchMatchPos, maxWidth int) int {
+	if match.ByteStart < 0 || match.ByteStart >= len(content) {
+		return 0
 	}
-	if lipgloss.Width(s) <= maxCols {
+	_, size := utf8.DecodeRuneInString(content[match.ByteStart:])
+	return strings.Count(WrapContent(content[:match.ByteStart+size], maxWidth), "\n")
+}
+
+// displayLine drops the control characters of a line, except for color
+// sequences, and expands its tabs.
+func displayLine(line string) string {
+	if strings.IndexFunc(line, func(r rune) bool { return r < 0x20 || r == 0x7f }) < 0 {
+		return line
+	}
+	var b strings.Builder
+	for i := 0; i < len(line); {
+		switch c := line[i]; {
+		case c == 0x1b:
+			n := escapeLen(line[i:])
+			if seq := line[i : i+n]; isSGR(seq) {
+				b.WriteString(seq)
+			}
+			i += n
+		case c == '\t':
+			b.WriteString("    ")
+			i++
+		case c < 0x20 || c == 0x7f:
+			i++
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+// escapeLen returns the length of the ANSI escape sequence at the start of s,
+// which begins with ESC.
+func escapeLen(s string) int {
+	if len(s) < 2 {
+		return 1
+	}
+	switch s[1] {
+	case '[':
+		for i := 2; i < len(s); i++ {
+			if s[i] >= 0x40 && s[i] <= 0x7e {
+				return i + 1
+			}
+			if s[i] < 0x20 || s[i] > 0x7e {
+				return i // not a sequence after all
+			}
+		}
+		return len(s)
+	case ']':
+		for i := 2; i < len(s); i++ {
+			if s[i] == 0x07 {
+				return i + 1
+			}
+			if s[i] == 0x1b {
+				if i+1 < len(s) && s[i+1] == '\\' {
+					return i + 2
+				}
+				return i
+			}
+		}
+		return len(s)
+	}
+	if s[1] >= 0x20 && s[1] <= 0x7e {
+		return 2
+	}
+	return 1
+}
+
+func isSGR(seq string) bool {
+	return strings.HasPrefix(seq, "\x1b[") && strings.HasSuffix(seq, "m")
+}
+
+// openSGR returns the color sequence in effect after s, given the one in effect
+// before it ("" = none).
+func openSGR(s, open string) string {
+	for {
+		i := strings.IndexByte(s, 0x1b)
+		if i < 0 {
+			return open
+		}
+		n := escapeLen(s[i:])
+		if seq := s[i : i+n]; isSGR(seq) {
+			open = seq
+			if seq == "\x1b[0m" || seq == "\x1b[m" {
+				open = ""
+			}
+		}
+		s = s[i+n:]
+	}
+}
+
+// StripANSI removes all ANSI escape sequences.
+func StripANSI(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for {
+		i := strings.IndexByte(s, 0x1b)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:i])
+		s = s[i+escapeLen(s[i:]):]
+	}
+}
+
+// ChunkRunes splits s into pieces of at most maxCols terminal columns. A color
+// that is open at a break is closed there and opened again in the next piece. A
+// character wider than maxCols gets a piece of its own.
+func ChunkRunes(s string, maxCols int) []string {
+	if maxCols <= 0 || lipgloss.Width(s) <= maxCols {
 		return []string{s}
 	}
 	var out []string
 	var cur strings.Builder
 	cols := 0
-	inEsc := false
-	openSGR := "" // last open SGR sequence, to re-open on next chunk
-	for _, r := range s {
-		if r == 0x1b {
-			inEsc = true
-			cur.WriteRune(r)
-			continue
-		}
-		if inEsc {
-			cur.WriteRune(r)
-			if r == 'm' {
-				inEsc = false
-				snapshot := cur.String()
-				if idx := strings.LastIndex(snapshot, "\x1b["); idx >= 0 {
-					seq := snapshot[idx:]
-					if seq == "\x1b[0m" || seq == "\x1b[m" {
-						openSGR = ""
-					} else {
-						openSGR = seq
-					}
-				}
-			}
-			continue
-		}
-		cur.WriteRune(r)
-		cols += lipgloss.Width(string(r))
-		if cols >= maxCols {
-			if openSGR != "" {
-				cur.WriteString("\x1b[0m")
-			}
-			out = append(out, cur.String())
-			cur.Reset()
-			if openSGR != "" {
-				cur.WriteString(openSGR)
-			}
-			cols = 0
-		}
-	}
-	if cur.Len() > 0 {
-		if openSGR != "" {
+	open := "" // color sequence in effect
+	flush := func() {
+		if open != "" {
 			cur.WriteString("\x1b[0m")
 		}
 		out = append(out, cur.String())
+		cur.Reset()
+		cols = 0
+	}
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			n := escapeLen(s[i:])
+			seq := s[i : i+n]
+			cur.WriteString(seq)
+			open = openSGR(seq, open)
+			i += n
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		w := runewidth.RuneWidth(r)
+		if cols > 0 && cols+w > maxCols {
+			flush()
+			cur.WriteString(open)
+		}
+		cur.WriteString(s[i : i+size])
+		cols += w
+		i += size
+	}
+	if cols > 0 || len(out) == 0 {
+		flush()
+	} else {
+		out[len(out)-1] += cur.String()
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	pkgskills "github.com/rnixai/rnix/skills"
 	"github.com/rnixai/rnix/vfs"
 )
 
@@ -24,28 +25,24 @@ type mockSkillManager struct {
 	lastCreateDescription  string
 	lastCreateAllowedTools string
 	lastCreateBody         string
-	lastCreateCallerDevs   []string
 
-	lastPatchName       string
-	lastPatchBody       string
-	lastPatchCallerDevs []string
+	lastPatchName string
+	lastPatchBody string
 
 	lastDeleteName string
 }
 
-func (m *mockSkillManager) Create(name, description, allowedTools, body string, callerDevices []string) error {
+func (m *mockSkillManager) Create(name, description, allowedTools, body string, allowed pkgskills.ToolCheck) error {
 	m.lastCreateName = name
 	m.lastCreateDescription = description
 	m.lastCreateAllowedTools = allowedTools
 	m.lastCreateBody = body
-	m.lastCreateCallerDevs = callerDevices
 	return m.createErr
 }
 
-func (m *mockSkillManager) Patch(name, newBody string, callerDevices []string) error {
+func (m *mockSkillManager) Patch(name, newBody string, allowed pkgskills.ToolCheck) error {
 	m.lastPatchName = name
 	m.lastPatchBody = newBody
-	m.lastPatchCallerDevs = callerDevices
 	return m.patchErr
 }
 
@@ -340,32 +337,5 @@ func TestSkillManageFileFactory(t *testing.T) {
 	}
 	if stat.DevicePath != "/dev/skills/manage" {
 		t.Errorf("expected DevicePath='/dev/skills/manage', got %q", stat.DevicePath)
-	}
-}
-
-// =============================================================================
-// CallerDevices Injection Tests (AC4)
-// =============================================================================
-
-// 35.5-VFS-014: CallerDevices are passed through to SkillManager
-func TestSkillManageFile_Write_CallerDevicesInjection(t *testing.T) {
-	mgr := &mockSkillManager{}
-	driver := NewSkillManageDriver(mgr)
-	file := &SkillManageFile{
-		driver:        driver,
-		callerDevices: []string{"/dev/fs", "/dev/shell"},
-	}
-
-	req, _ := json.Marshal(map[string]string{
-		"action":        "create",
-		"name":          "test",
-		"description":   "test",
-		"allowed_tools": "/dev/fs",
-		"body":          "body",
-	})
-	_ = file.Write(context.Background(), req)
-
-	if len(mgr.lastCreateCallerDevs) != 2 {
-		t.Errorf("expected 2 callerDevices, got %d", len(mgr.lastCreateCallerDevs))
 	}
 }

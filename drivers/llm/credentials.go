@@ -16,8 +16,17 @@ func (m missingKeyEnv) err(provider string) error {
 	if m == "" {
 		return nil
 	}
-	return NewLLMError(provider, 0, fmt.Errorf("%w: API key env var %s is not set (remove api_key_env if this endpoint needs no key)", ErrAuth, string(m)))
+	return NewLLMError(provider, 0, missingKeyError(m))
 }
+
+// missingKeyError distinguishes "no key configured" from a rejected key.
+type missingKeyError string
+
+func (e missingKeyError) Error() string {
+	return fmt.Sprintf("%v: API key env var %s is not set (remove api_key_env if this endpoint needs no key)", ErrAuth, string(e))
+}
+
+func (e missingKeyError) Unwrap() error { return ErrAuth }
 
 // thirdPartyBaseURL reports whether a configured base_url points anywhere other
 // than the vendor's own API host. The SDK's environment defaults (keys, auth

@@ -287,21 +287,51 @@ func parseForList(s string) ([]string, error) {
 		if s[len(s)-1] != ']' {
 			return nil, fmt.Errorf("unclosed bracket in for list")
 		}
-		inner := s[1 : len(s)-1]
-		items := strings.Split(inner, ",")
-		var result []string
-		for _, item := range items {
-			item = strings.TrimSpace(item)
-			if item != "" {
-				result = append(result, item)
-			}
+		result, err := splitForItems(s[1:len(s)-1], true)
+		if err == nil && len(result) == 0 {
+			err = fmt.Errorf("empty for list")
 		}
-		if len(result) == 0 {
-			return nil, fmt.Errorf("empty for list")
-		}
-		return result, nil
+		return result, err
 	}
-	return strings.Fields(s), nil
+	return splitForItems(s, false)
+}
+
+// splitForItems splits s at commas or at blanks. An item in quotes may contain
+// them; the quotes are dropped. Inside an item a quote is an ordinary character.
+func splitForItems(s string, atCommas bool) ([]string, error) {
+	separators := " \t"
+	if atCommas {
+		separators = ","
+	}
+	var items []string
+	for {
+		s = strings.TrimLeft(s, separators+" \t")
+		if s == "" {
+			return items, nil
+		}
+		if quote := s[0]; quote == '"' || quote == '\'' {
+			end := strings.IndexByte(s[1:], quote)
+			if end < 0 {
+				return nil, fmt.Errorf("unclosed %c quote in for list", quote)
+			}
+			item, rest := s[1:1+end], s[end+2:]
+			if atCommas {
+				rest = strings.TrimLeft(rest, " \t")
+			}
+			if rest != "" && !strings.Contains(separators, rest[:1]) {
+				return nil, fmt.Errorf("unexpected text after %q in for list", item)
+			}
+			items = append(items, item)
+			s = rest
+			continue
+		}
+		end := strings.IndexAny(s, separators)
+		if end < 0 {
+			end = len(s)
+		}
+		items = append(items, strings.TrimSpace(s[:end]))
+		s = s[end:]
+	}
 }
 
 func parseWhileBlock(lines []string, whileLineIdx int) (*WhileBlock, int, error) {

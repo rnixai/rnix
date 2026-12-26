@@ -41,7 +41,6 @@ type CheckpointProcState struct {
 	DeniedDevices       []string `json:"denied_devices,omitempty"`
 	AllowedTools        []string `json:"allowed_tools,omitempty"` // Story 54.1: persisted authoritative tool whitelist; omitempty keeps legacy checkpoints clean
 	Intent              string   `json:"intent"`
-	IntentID            string   `json:"intent_id,omitempty"`
 	MaxSteps            int      `json:"max_steps"`
 	UsedTokens          int      `json:"used_tokens"`
 	// Story 74.2 — four-way cumulative token spend snapshotted at checkpoint

@@ -2,12 +2,14 @@ package ipc
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"sync"
 
+	intentdriver "github.com/rnixai/rnix/drivers/intent"
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/rnixai/rnix/vfs"
 )
 
 // --- Intent Handlers ---
@@ -24,7 +26,9 @@ func (s *Server) handleApplyIntent(conn net.Conn, rawPayload json.RawMessage, co
 		return
 	}
 
-	intentID, treeJSON, err := s.intentMgr.ApplyIntent(context.Background(), req.Intent, req.Model, req.Provider, req.AutoStart)
+	ctx, stop := s.connContext(conn)
+	intentID, treeJSON, err := s.intentMgr.ApplyIntent(ctx, req.Intent, req.Model, req.Provider, req.AutoStart)
+	stop() // the client's confirmation is read from conn below
 	if err != nil {
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "decompose_failed", Message: err.Error()}})
 		return
@@ -65,7 +69,9 @@ func (s *Server) handleApplyIntent(conn net.Conn, rawPayload json.RawMessage, co
 		}
 	}
 
-	execErr := s.intentMgr.ExecuteIntent(context.Background(), intentID,
+	ctx, stop = s.connContext(conn)
+	defer stop()
+	execErr := s.intentMgr.ExecuteIntent(ctx, intentID,
 		func(nodeID string, pid uint64) {
 			syncWriteEvent(StreamEvent{Type: StreamIntentNodeStart, Payload: marshalJSON(IntentNodeEventPayload{NodeID: nodeID, PID: pid})})
 		},
@@ -158,7 +164,31 @@ func (s *Server) handleApplyIncrementalIntent(conn net.Conn, rawPayload json.Raw
 		return
 	}
 
-	intentID, resultJSON, err := s.intentMgr.ApplyIncrementalIntent(context.Background(), req.IntentID, req.Intent, req.Model, req.Provider)
+	ctx, stop := s.connContext(conn)
+	defer stop()
+	projectCfg, _, err := s.resolveProjectContext(req.ProjectDir, req.RnixEnv)
+	if err != nil {
+		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "CONFIG_ERROR", Message: err.Error()}})
+		return
+	}
+	if projectCfg != nil {
+		ctx = intentdriver.WithProjectConfig(ctx, projectCfg)
+		if open := projectCfg.LLMFileOpener; open != nil {
+			ctx = intentdriver.WithLLMOpener(ctx, func(provider string) (vfs.VFSFile, error) {
+				opened, err := open(provider, int(vfs.O_RDWR))
+				if err != nil {
+					return nil, err
+				}
+				file, ok := opened.(vfs.VFSFile)
+				if !ok {
+					return nil, fmt.Errorf("unexpected LLM file type %T", opened)
+				}
+				return file, nil
+			})
+		}
+	}
+
+	intentID, resultJSON, err := s.intentMgr.ApplyIncrementalIntent(ctx, req.IntentID, req.Intent, req.Model, req.Provider)
 	if err != nil {
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "incremental_failed", Message: err.Error()}})
 		return

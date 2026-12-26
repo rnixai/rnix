@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,10 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
+
+	"github.com/rnixai/rnix/internal/jsonnum"
 )
 
 var (
@@ -225,7 +229,7 @@ func NewAnthropicDriver(name string, opts ...AnthropicOption) *AnthropicDriver {
 	// 56.2 raw capture: anthropic-sdk-go 的 option.Middleware 是 type alias 到
 	// 同款 func 签名（drivers/llm/raw_capture.go 共享函数）；middleware 与
 	// SDK base url / api key 注入正交，不影响测试 httptest 路径。
-	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
+	cfg.sdkOpts = append(cfg.sdkOpts, option.WithMiddleware(captureMiddlewareFunc), option.WithMiddleware(idleActivityMiddleware))
 	// Story 79.4 D1: rate-limit responses bypass SDK retry (kernel Epic 73
 	// owns them); prepended = outside raw capture. See noSDKRetryOnRateLimit.
 	cfg.sdkOpts = append([]option.RequestOption{option.WithMiddleware(noSDKRetryOnRateLimit)}, cfg.sdkOpts...)
@@ -300,7 +304,7 @@ func convertMessagesToAnthropic(msgs []Message) []anthropic.MessageParam {
 			result = append(result, buildAnthropicAssistantMsg(m))
 		case "tool":
 			result = append(result, anthropic.NewUserMessage(
-				anthropic.NewToolResultBlock(m.ToolCallID, m.Content, false),
+				anthropic.NewToolResultBlock(m.ToolCallID, m.Content, m.IsError),
 			))
 		default:
 			result = append(result, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Content)))
@@ -406,7 +410,30 @@ func convertToolSchemaToAnthropic(params map[string]any) anthropic.ToolInputSche
 			schema.Required = append(schema.Required, arr...)
 		}
 	}
-	return schema
+	// Everything else must survive too: "$ref"s in properties point into "$defs".
+	// The SDK writes ExtraFields in random order, which would break the prompt
+	// cache, so a schema with more fields is encoded here.
+	full := map[string]any{"type": "object", "properties": schema.Properties}
+	if len(schema.Required) > 0 {
+		full["required"] = schema.Required
+	}
+	extra := false
+	for key, v := range params {
+		switch key {
+		case "type", "properties", "required":
+		default:
+			full[key] = v
+			extra = true
+		}
+	}
+	if !extra {
+		return schema
+	}
+	raw, err := json.Marshal(full)
+	if err != nil {
+		return schema
+	}
+	return param.Override[anthropic.ToolInputSchemaParam](json.RawMessage(raw))
 }
 
 // --- Params building ---
@@ -621,12 +648,18 @@ func applyCacheControlToLastTool(tools []anthropic.ToolUnionParam) {
 	}
 }
 
+// applyCacheControlToMessageHistory puts the breakpoint on the last message, so
+// that the next request reads everything sent so far from the cache. In a tool
+// loop the last message is a tool result, which does not change again.
 func applyCacheControlToMessageHistory(msgs []anthropic.MessageParam) {
 	if len(msgs) < 2 {
 		return
 	}
-	target := &msgs[len(msgs)-2]
+	target := &msgs[len(msgs)-1]
 	for i := range slices.Backward(target.Content) {
+		if t := target.Content[i].OfText; t != nil && t.Text == "" {
+			continue // the API rejects cache_control on empty text
+		}
 		cc := target.Content[i].GetCacheControl()
 		if cc != nil {
 			*cc = anthropic.NewCacheControlEphemeralParam()
@@ -649,6 +682,9 @@ func (d *AnthropicDriver) callInternal(ctx context.Context, req LLMRequest, tool
 	defer cancel()
 
 	params, reqOpts := d.buildParamsFor(req, tools, false)
+	// Without a request timeout the SDK refuses a large max_tokens on its own
+	// ("streaming is required…"). ctx is the real limit and always ends first.
+	reqOpts = append(reqOpts, option.WithRequestTimeout(timeout+time.Minute))
 	msg, err := d.client.Messages.New(ctx, params, reqOpts...)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -710,8 +746,8 @@ func (d *AnthropicDriver) convertMessage(msg *anthropic.Message) *LLMResponse {
 				Name: variant.Name,
 			}
 			if len(variant.Input) > 0 {
-				var input map[string]any
-				if err := json.Unmarshal(variant.Input, &input); err != nil {
+				input, err := jsonnum.Object(variant.Input)
+				if err != nil {
 					tc.ParseError = fmt.Sprintf("invalid input JSON: %v; raw: %.200s", err, variant.Input)
 				} else {
 					tc.Input = input
@@ -864,6 +900,11 @@ func (d *AnthropicDriver) classifyError(err error) error {
 		} else {
 			msg = fmt.Sprintf("status %d", apiErr.StatusCode)
 		}
+		// The SDK text opens with the URL and request IDs. Exit reasons keep only
+		// the start of an error, so the API's own explanation goes first.
+		if said := anthropicErrorMessage(apiErr.RawJSON()); said != "" {
+			msg = said + " (" + msg + ")"
+		}
 		status := apiErr.StatusCode
 		if status > 0 && status < 400 {
 			// An error event inside an HTTP 200 stream: only its type tells what
@@ -875,6 +916,10 @@ func (d *AnthropicDriver) classifyError(err error) error {
 		switch status {
 		case 401:
 			return NewLLMError(d.name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 403:
+			return NewLLMError(d.name, 403, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 413:
+			return NewLLMError(d.name, 413, fmt.Errorf("%s: %w", msg, ErrContextLength))
 		case 429:
 			// Story 73.1 / AC4: split retryable throttle from terminal quota
 			// using the provider's own body. Anthropic exposes no structured
@@ -899,8 +944,7 @@ func (d *AnthropicDriver) classifyError(err error) error {
 			if strings.Contains(msg, anthropicBindingMismatchMarker) {
 				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrThinkingBindingMismatch))
 			}
-			lower := strings.ToLower(msg)
-			if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
+			if isContextLengthMessage(msg) {
 				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 			}
 			return NewLLMError(d.name, 400, fmt.Errorf("%s", msg))
@@ -912,6 +956,20 @@ func (d *AnthropicDriver) classifyError(err error) error {
 	}
 	log.Printf("[llm] anthropic [%s]: unclassified error type %T: %v", d.name, err, err)
 	return fmt.Errorf("anthropic [%s]: %w", d.name, err)
+}
+
+// anthropicErrorMessage returns error.message of an API error body, or "".
+func anthropicErrorMessage(raw string) string {
+	var body struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(raw), &body) != nil {
+		return ""
+	}
+	return strings.TrimSpace(cmp.Or(body.Error.Message, body.Message))
 }
 
 // anthropicStreamErrorStatus gives the HTTP status a mid-stream error type would
@@ -933,7 +991,9 @@ func anthropicStreamErrorStatus(errType string) int {
 		return 403
 	case "not_found_error":
 		return 404
-	case "invalid_request_error", "request_too_large":
+	case "request_too_large":
+		return 413
+	case "invalid_request_error":
 		return 400
 	default:
 		return 0
@@ -990,8 +1050,8 @@ func populateDoneEventFromAcc(acc *anthropic.Message, evt *StreamEvent) {
 				Name: variant.Name,
 			}
 			if len(variant.Input) > 0 {
-				var input map[string]any
-				if err := json.Unmarshal(variant.Input, &input); err != nil {
+				input, err := jsonnum.Object(variant.Input)
+				if err != nil {
 					tc.ParseError = fmt.Sprintf("invalid input JSON: %v", err)
 				} else {
 					tc.Input = input

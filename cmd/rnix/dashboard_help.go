@@ -13,6 +13,16 @@ import (
 	"github.com/rnixai/rnix/internal/ui"
 )
 
+// helpPageLines returns how many lines of key bindings the overlay shows at
+// once: the screen less the title, border, padding, blank line and footer.
+func (m dashboardModel) helpPageLines() int {
+	h := m.height
+	if h == 0 {
+		h = 40
+	}
+	return max(h-9, 1)
+}
+
 // renderHelpOverlay renders a full-screen keyboard shortcut reference card,
 // derived from the registered Dispatcher's KeyLayers.
 //
@@ -22,14 +32,36 @@ import (
 //   - footer 前留空行分隔（恢复 Story 38.1 重构前布局）
 func (m dashboardModel) renderHelpOverlay() string {
 	w := m.width
-	h := m.height
 	if w == 0 {
 		w = 120
 	}
-	if h == 0 {
-		h = 40
-	}
+	innerW := max(w-4, 20)
+	page := m.helpPageLines()
+	visible, pos := scrollLines(m.helpLines(w), m.helpScroll, page)
 
+	hint := "Press ? or Esc to close"
+	if pos != "" {
+		hint = "j/k PgUp/PgDn scroll (" + pos + ") | " + hint
+	}
+	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).
+		Width(innerW - 4).Align(lipgloss.Center).Render(truncateRuneSafe(hint, innerW-4))
+
+	// M3: 在 body 与 footer 之间留空行，恢复重构前的呼吸感
+	content := lipgloss.JoinVertical(lipgloss.Left, strings.Join(visible, "\n"), "", footer)
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color(ui.ColorAgent)).
+		Width(innerW).
+		Height(page+4).
+		Padding(1, 2)
+
+	title := "  Keyboard Shortcuts"
+	return lipgloss.JoinVertical(lipgloss.Left, title, box.Render(content))
+}
+
+// helpLines renders the key bindings for a screen of width w, one line each.
+func (m dashboardModel) helpLines(w int) []string {
 	useTwoColumns := w >= 90
 	colWidth := max(w/2-6, 30)
 	if !useTwoColumns {
@@ -86,22 +118,7 @@ func (m dashboardModel) renderHelpOverlay() string {
 		body = strings.Join(lines, "\n")
 	}
 
-	footer := dimStyle.Render("Press ? or Esc to close")
-	footerCentered := lipgloss.NewStyle().Width(max(w-4, 20)).Align(lipgloss.Center).Render(footer)
-
-	innerW := max(w-4, 20)
-	innerH := max(h-4, 10)
-
-	// M3: 在 body 与 footer 之间留空行，恢复重构前的呼吸感
-	content := lipgloss.JoinVertical(lipgloss.Left, body, "", footerCentered)
-
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(ui.ColorAgent)).
-		Width(innerW).
-		Height(innerH).
-		Padding(1, 2)
-
-	title := "  Keyboard Shortcuts"
-	return lipgloss.JoinVertical(lipgloss.Left, title, box.Render(content))
+	// Wrap here rather than in the box, which would add lines after paging.
+	body = lipgloss.NewStyle().Width(max(w-8, 16)).Render(body)
+	return strings.Split(body, "\n")
 }

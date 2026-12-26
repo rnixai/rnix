@@ -66,7 +66,6 @@ type dashboardModel struct {
 	connected   bool
 	err         error
 	statusMsg   string
-	startTime   time.Time
 	confirmKill bool
 	confirmPID  types.PID
 
@@ -130,14 +129,15 @@ type dashboardModel struct {
 
 	// Help overlay
 	helpOverlay bool
+	helpScroll  int
 
 	// Unified event stream fields (Story 34.1)
 	unifiedEvents      []UnifiedEvent
 	sysEvents          []UnifiedEvent
-	prevProcessPIDs    map[types.PID]vfs.ProcInfo
+	prevProcessPIDs    map[types.PID]vfs.ProcInfo // nil until the first process list arrived
 	budgetAlertSeen    map[types.PID]int
 	stallSeen          map[types.PID]struct{}
-	compactEvents      []ipc.SyscallEventWire
+	eventFeed          eventFeed // reading position in the selected process's event log
 	lastCompactEventMs int64
 	lastScriptEventMs  int64 // Story 43-3: watermark for Script* syscall dedup
 	fetchingCompact    bool
@@ -195,13 +195,11 @@ func newDashboardModel(client *ipc.Client) dashboardModel {
 	return dashboardModel{
 		client:          client,
 		dispatcher:      newDispatcher(),
-		startTime:       time.Now(),
 		connected:       client != nil,
 		procPaging:      procPaging{PageSize: defaultProcPageSize, LoadedPages: 1}, // Story 34.8
 		rightPane:       paneTimeline,
 		recording:       make(map[string]string),
 		detail:          detail.DetailState{Cache: make(map[string]*ipc.GetProcDetailResponse)}, // Story 38-5 PR5 Step 1: DetailState init
-		prevProcessPIDs: make(map[types.PID]vfs.ProcInfo),
 		budgetAlertSeen: make(map[types.PID]int),
 		stallSeen:       make(map[types.PID]struct{}),
 		sysEventSeen:    make(map[string]struct{}),
@@ -376,6 +374,9 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.timeline.LastFetchedStep = last.Step
 			}
 		}
+		if msg.Err != nil {
+			return m, nil // the daemon does not answer; the next tick tries again
+		}
 		// Auto-fetch detail for expanded steps (e.g., auto-expanded on error/slow)
 		if cmd := m.fetchNextExpandedDetail(); cmd != nil {
 			m.timeline.FetchingDetail = true
@@ -389,9 +390,17 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.timeline.FetchingDetail = false
-		if msg.err == nil && msg.detail != nil {
-			m.timeline.StepDetailCache[msg.step] = msg.detail
+		if msg.err != nil || msg.detail == nil {
+			// Do not chain another request: it would fail right away and spin.
+			// The step list result of a later tick picks the step up again.
+			if n := m.timeline.DetailFetchFailed(msg.step, m.heatmap.TickCount); n == 1 && msg.err != nil {
+				m.statusMsg = fmt.Sprintf("%s step %d: %v", statusGlyphWarn(), msg.step, msg.err)
+				m.statusMsgTTL = statusMsgDefaultTTL
+			}
+			return m, nil
 		}
+		m.timeline.StepDetailCache[msg.step] = msg.detail
+		delete(m.timeline.DetailRetries, msg.step)
 		// Chain-fetch next expanded step without cached detail
 		if cmd := m.fetchNextExpandedDetail(); cmd != nil {
 			m.timeline.FetchingDetail = true
@@ -642,6 +651,10 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 
 	m.err = nil
 	m.connected = true
+	// The pages hold the newest processes only. A process that has been running
+	// for a long time can sit on a page that is not loaded yet, so add every
+	// active one.
+	procs = mergeActiveProcs(procs, activeProcs)
 	m.processes = procs
 	m.procPaging.Total = pageTotal
 	m.procPaging.HasMore = pageHasMore
@@ -702,7 +715,7 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 			// The process list may briefly omit a reaped process during TTL cleanup
 			// transitions. Resetting selectedPID here cascades into handleDebugPIDChange
 			// which clears all events, causing the "Waiting for events…" flicker.
-			if m.debugState.Mode && m.debugState.AttachedPID == m.selectedPID && len(m.debugState.Events) > 0 {
+			if m.debugState.Mode && m.isDebugAttached() && len(m.debugState.Events) > 0 {
 				found = true
 			}
 		}
@@ -717,33 +730,24 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 	// This prevents unintentional PID changes (which clear debug events, reset detail, etc.)
 	// while still allowing user-initiated cursor moves (handled in keyboard path).
 	//
-	// In debug mode, use debugAttachedPID as the anchor — it survives even when
+	// In debug mode, fall back to the attached process — it survives even when
 	// the UUID validation above resets selectedPID to 0 (which happens when the
 	// daemon's process list briefly omits a recently reaped process).
-	anchorPID := m.selectedPID
-	anchorUUID := m.selectedUUID
-	if m.debugState.Mode && anchorPID == 0 && m.debugState.AttachedPID > 0 {
-		anchorPID = m.debugState.AttachedPID
+	// Reaped processes are listed with PID 0 and their PID may be reused, so the
+	// UUID decides whenever it is known.
+	anchorPID, anchorUUID := m.selectedPID, m.selectedUUID
+	if m.debugState.Mode && !m.hasProcessSelected() {
+		anchorPID, anchorUUID = m.debugState.AttachedPID, m.debugState.AttachedUUID
 	}
-	if m.tree.Cursor < len(m.tree.Rows) {
-		curRow := m.tree.Rows[m.tree.Cursor]
-		needRelocate := false
-		if anchorPID > 0 && curRow.Proc.PID != anchorPID {
-			needRelocate = true
-		} else if anchorPID == 0 && anchorUUID != "" && curRow.Proc.UUID != anchorUUID {
-			needRelocate = true
+	isAnchor := func(row flatRow) bool {
+		if anchorUUID != "" {
+			return row.Proc.UUID == anchorUUID
 		}
-		if needRelocate {
-			for i, row := range m.tree.Rows {
-				if anchorPID > 0 && row.Proc.PID == anchorPID {
-					m.tree.Cursor = i
-					break
-				}
-				if anchorPID == 0 && anchorUUID != "" && row.Proc.UUID == anchorUUID {
-					m.tree.Cursor = i
-					break
-				}
-			}
+		return anchorPID > 0 && row.Proc.PID == anchorPID
+	}
+	if m.tree.Cursor < len(m.tree.Rows) && !isAnchor(m.tree.Rows[m.tree.Cursor]) {
+		if i := slices.IndexFunc(m.tree.Rows, isAnchor); i >= 0 {
+			m.tree.Cursor = i
 		}
 	}
 
@@ -958,9 +962,9 @@ func (m dashboardModel) dashboardTick() (tea.Model, tea.Cmd) {
 	}
 
 	// Fetch compact events for selected process (Story 34.1)
-	if m.hasProcessSelected() && m.connected && !m.fetchingCompact && m.heatmap.TickCount%3 == 0 {
+	if m.heatmap.TickCount%3 == 0 && m.eventsFetchDue() {
 		m.fetchingCompact = true
-		cmds = append(cmds, fetchCompactEventsCmd(m.selectedPID, m.selectedUUID))
+		cmds = append(cmds, fetchCompactEventsCmd(m.selectedPID, m.selectedUUID, m.eventFeed.offset, m.isSelectedProcessDead()))
 	}
 
 	// Story 38-5 PR11 Step 4(b) Phase 3: TraceModel.OnTick 真实化路径
@@ -1053,6 +1057,9 @@ func (m dashboardModel) View() tea.View {
 		content = m.renderHelpOverlay()
 	} else {
 		content = m.renderDashboard()
+	}
+	if ui.IsASCIIMode() {
+		content = ui.ASCIIGlyphs(content)
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
@@ -1167,23 +1174,6 @@ func (m dashboardModel) renderSinglePane(p paneType, w, h int) string {
 	}
 }
 
-func toggleRecordCmd(pid types.PID, uuid string, currentRecordID string) tea.Cmd {
-	return func() tea.Msg {
-		client, err := ipc.Dial(ipc.SocketPath())
-		if err != nil {
-			return recordToggleMsg{pid: pid, uuid: uuid, err: err}
-		}
-		defer client.Close()
-
-		if currentRecordID == "" {
-			recordID, err := client.RecordStart(pid)
-			return recordToggleMsg{pid: pid, uuid: uuid, recordID: recordID, err: err}
-		}
-		count, err := client.RecordStop(pid)
-		return recordToggleMsg{pid: pid, uuid: uuid, stopped: true, eventCount: count, err: err}
-	}
-}
-
 func (m dashboardModel) handlePIDChange() (dashboardModel, tea.Cmd) {
 	m.lastUnreadEventKeys = nil // patch P2: first post-switch tick syncs without flooding red dots
 	m.lastScriptEventMs = 0     // Story 43-3: reset Script* watermark on every PID change
@@ -1202,7 +1192,7 @@ func (m dashboardModel) handlePIDChange() (dashboardModel, tea.Cmd) {
 	m.heatmap.PID = m.selectedPID
 
 	// Reset compact event tracking for new process (Story 34.1). lastScriptEventMs reset above.
-	m.compactEvents = nil
+	m.eventFeed = eventFeed{}
 	m.lastCompactEventMs = 0
 	m.fetchingCompact = false
 
@@ -1244,7 +1234,6 @@ func (m dashboardModel) handlePIDChange() (dashboardModel, tea.Cmd) {
 
 func newReplayDashboardModel(reader *debug.RecordReader) dashboardModel {
 	return dashboardModel{
-		startTime: time.Now(),
 		connected: false,
 		recording: make(map[string]string),
 		// Story 38-5 PR4 Step 1: TimelineState 抽离（16 字段）

@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"errors"
 	"time"
 
 	"github.com/rnixai/rnix/agents"
@@ -19,6 +20,8 @@ type ComposeSpec struct {
 	// Tools: default for agents without their own list.
 	Tools       []string              `yaml:"tools,omitempty"`
 	TokenBudget int                   `yaml:"token_budget,omitempty"`
+	// MaxParallel: how many agents may run at the same time; 0 = no limit.
+	MaxParallel int                   `yaml:"max_parallel,omitempty"`
 	Agents      map[string]*AgentSpec `yaml:"agents"`
 }
 
@@ -32,9 +35,12 @@ type AgentSpec struct {
 	ReasoningEffort string          `yaml:"reasoning_effort,omitempty"`
 	// Tools: the only tools the agent may use, on top of what the agent itself allows.
 	Tools         []string          `yaml:"tools,omitempty"`
+	// Skills: loaded in addition to those of the agent. They add instructions and
+	// do not change which tools the agent may use.
 	Skills        []string          `yaml:"skills,omitempty"`
 	Priority      string            `yaml:"priority,omitempty"`
 	MaxTokens     int64             `yaml:"max_tokens,omitempty"`
+	// TimeoutMs: the agent is stopped when it has not finished after this long.
 	TimeoutMs     int64             `yaml:"timeout_ms,omitempty"`
 	DependsOn     map[string]string `yaml:"depends_on,omitempty"`
 	SLA           *kernel.SLASpec   `yaml:"sla,omitempty"`
@@ -60,10 +66,10 @@ type ComposeSpawnOpts struct {
 	Provider     string
 	ReasoningEffort string // per-spawn reasoning effort override (passthrough, Story 55.2)
 	Tools        []string // the only tools it may use; nil = no limit
+	Skills       []string // loaded in addition to those of the agent
 	SystemPrompt string
 	ParentPID    types.PID
 	MaxTokens    int64
-	TimeoutMs    int64
 	TraceID       types.TraceID
 	ParentSpanID  types.SpanID
 	ComposeNode   string   // compose node name
@@ -93,6 +99,19 @@ type KernelSpawner interface {
 // AgentLoaderFunc loads an agent definition by name.
 type AgentLoaderFunc func(name string) (*agents.AgentInfo, error)
 
+// Node states, see ScheduleResult.Status.
+const (
+	StatusDone    = "done"
+	StatusFailed  = "failed"
+	StatusSkipped = "skipped"
+)
+
+// ErrSkipped marks a node that was never started. It is wrapped with the reason.
+var ErrSkipped = errors.New("not started")
+
+// ErrTimeout marks a node that was stopped because of its timeout_ms.
+var ErrTimeout = errors.New("timed out")
+
 // ScheduleResult records the execution result of a single agent.
 type ScheduleResult struct {
 	Name       string
@@ -100,9 +119,22 @@ type ScheduleResult struct {
 	ExitCode   int
 	Output     string
 	Err        error
+	StartedAt  time.Time // zero if the agent never ran
 	Duration   time.Duration
 	TokensUsed int
 	SLAResult  *kernel.SLAResult
+	Suspended  bool // it stopped without finishing and can be resumed
+}
+
+// Status tells whether the node succeeded, failed, or was never started.
+func (r ScheduleResult) Status() string {
+	switch {
+	case errors.Is(r.Err, ErrSkipped):
+		return StatusSkipped
+	case r.Err != nil:
+		return StatusFailed
+	}
+	return StatusDone
 }
 
 // HistoricalNodeResult captures the persisted result of a previously executed
@@ -125,6 +157,12 @@ type HistoricalNodeResult struct {
 // modification.
 type HistoricalSeeder interface {
 	SeedHistorical(pid types.PID, result string, tokens int, spanID types.SpanID)
+}
+
+// ProcessKiller is an optional capability of a KernelSpawner: without it a node
+// that exceeds its timeout_ms is given up on, but keeps running.
+type ProcessKiller interface {
+	Kill(pid types.PID) error
 }
 
 // Priority type aliases for compose-level access to kernel.Priority.

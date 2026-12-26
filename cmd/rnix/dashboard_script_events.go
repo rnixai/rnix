@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -69,12 +70,10 @@ func scriptEventFromSyscall(ev ipc.SyscallEventWire) (UnifiedEvent, bool) {
 // isScriptSyscall reports whether the syscall name matches one of the 5
 // Script kinds emitted by ScriptExecutor (shell/script_events.go).
 func isScriptSyscall(syscall string) bool {
-	switch syscall {
-	case "ScriptStmtBegin", "ScriptStmtEnd", "ScriptSpawn", "ScriptWhileIter", "ScriptCondition":
-		return true
-	}
-	return false
+	return slices.Contains(scriptSyscalls, syscall)
 }
+
+var scriptSyscalls = []string{"ScriptStmtBegin", "ScriptStmtEnd", "ScriptSpawn", "ScriptWhileIter", "ScriptCondition"}
 
 // scriptEventIsError applies the AC#2 severity rule: args["error"] non-empty
 // OR args["exit_code"] non-zero (int / int64 / uint64 / float64 / json.Number)

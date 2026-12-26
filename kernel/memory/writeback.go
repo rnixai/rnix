@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,9 +32,10 @@ type LLMCaller interface {
 }
 
 // SkillWriter abstracts runtime skill creation for writeback suggestions.
-// Implemented by skills.SkillManager.
+// Implemented by skills.ProjectWriter.
 type SkillWriter interface {
-	CreateSkill(name, description, allowedTools, body string) error
+	// CreateSkill creates a skill in the project at projectDir.
+	CreateSkill(projectDir, name, description, allowedTools, body string) error
 }
 
 // writebackJob carries the minimal data needed for async knowledge extraction.
@@ -80,7 +82,6 @@ type WritebackWorker struct {
 	submitMu        sync.RWMutex // held for writing while ch is closed
 	stopped         bool         // guarded by submitMu
 	callerMu        sync.Mutex   // protects caller replacement (for testing)
-	recallIndex     *RecallIndex // optional, for incremental index updates (Story 35.4)
 	skillWriter     SkillWriter  // optional, for skill suggestions (Story 35.5)
 }
 
@@ -98,11 +99,6 @@ func NewWritebackWorker(store *MemoryStore, caller LLMCaller, cfg WritebackConfi
 // Config returns the worker's writeback configuration.
 func (w *WritebackWorker) Config() WritebackConfig {
 	return w.cfg
-}
-
-// SetRecallIndex injects the recall index for incremental updates after knowledge extraction.
-func (w *WritebackWorker) SetRecallIndex(ri *RecallIndex) {
-	w.recallIndex = ri
 }
 
 // SetSkillWriter injects the skill writer for automatic skill suggestions after knowledge extraction.
@@ -184,14 +180,7 @@ func (w *WritebackWorker) getCaller() LLMCaller {
 
 // processJob performs the full knowledge extraction pipeline for one job.
 func (w *WritebackWorker) processJob(job writebackJob) {
-	// 1. Incremental recall index update (Story 35.4), which needs no LLM
-	if w.recallIndex != nil {
-		if err := w.recallIndex.IndexProcess(job.UUID, job.StepsDir); err != nil {
-			log.Printf("[writeback] recall index update failed uuid=%s: %v", job.UUID, err)
-		}
-	}
-
-	// 2. Build the extraction prompt from the end of the conversation
+	// 1. Build the extraction prompt from the end of the conversation
 	stepsPath := filepath.Join(job.StepsDir, "steps.jsonl")
 	userPrompt, err := buildExtractionPrompt(stepsPath)
 	if err != nil {
@@ -199,14 +188,14 @@ func (w *WritebackWorker) processJob(job writebackJob) {
 		return
 	}
 
-	// 3. Get LLM caller
+	// 2. Get LLM caller
 	caller := w.getCaller()
 	if caller == nil {
 		log.Printf("[writeback] no LLM caller available, skipping uuid=%s", job.UUID)
 		return
 	}
 
-	// 4. Call auxiliary LLM
+	// 3. Call auxiliary LLM
 	ctx, cancel := context.WithTimeout(context.Background(), writebackLLMTimeout)
 	defer cancel()
 
@@ -217,14 +206,14 @@ func (w *WritebackWorker) processJob(job writebackJob) {
 		return
 	}
 
-	// 5. Parse structured knowledge entries
+	// 4. Parse structured knowledge entries
 	entries, err := parseExtractionResponse(resp)
 	if err != nil {
 		log.Printf("[writeback] failed to parse LLM response uuid=%s: %v", job.UUID, err)
 		return
 	}
 
-	// 6. Write each entry to MemoryStore
+	// 5. Write each entry to MemoryStore
 	written := 0
 	for _, entry := range entries {
 		target := entry.Target
@@ -242,11 +231,11 @@ func (w *WritebackWorker) processJob(job writebackJob) {
 		log.Printf("[writeback] extracted %d knowledge entries from uuid=%s", written, job.UUID)
 	}
 
-	// 7. Skill suggestion (Story 35.5)
+	// 6. Skill suggestion (Story 35.5)
 	if w.skillWriter != nil {
 		suggestion := w.analyzeForSkill(stepsPath)
 		if suggestion != nil {
-			w.suggestSkill(suggestion, job.UUID)
+			w.suggestSkill(suggestion, job.UUID, job.ProjectDir)
 		}
 	}
 }
@@ -381,11 +370,23 @@ func (w *WritebackWorker) analyzeForSkill(stepsPath string) *skillSuggestion {
 	var toolCalls []string
 	err = jsonl.Scan(f, stepsPath, func(line []byte) error {
 		var step struct {
-			Action string `json:"action"`
-			Tool   string `json:"tool"`
+			Action    string `json:"action"`
+			ToolPath  string `json:"tool_path"`
+			ToolCalls []struct {
+				Name string `json:"name"`
+				Path string `json:"path"`
+			} `json:"tool_calls"`
 		}
-		if json.Unmarshal(line, &step) == nil && step.Action == "tool_call" && step.Tool != "" {
-			toolCalls = append(toolCalls, step.Tool)
+		if json.Unmarshal(line, &step) != nil || step.Action != "tool_call" {
+			return nil
+		}
+		for _, tc := range step.ToolCalls {
+			if tool := cmp.Or(tc.Path, tc.Name); tool != "" {
+				toolCalls = append(toolCalls, tool)
+			}
+		}
+		if len(step.ToolCalls) == 0 && step.ToolPath != "" {
+			toolCalls = append(toolCalls, step.ToolPath)
 		}
 		return nil
 	})
@@ -415,7 +416,7 @@ func (w *WritebackWorker) analyzeForSkill(stepsPath string) *skillSuggestion {
 
 // suggestSkill calls the auxiliary LLM to generate a SKILL.md draft from analyzed tool calls,
 // then writes it via SkillWriter after security scanning.
-func (w *WritebackWorker) suggestSkill(suggestion *skillSuggestion, uuid string) {
+func (w *WritebackWorker) suggestSkill(suggestion *skillSuggestion, uuid, projectDir string) {
 	caller := w.getCaller()
 	if caller == nil {
 		return
@@ -482,7 +483,7 @@ func (w *WritebackWorker) suggestSkill(suggestion *skillSuggestion, uuid string)
 	}
 
 	// Write skill via SkillWriter
-	if err := w.skillWriter.CreateSkill(skillResp.Name, skillResp.Description, skillResp.AllowedTools, skillResp.Body); err != nil {
+	if err := w.skillWriter.CreateSkill(projectDir, skillResp.Name, skillResp.Description, skillResp.AllowedTools, skillResp.Body); err != nil {
 		log.Printf("[writeback] skill creation failed uuid=%s: %v", uuid, err)
 		return
 	}

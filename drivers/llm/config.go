@@ -6,7 +6,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"strings"
 
 	"github.com/goccy/go-yaml"
 )
@@ -105,8 +107,8 @@ type ProviderConfig struct {
 	ThinkingMode    string   `yaml:"thinking_mode"`    // anthropic only: thinking.type passed through verbatim, NO validation (adaptive/enabled/disabled/between_tools/...); "" = derive from effort/budget; reserved "omit" = send no thinking field (Story 79.1)
 	ThinkingDisplay string   `yaml:"thinking_display"` // anthropic only: thinking.display passed through verbatim for adaptive/enabled; "" = summarized (Story 79.1)
 	ReasoningEffort string   `yaml:"reasoning_effort"` // discrete reasoning effort/level; passed through verbatim to each driver, NO validation/mapping; "" = unset. See CLAUDE.md "Reasoning Effort"
-	ExtraArgs       []string `yaml:"extra_args"`       // additional CLI arguments (claude-cli/cursor-cli only)
-	TimeoutSec      int      `yaml:"timeout_sec"`      // per-request timeout in seconds; 0 = driver default (5 min for CLI)
+	ExtraArgs       []string `yaml:"extra_args"`       // additional CLI arguments (claude-cli/codex-cli/qwen-cli)
+	TimeoutSec      int      `yaml:"timeout_sec"`      // HTTP stream and CLI: how long the provider may send nothing; HTTP mode "call": the whole request. 0 = driver default (HTTP 5 min, CLI 15 min)
 	GraceSec        int      `yaml:"grace_sec"`        // CLI grace period between SIGTERM and SIGKILL; 0 = driver default (20s)
 	// MaxConcurrency caps concurrent in-flight LLM requests to THIS provider
 	// across all processes (Story 73.5 / FR7 — the per-provider concurrency
@@ -206,7 +208,46 @@ func ParseProvidersConfig(data []byte) (*ProvidersConfig, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	warnUnknownSettings(data)
 	return &cfg, nil
+}
+
+// warnUnknownSettings reports misspelled or unsupported keys, which YAML parsing
+// ignores. Values are never logged: a wrong key may hold a secret.
+func warnUnknownSettings(data []byte) {
+	var raw map[string]any
+	if yaml.Unmarshal(data, &raw) != nil {
+		return
+	}
+	check := func(where string, m map[string]any, known map[string]bool) {
+		for key := range m {
+			if !known[key] {
+				warnConfig("providers.yaml: %s%q is not a known setting and is ignored", where, key)
+			}
+		}
+	}
+	check("", raw, yamlKeys(ProvidersConfig{}))
+	list, _ := raw["providers"].([]any)
+	for i, p := range list {
+		m, _ := p.(map[string]any)
+		name, _ := m["name"].(string)
+		check(fmt.Sprintf("provider[%d] %q: ", i, name), m, yamlKeys(ProviderConfig{}))
+		models, _ := m["models"].(map[string]any)
+		for model, v := range models {
+			settings, _ := v.(map[string]any)
+			check(fmt.Sprintf("provider[%d] %q, model %q: ", i, name, model), settings, yamlKeys(ModelConfig{}))
+		}
+	}
+}
+
+func yamlKeys(v any) map[string]bool {
+	t := reflect.TypeOf(v)
+	keys := make(map[string]bool, t.NumField())
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("yaml"), ",")
+		keys[name] = true
+	}
+	return keys
 }
 
 // Validate checks that the ProvidersConfig is well-formed. All validation

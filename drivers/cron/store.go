@@ -1,10 +1,13 @@
 package cron
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +36,7 @@ type CronJob struct {
 	NextRun    time.Time `json:"next_run"`
 	LastRun    time.Time `json:"last_run,omitzero"`
 	RunCount   int       `json:"run_count"`
+	SkipCount  int       `json:"skip_count,omitempty"` // due runs skipped because the previous one had not ended
 }
 
 // JobStore manages cron job persistence and lookup.
@@ -86,7 +90,8 @@ func (s *JobStore) Add(spec CronJob) (*CronJob, error) {
 
 	if job.Durable {
 		if err := s.persist(); err != nil {
-			return job, fmt.Errorf("persist failed: %w", err)
+			s.jobs.Delete(id) // the caller reports a failure and does not schedule it
+			return nil, fmt.Errorf("persist failed: %w", err)
 		}
 	}
 
@@ -111,17 +116,21 @@ func (s *JobStore) Delete(id string) bool {
 		return false
 	}
 	s.jobs.Delete(id)
-	// Best-effort persist
-	_ = s.persist()
+	if err := s.persist(); err != nil {
+		log.Printf("[cron] job %s deleted, but it may come back after a restart: %v", id, err)
+	}
 	return true
 }
 
-// List returns all active jobs.
+// List returns all active jobs, oldest first.
 func (s *JobStore) List() []*CronJob {
 	var result []*CronJob
 	s.jobs.Range(func(_ string, job *CronJob) bool {
 		result = append(result, job)
 		return true
+	})
+	slices.SortFunc(result, func(a, b *CronJob) int {
+		return cmp.Or(cmp.Compare(len(a.ID), len(b.ID)), cmp.Compare(a.ID, b.ID)) // cron-9 before cron-10
 	})
 	return result
 }
@@ -133,6 +142,14 @@ func (s *JobStore) RecordRun(id string, nextRun time.Time) *CronJob {
 		job.LastRun = time.Now()
 		job.NextRun = nextRun
 		job.RunCount++
+	})
+}
+
+// RecordSkip counts a due run that was skipped and sets the next run time.
+func (s *JobStore) RecordSkip(id string, nextRun time.Time) *CronJob {
+	return s.update(id, func(job *CronJob) {
+		job.NextRun = nextRun
+		job.SkipCount++
 	})
 }
 

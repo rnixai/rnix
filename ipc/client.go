@@ -15,6 +15,9 @@ import (
 	"github.com/rnixai/rnix/vfs"
 )
 
+// maxMessageBytes is the longest message a client accepts. A variable for tests.
+var maxMessageBytes = 64 << 20
+
 // Client connects to the rnix daemon over a Unix socket.
 type Client struct {
 	conn       net.Conn
@@ -48,7 +51,7 @@ func DialTimeout(socketPath string, timeout time.Duration) (*Client, error) {
 	// cover a large full response. 64 MB gives generous headroom (≈50k procs at
 	// the measured ~1.28 KB/proc mean) while staying bounded. Truly unbounded
 	// memory is out of scope here (directions B/D, separate stories).
-	scanner.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxMessageBytes)
 	return &Client{conn: conn, scanner: scanner, socketPath: socketPath}, nil
 }
 
@@ -749,19 +752,39 @@ func (c *Client) AttachDebugWithReady(pid types.PID, onReady func(), onEvent fun
 			continue
 		}
 
-		if ev.Type == StreamEOF {
-			break
-		}
-
-		if ev.Type == StreamSyscallEvent && onEvent != nil {
+		switch {
+		case ev.Type == StreamEOF:
+			return nil
+		case ev.Type == StreamError:
+			return streamError(ev)
+		case ev.Type == StreamSyscallEvent && onEvent != nil:
 			var sew SyscallEventWire
 			if err := json.Unmarshal(ev.Payload, &sew); err == nil {
 				onEvent(sew)
 			}
 		}
 	}
+	return c.streamLost()
+}
 
-	return nil
+// streamError turns a StreamError event into an error.
+func streamError(ev StreamEvent) error {
+	var ep ErrorPayload
+	_ = json.Unmarshal(ev.Payload, &ep)
+	return fmt.Errorf("ipc: %s", ep.Message)
+}
+
+// streamLost explains why a stream ended without its final event. A client that
+// closed the connection itself did not lose anything.
+func (c *Client) streamLost() error {
+	err := c.scanner.Err()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("ipc: read stream: %w", err)
+	}
+	return errors.New("connection to the daemon was lost")
 }
 
 // AttachLog streams LogEntries from the specified process.
@@ -792,19 +815,17 @@ func (c *Client) AttachLog(pid types.PID, onEntry func(LogEntryWire)) error {
 			continue
 		}
 
-		if ev.Type == StreamEOF {
-			break
-		}
-
-		if ev.Type == StreamLogEntry && onEntry != nil {
+		switch {
+		case ev.Type == StreamEOF:
+			return nil
+		case ev.Type == StreamLogEntry && onEntry != nil:
 			var lew LogEntryWire
 			if err := json.Unmarshal(ev.Payload, &lew); err == nil {
 				onEntry(lew)
 			}
 		}
 	}
-
-	return nil
+	return c.streamLost()
 }
 
 // Shutdown requests the daemon to shut down gracefully.
@@ -881,53 +902,6 @@ func (c *Client) ReplayLoad(recordID string) (*ReplayLoadResponse, error) {
 		return nil, fmt.Errorf("ipc: unmarshal replay_load: %w", err)
 	}
 	return &rr, nil
-}
-
-// ForkContinue sends a fork-continue request to the daemon, which creates a new
-// process from the given fork context and streams events until completion.
-// Returns the new process PID and PPID info.
-func (c *Client) ForkContinue(req ForkContinueRequest, onEvent func(StreamEvent)) (*ForkContinueResponse, error) {
-	if err := c.sendRequest(MethodForkContinue, req); err != nil {
-		return nil, err
-	}
-
-	if !c.scanner.Scan() {
-		return nil, fmt.Errorf("ipc: no fork_continue response")
-	}
-	var resp Response
-	if err := json.Unmarshal(c.scanner.Bytes(), &resp); err != nil {
-		return nil, fmt.Errorf("ipc: unmarshal fork_continue response: %w", err)
-	}
-	if !resp.OK {
-		msg := "fork_continue failed"
-		if resp.Error != nil {
-			msg = resp.Error.Message
-		}
-		return nil, fmt.Errorf("ipc: %s", msg)
-	}
-
-	var fcr ForkContinueResponse
-	if err := json.Unmarshal(resp.Payload, &fcr); err != nil {
-		return nil, fmt.Errorf("ipc: unmarshal fork_continue payload: %w", err)
-	}
-
-	// Stream events in background until completion (non-blocking for caller)
-	if onEvent != nil {
-		go func() {
-			for c.scanner.Scan() {
-				var ev StreamEvent
-				if err := json.Unmarshal(c.scanner.Bytes(), &ev); err != nil {
-					continue
-				}
-				onEvent(ev)
-				if ev.Type == StreamComplete || ev.Type == StreamError {
-					break
-				}
-			}
-		}()
-	}
-
-	return &fcr, nil
 }
 
 // AttachGdb attaches to a process for interactive debugging, receiving both
@@ -1403,6 +1377,21 @@ func (c *Client) ListEvents(pid types.PID, uuid string) ([]SyscallEventWire, err
 	return result.Events, nil
 }
 
+// ListEventsSince returns the persisted events of the given syscalls that were
+// logged after byte offset since, and the offset to continue from. A daemon that
+// does not support this returns every event and next 0.
+func (c *Client) ListEventsSince(pid types.PID, uuid string, since int64, syscalls []string) (events []SyscallEventWire, next int64, err error) {
+	resp, err := c.call(MethodListEvents, ListEventsRequest{PID: pid, UUID: uuid, Incremental: true, SinceOffset: since, Syscalls: syscalls})
+	if err != nil {
+		return nil, 0, err
+	}
+	var result ListEventsResponse
+	if err := json.Unmarshal(resp.Payload, &result); err != nil {
+		return nil, 0, fmt.Errorf("ipc: unmarshal list_events: %w", err)
+	}
+	return result.Events, result.NextOffset, nil
+}
+
 // ListEventsPaged returns a paginated slice of persisted syscall events plus
 // the full-file total (Story 72.2 AC1). Limit<=0 = full set.
 func (c *Client) ListEventsPaged(pid types.PID, uuid string, offset, limit int) ([]SyscallEventWire, int, error) {
@@ -1430,6 +1419,49 @@ func (c *Client) GetRawCapture(pid types.PID, uuid string, step int) (*GetRawCap
 		return nil, fmt.Errorf("ipc: unmarshal get_raw_capture: %w", err)
 	}
 	return &result, nil
+}
+
+// StreamRawCapture calls fn for each raw capture record of a process, in order, and
+// returns how many malformed lines were skipped. Unlike GetRawCapture it works for
+// recordings of any size. step > 0 selects that step only.
+func (c *Client) StreamRawCapture(pid types.PID, uuid string, step int, fn func(vfs.RawCapture)) (parseErrors int, err error) {
+	resp, err := c.call(MethodGetRawCapture, GetRawCaptureRequest{PID: pid, UUID: uuid, Step: step, Stream: true})
+	if err != nil {
+		return 0, err
+	}
+	if len(resp.Payload) > 0 {
+		// Everything in one answer: a single step, no recording, or a daemon that
+		// does not know Stream.
+		var all GetRawCaptureResponse
+		if err := json.Unmarshal(resp.Payload, &all); err != nil {
+			return 0, fmt.Errorf("ipc: unmarshal get_raw_capture: %w", err)
+		}
+		for _, rec := range all.Records {
+			fn(rec)
+		}
+		return all.ParseErrors, nil
+	}
+	for c.scanner.Scan() {
+		var ev StreamEvent
+		if err := json.Unmarshal(c.scanner.Bytes(), &ev); err != nil {
+			return 0, fmt.Errorf("ipc: unmarshal raw capture event: %w", err)
+		}
+		switch ev.Type {
+		case StreamEOF:
+			var end GetRawCaptureResponse
+			_ = json.Unmarshal(ev.Payload, &end)
+			return end.ParseErrors, nil
+		case StreamError:
+			return 0, streamError(ev)
+		case StreamRawCapture:
+			var rec vfs.RawCapture
+			if err := json.Unmarshal(ev.Payload, &rec); err != nil {
+				return 0, fmt.Errorf("ipc: unmarshal raw capture: %w", err)
+			}
+			fn(rec)
+		}
+	}
+	return 0, c.streamLost()
 }
 
 // GetRawCapturePaged returns a paginated slice of raw capture records (Story

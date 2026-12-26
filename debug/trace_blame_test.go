@@ -227,7 +227,7 @@ func TestFindCriticalPath_DeepTree(t *testing.T) {
 	if path[0].Span.Name != "L0" || path[3].Span.Name != "L3" {
 		t.Errorf("expected path L0→L1→L2→L3, got %s→...→%s", path[0].Span.Name, path[3].Span.Name)
 	}
-	expectedDur := 14 * time.Second // 2+3+4+5
+	expectedDur := 8 * time.Second // each parent runs 1s before its child starts: 1+1+1+5
 	if dur != expectedDur {
 		t.Errorf("expected critical duration %v, got %v", expectedDur, dur)
 	}
@@ -439,5 +439,36 @@ func TestBlameResult_MarshalJSON(t *testing.T) {
 	}
 	if _, ok := parsed["critical_duration_ms"]; !ok {
 		t.Error("expected 'critical_duration_ms' field in JSON")
+	}
+}
+
+func TestFindCriticalPath_WaitingIsNotCountedTwice(t *testing.T) {
+	s := time.Second
+	tests := []struct {
+		name string
+		tree *SpanTree
+		leaf string
+		want time.Duration
+	}{
+		{"parent waits for its child", buildBlameTree(
+			makeBlameSpan("t", "1", "", "root", 1, 0, 10*s, 0, SpanOK),
+			makeBlameSpan("t", "2", "1", "child", 2, s, 8*s, 0, SpanOK),
+		), "child", 10 * s},
+		{"parallel children overlap", buildBlameTree(
+			makeBlameSpan("t", "1", "", "root", 1, 0, 10*s, 0, SpanOK),
+			makeBlameSpan("t", "2", "1", "a", 2, s, 4*s, 0, SpanOK),
+			makeBlameSpan("t", "3", "1", "b", 3, 2*s, 6*s, 0, SpanOK),
+		), "b", 9 * s}, // root alone: 0-1 and 8-10
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path, dur := findCriticalPath(tt.tree)
+			if dur != tt.want || path[len(path)-1].Span.Name != tt.leaf {
+				t.Errorf("path ends at %s after %v, want %s after %v", path[len(path)-1].Span.Name, dur, tt.leaf, tt.want)
+			}
+			if pct := AnalyzeTrace(tt.tree).Summary.CriticalPathPct; pct > 100 {
+				t.Errorf("critical path is %.0f%% of the whole", pct)
+			}
+		})
 	}
 }

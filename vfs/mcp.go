@@ -84,6 +84,45 @@ type MCPTransport interface {
 	StderrTail() []string
 }
 
+// maxMCPListPages stops a server whose list never ends.
+const maxMCPListPages = 100
+
+// ListMCPItems calls a list method such as tools/list and returns the entries of
+// the result's field from all of its pages. If a later page fails it returns the
+// error together with the entries found so far.
+func ListMCPItems(call func(method string, params json.RawMessage) (json.RawMessage, error), method, field string) ([]json.RawMessage, error) {
+	var all []json.RawMessage
+	var params json.RawMessage
+	for range maxMCPListPages {
+		result, err := call(method, params)
+		if err != nil {
+			return all, err
+		}
+		var fields map[string]json.RawMessage
+		if len(result) > 0 {
+			if err := json.Unmarshal(result, &fields); err != nil {
+				return all, fmt.Errorf("parse %s result: %w", method, err)
+			}
+		}
+		var items []json.RawMessage
+		if raw := fields[field]; len(raw) > 0 {
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return all, fmt.Errorf("parse %s result: %w", method, err)
+			}
+		}
+		all = append(all, items...)
+		var cursor string
+		if raw := fields["nextCursor"]; len(raw) > 0 {
+			_ = json.Unmarshal(raw, &cursor)
+		}
+		if cursor == "" {
+			return all, nil
+		}
+		params, _ = json.Marshal(map[string]string{"cursor": cursor})
+	}
+	return all, fmt.Errorf("%s: more than %d pages", method, maxMCPListPages)
+}
+
 // TransportFactory creates an MCPTransport from an MCPConfig.
 type TransportFactory func(config MCPConfig) (MCPTransport, error)
 

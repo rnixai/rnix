@@ -45,7 +45,5 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 		},
 	}
 	l.Docs["enter"] = ui.KeyDoc{Key: "enter", Description: "Drill in to span tree"}
-	l.Docs["c"] = ui.KeyDoc{Key: "c", Description: "Collapse"}
-	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Filter by status"}
 	return l
 }

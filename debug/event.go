@@ -6,16 +6,28 @@ import (
 	"github.com/rnixai/rnix/internal/types"
 )
 
-// EmitEvent sends a SyscallEvent to a DebugChan in a non-blocking manner.
-// If ch is nil or the buffer is full, the call returns immediately without
-// blocking or panicking.
-func EmitEvent(ch chan<- types.SyscallEvent, event types.SyscallEvent) {
+// EmitEvent sends a SyscallEvent to a DebugChan without blocking. A full buffer
+// makes room by dropping its oldest events, so that somebody who attaches later
+// sees the most recent ones; the number dropped is returned. A channel must have
+// only one sender at a time. A nil channel is a no-op.
+func EmitEvent(ch chan types.SyscallEvent, event types.SyscallEvent) (dropped int) {
 	if ch == nil {
-		return
+		return 0
 	}
-	select {
-	case ch <- event:
-	default: // buffer full, drop event
+	for {
+		select {
+		case ch <- event:
+			return dropped
+		default:
+		}
+		if cap(ch) == 0 {
+			return dropped + 1
+		}
+		select {
+		case <-ch:
+			dropped++
+		default: // the receiver made room
+		}
 	}
 }
 

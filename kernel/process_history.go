@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rnixai/rnix/internal/atomicfile"
@@ -263,6 +264,7 @@ type procInfoDisk struct {
 	Provider        string   `json:"provider,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"` // Story 55.2: snapshotted reasoning-effort/level
+	DriverType      string   `json:"driver_type,omitempty"`
 	// Story 79.3: drop_block latch — persisted ON PURPOSE (unlike
 	// compact_latched): the stale thinking blocks live in the history.
 	ThinkingBindingDrop bool `json:"thinking_binding_drop,omitempty"`
@@ -362,6 +364,7 @@ func procInfoToDisk(info vfs.ProcInfo) procInfoDisk {
 		Provider:                    info.Provider,
 		Model:                       info.Model,
 		ReasoningEffort:             info.ReasoningEffort,
+		DriverType:                  info.DriverType,
 		ThinkingBindingDrop:         info.ThinkingBindingDrop,
 		PrimaryDevice:               info.PrimaryDevice,
 		ProjectDir:                  info.ProjectDir,
@@ -448,6 +451,7 @@ func procInfoFromDisk(d procInfoDisk) vfs.ProcInfo {
 		Provider:                    d.Provider,
 		Model:                       d.Model,
 		ReasoningEffort:             d.ReasoningEffort,
+		DriverType:                  d.DriverType,
 		ThinkingBindingDrop:         d.ThinkingBindingDrop,
 		PrimaryDevice:               d.PrimaryDevice,
 		ProjectDir:                  d.ProjectDir,
@@ -545,31 +549,13 @@ func SeedPIDCounterFromDisk(baseDir string) error {
 	if baseDir == "" {
 		return nil
 	}
-	stepsDir := filepath.Join(baseDir, "steps")
-	entries, err := os.ReadDir(stepsDir)
+	snapshots, err := readProcInfoDir(baseDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("readdir %s: %w", stepsDir, err)
+		return err
 	}
 	var maxPID uint64
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		path := filepath.Join(stepsDir, entry.Name(), procInfoFilename)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var d procInfoDisk
-		if err := json.Unmarshal(data, &d); err != nil {
-			continue
-		}
-		if d.PID > maxPID {
-			maxPID = d.PID
-		}
+	for _, s := range snapshots {
+		maxPID = max(maxPID, s.info.PID)
 	}
 	for {
 		current := pidCounter.Load()
@@ -580,6 +566,61 @@ func SeedPIDCounterFromDisk(baseDir string) error {
 			return nil
 		}
 	}
+}
+
+// procSnapshot is one proc-info.json and the directory it is in.
+type procSnapshot struct {
+	dir  string
+	info procInfoDisk
+}
+
+// readProcInfoDir reads every <baseDir>/steps/*/proc-info.json that names a
+// process, in directory order. Corrupt files are logged and skipped. The daemon
+// does this before it answers its first client, and there can be thousands of
+// files, so they are read in parallel.
+func readProcInfoDir(baseDir string) ([]procSnapshot, error) {
+	stepsDir := filepath.Join(baseDir, "steps")
+	entries, err := os.ReadDir(stepsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("readdir %s: %w", stepsDir, err)
+	}
+
+	snapshots := make([]procSnapshot, len(entries))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(16, len(entries)) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(entries) {
+					return
+				}
+				if !entries[i].IsDir() {
+					continue
+				}
+				dir := filepath.Join(stepsDir, entries[i].Name())
+				path := filepath.Join(dir, procInfoFilename)
+				data, err := os.ReadFile(path)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						log.Printf("[history] read %s: %v", path, err)
+					}
+					continue
+				}
+				var d procInfoDisk
+				if err := json.Unmarshal(data, &d); err != nil {
+					log.Printf("[history] corrupt %s: %v", path, err)
+					continue
+				}
+				snapshots[i] = procSnapshot{dir: dir, info: d}
+			}
+		})
+	}
+	wg.Wait()
+	return slices.DeleteFunc(snapshots, func(s procSnapshot) bool { return s.info.UUID == "" }), nil
 }
 
 // SaveProcInfo writes a ProcInfo snapshot to <baseDir>/data/steps/<uuid>/proc-info.json.
@@ -605,23 +646,17 @@ func SaveProcInfo(baseDir string, info vfs.ProcInfo) error {
 	return nil
 }
 
-// LoadProcHistory scans <baseDir>/data/steps/*/proc-info.json and returns a
-// ProcessHistory populated with the most recent maxSize entries (sorted by CreatedAt).
-// Missing or corrupt files are skipped with a warning log.
+// LoadProcHistory reads the processes saved below baseDir, the most recent maxSize
+// of them. Missing or corrupt files are skipped with a warning log.
 func LoadProcHistory(baseDir string, maxSize int) (*ProcessHistory, error) {
 	infos, err := loadAllProcInfos(baseDir)
 	if err != nil {
 		return nil, err
 	}
-
 	if len(infos) > maxSize {
 		infos = infos[len(infos)-maxSize:]
 	}
-
-	return &ProcessHistory{
-		entries: infos,
-		maxSize: maxSize,
-	}, nil
+	return &ProcessHistory{entries: infos, maxSize: maxSize}, nil
 }
 
 // loadAllProcInfos scans <baseDir>/steps/*/proc-info.json and returns every
@@ -634,34 +669,13 @@ func loadAllProcInfos(baseDir string) ([]vfs.ProcInfo, error) {
 		return nil, nil
 	}
 
-	stepsDir := filepath.Join(baseDir, "steps")
-	entries, err := os.ReadDir(stepsDir)
+	snapshots, err := readProcInfoDir(baseDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("readdir %s: %w", stepsDir, err)
+		return nil, err
 	}
-
-	var infos []vfs.ProcInfo
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		path := filepath.Join(stepsDir, entry.Name(), procInfoFilename)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue // no proc-info.json, skip silently
-		}
-		var d procInfoDisk
-		if err := json.Unmarshal(data, &d); err != nil {
-			log.Printf("[history] corrupt %s: %v", path, err)
-			continue
-		}
-		if d.UUID == "" {
-			continue
-		}
-		infos = append(infos, procInfoFromDisk(d))
+	infos := make([]vfs.ProcInfo, 0, len(snapshots))
+	for _, s := range snapshots {
+		infos = append(infos, procInfoFromDisk(s.info))
 	}
 
 	slices.SortFunc(infos, func(a, b vfs.ProcInfo) int {
@@ -682,60 +696,36 @@ func loadAllProcInfos(baseDir string) ([]vfs.ProcInfo, error) {
 // the resume path lacks history to replay). UUID must be non-empty.
 //
 // Corrupt JSON files are logged and skipped. Missing baseDir or steps dir returns
-// nil, nil (consistent with LoadProcHistory's behavior).
+// nil, nil (consistent with loadAllProcInfos).
 //
 // Sorted by last activity (DeadAt > CreatedAt) most-recent-first.
 func ListResumable(baseDir string) ([]vfs.ProcInfo, error) {
 	if baseDir == "" {
 		return nil, nil
 	}
-	stepsDir := filepath.Join(baseDir, "steps")
-	entries, err := os.ReadDir(stepsDir)
+	snapshots, err := readProcInfoDir(baseDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("readdir %s: %w", stepsDir, err)
+		return nil, err
 	}
 
 	var infos []vfs.ProcInfo
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		uuidDir := filepath.Join(stepsDir, entry.Name())
-		path := filepath.Join(uuidDir, procInfoFilename)
-		data, err := os.ReadFile(path)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("[history] read %s: %v", path, err)
-			}
-			continue
-		}
-		var d procInfoDisk
-		if err := json.Unmarshal(data, &d); err != nil {
-			log.Printf("[history] corrupt %s: %v", path, err)
-			continue
-		}
-		if d.UUID == "" {
-			continue
-		}
+	for _, s := range snapshots {
 		// Story 56.6: synthetic CLI-subagent observation nodes are not real rnix
 		// processes — exclude them from the resumable set so `rnix ps
 		// --resumable` / `rnix resume <uuid>` never attempt to spawn a virtual
 		// node (Epic 42 treats Dead as resumable, so this must be explicit).
-		if d.Synthetic {
+		if s.info.Synthetic {
 			continue
 		}
 		// Require either steps.jsonl OR checkpoint.json — both are valid resume
 		// sources. The kernel.Resume path prefers checkpoint > history, so an
 		// entry is resumable if at least one is present (Epic 42 fix).
-		_, _, stepsErr := jsonl.Stat(filepath.Join(uuidDir, "steps.jsonl"))
-		_, cpErr := os.Stat(filepath.Join(uuidDir, "checkpoint.json"))
+		_, _, stepsErr := jsonl.Stat(filepath.Join(s.dir, "steps.jsonl"))
+		_, cpErr := os.Stat(filepath.Join(s.dir, "checkpoint.json"))
 		if stepsErr != nil && cpErr != nil {
 			continue
 		}
-		infos = append(infos, procInfoFromDisk(d))
+		infos = append(infos, procInfoFromDisk(s.info))
 	}
 	// Most-recent-first ordering: prefer DeadAt, fall back to CreatedAt.
 	sort.SliceStable(infos, func(i, j int) bool {

@@ -15,7 +15,8 @@ The `/dev/web` device exposes two tools:
 | Exa      | `EXA_API_KEY`     | Paid; research-grade quality         |
 | SearXNG  | `RNIX_SEARCH_URL` | Self-hosted, e.g. `http://localhost:8888` |
 
-Set exactly one and the daemon auto-detects it on startup. Priority when several are set:
+Set exactly one, in the environment of the daemon or in the `.env` files of a project, and it is
+picked up automatically. Priority when several are set:
 `TAVILY_API_KEY > EXA_API_KEY > RNIX_SEARCH_URL`. Look for a daemon log line like
 `[web] search backend auto-detected: tavily` to confirm.
 
@@ -47,6 +48,10 @@ backends:
 The project file fully overrides the global file (no merging) so each project can pick its own
 defaults. API keys are looked up via `.env` (`.env.local`, `.env.<RNIX_ENV>`, etc.) before
 falling back to the host environment — keep keys out of the YAML itself.
+
+One daemon serves all projects, and each project gets its own backend: the YAML file and the
+`.env` files are those of the project the agent runs in. They are read at the first search from
+that project; run `rnix daemon stop` for later changes to take effect.
 
 ## Domain filters
 

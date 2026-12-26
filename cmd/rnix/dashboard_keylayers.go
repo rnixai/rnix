@@ -84,6 +84,7 @@ func registerLayer0(d *ui.Dispatcher) {
 	d.Layer0.Bindings["?"] = func(_ tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyContext, tea.Cmd) {
 		m := ctx.(dashboardModel)
 		m.helpOverlay = !m.helpOverlay
+		m.helpScroll = 0
 		return true, m, nil
 	}
 	d.Layer0.Docs["?"] = ui.KeyDoc{Key: "?", Description: "Toggle help overlay"}
@@ -479,19 +480,10 @@ func registerLayer1Default(d *ui.Dispatcher) {
 	l.Bindings["@"] = evalSubView
 	l.Bindings["#"] = evalSubView
 
-	// f — Timeline filter mode + Story 42.3 fork fallback.
-	// Layer 1 Default: Timeline takes priority (existing behavior); when not
-	// applicable, `f` falls through to forkProcessHandler so Tree pane selection
-	// on a Dead/Zombie process triggers a fork. Both `f` chains delegate to
-	// their respective handlers' fallback-false return when the conditions are
-	// not met, leaving any earlier behavior unchanged.
-	l.Bindings["f"] = func(msg tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyContext, tea.Cmd) {
-		if consumed, newCtx, cmd := timelineFilterHandler(msg, ctx); consumed {
-			return consumed, newCtx, cmd
-		}
-		return forkProcessHandler(msg, ctx)
-	}
-	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Timeline filter / fork Dead-Zombie (Tree pane)"}
+	// f — fork the selected Dead/Zombie process of the Tree pane, otherwise
+	// Timeline filter mode.
+	l.Bindings["f"] = forkOrFilterHandler
+	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Fork exited process (Tree pane) / Timeline filter"}
 
 	// p / r 统一语义（Story 43.x）：p = pause 专属（不再 toggle）；
 	// r = smart resume（覆盖 SIGPAUSE'd / Suspended / Dead / Zombie 三种"停"）。
@@ -623,6 +615,18 @@ func recordToggleHandler(_ tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyCont
 	return true, m, toggleRecordCmd(m.selectedPID, m.selectedUUID, recordID)
 }
 
+// forkOrFilterHandler handles `f`. The Timeline is the default right pane, so
+// asking it first would leave no way to fork; the fork only applies while the
+// Tree pane is active and an exited process is selected.
+func forkOrFilterHandler(msg tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyContext, tea.Cmd) {
+	if !ctx.(dashboardModel).timeline.StepFilterMode {
+		if consumed, newCtx, cmd := forkProcessHandler(msg, ctx); consumed {
+			return consumed, newCtx, cmd
+		}
+	}
+	return timelineFilterHandler(msg, ctx)
+}
+
 // forkProcessHandler — Story 42.3.
 // Tree pane 选中 Dead/Zombie 进程时按 `f` 触发 fork（fork=true → 新 UUID +
 // origin tracking）。AC#5 明确"Tree pane 选中"：从 Detail/Heatmap/History 等
@@ -634,7 +638,8 @@ func forkProcessHandler(_ tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyConte
 	if m.activePane != paneTree {
 		return false, m, nil
 	}
-	if m.selectedPID == 0 || m.selectedUUID == "" || !m.connected {
+	// Reaped processes have PID 0, the UUID is enough to fork them.
+	if m.selectedUUID == "" || !m.connected {
 		return false, m, nil
 	}
 	proc := findSelectedProcess(&m)
@@ -696,16 +701,9 @@ func registerLayer1Expanded(d *ui.Dispatcher) {
 	l.Bindings["shift+R"] = recordToggleHandler
 	l.Docs["R"] = ui.KeyDoc{Key: "R", Description: "Toggle strace recording"}
 
-	// M2: viewExpanded + paneTree + f 仍能进入 Timeline filter mode（rightPane 命中）。
-	// Story 42.3: same f chain as Layer 1 Default — timeline filter wins when
-	// Timeline pane is the alternate, otherwise fork takes over for Tree pane.
-	l.Bindings["f"] = func(msg tea.KeyPressMsg, ctx ui.KeyContext) (bool, ui.KeyContext, tea.Cmd) {
-		if consumed, newCtx, cmd := timelineFilterHandler(msg, ctx); consumed {
-			return consumed, newCtx, cmd
-		}
-		return forkProcessHandler(msg, ctx)
-	}
-	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Timeline filter / fork Dead-Zombie (Tree pane)"}
+	// Same as in the default view.
+	l.Bindings["f"] = forkOrFilterHandler
+	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Fork exited process (Tree pane) / Timeline filter"}
 
 	d.Layer1[ui.ViewID(viewExpanded)] = l
 }
@@ -820,13 +818,13 @@ func registerLayer2Security(d *ui.Dispatcher) {
 func registerLayer2Trace(d *ui.Dispatcher) {
 	// Story 38-5 PR8 Step 2: KeyLayer 注册体迁出至 internal/dashboard/trace.KeyLayer。
 	// dashboardModel 通过 `TraceState() trace.TraceState` getter 满足 StateProvider。
-	// 行为零变化：3 个 Docs 键 (enter/c/f) + ActiveModesFn{view: overview|spans}。
+	// Docs 键 enter + ActiveModesFn{view: overview|spans}。
 	d.Layer2[ui.PaneID(paneTrace)] = trace.KeyLayer(paneFallback)
 }
 
 func registerLayer2Eval(d *ui.Dispatcher) {
 	// Story 38-5 PR9 Step 2: KeyLayer 注册体迁出至 internal/dashboard/eval.KeyLayer。
 	// dashboardModel 通过 `EvalState() eval.EvalState` getter 满足 StateProvider。
-	// 行为零变化：2 个 Docs 键 (1/2/3, o) + ActiveModesFn{view: reputation|topology|synergy}。
+	// Docs 键 !/@/# 与 h/l + ActiveModesFn{view: reputation|topology|synergy}。
 	d.Layer2[ui.PaneID(paneEval)] = eval.KeyLayer(paneFallback)
 }

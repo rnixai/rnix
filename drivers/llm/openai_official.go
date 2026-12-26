@@ -18,6 +18,8 @@ import (
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
+
+	"github.com/rnixai/rnix/internal/jsonnum"
 )
 
 var (
@@ -160,7 +162,7 @@ func newOpenAISDKClient(userOpts []option.RequestOption, baseURL string) openai.
 	// 是 type alias 到同款 func 签名（drivers/llm/raw_capture.go 共享函数），
 	// 在 SDK 默认 HTTP client 之上做 tee；不覆盖 WithOpenAIHTTPClient 测试
 	// 注入（middleware 与 client 注入正交）。
-	sdkOpts = append(sdkOpts, option.WithMiddleware(captureMiddlewareFunc))
+	sdkOpts = append(sdkOpts, option.WithMiddleware(captureMiddlewareFunc), option.WithMiddleware(idleActivityMiddleware))
 	// Story 79.4: both middlewares are prepended so they sit OUTSIDE the
 	// raw-capture middleware (first registered = outermost) — raw.jsonl keeps
 	// the provider's original bytes and headers.
@@ -429,8 +431,8 @@ func convertSDKToolCalls(sdkCalls []openai.ChatCompletionMessageToolCallUnion) [
 			Name: tc.Function.Name,
 		}
 		if tc.Function.Arguments != "" {
-			var input map[string]any
-			if err := json.Unmarshal([]byte(tc.Function.Arguments), &input); err != nil {
+			input, err := jsonnum.Object([]byte(tc.Function.Arguments))
+			if err != nil {
 				result[i].ParseError = fmt.Sprintf("invalid arguments JSON: %v; raw: %.200s", err, tc.Function.Arguments)
 			} else {
 				result[i].Input = input
@@ -461,7 +463,7 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 		}
 	}
 
-	stream := d.client.Chat.Completions.NewStreaming(ctx, params)
+	stream := d.client.Chat.Completions.NewStreaming(ctx, params).WithEventsMode()
 
 	ch := make(chan StreamEvent, streamChanBuffer)
 
@@ -476,6 +478,10 @@ func (d *OpenAIDriver) streamInternal(ctx context.Context, req LLMRequest, tools
 		for stream.Next() {
 			idle.Reset()
 			chunk := stream.Current()
+			if err := openaiInBandError(chunk.RawJSON()); err != nil {
+				sendFinal(parent, ch, StreamEvent{Type: "error", Err: d.classifyError(err)})
+				return
+			}
 			// Some compatible endpoints give every chunk its own id. The
 			// accumulator rejects those, which would lose tool calls.
 			if streamID == "" {
@@ -685,6 +691,10 @@ func classifyOpenAISDKError(name string, err error) error {
 		switch statusCode {
 		case 401:
 			return NewLLMError(name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 403:
+			return NewLLMError(name, 403, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 413:
+			return NewLLMError(name, 413, fmt.Errorf("%s: %w", msg, ErrContextLength))
 		case 429:
 			// Story 73.1 / AC4: body-evidence split (no structured error.type
 			// reachable through the SDK's reflected error shape).
@@ -703,10 +713,7 @@ func classifyOpenAISDKError(name string, err error) error {
 		case 400:
 			// Story 79.4 AC3: structured code first (OpenAI), then the
 			// message text for compatible endpoints that only say it in prose.
-			lower := strings.ToLower(msg)
-			if errCode == "context_length_exceeded" ||
-				strings.Contains(lower, "context_length") ||
-				strings.Contains(lower, "maximum context length") {
+			if errCode == "context_length_exceeded" || isContextLengthMessage(msg) {
 				return NewLLMError(name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 			}
 		}
@@ -714,6 +721,25 @@ func classifyOpenAISDKError(name string, err error) error {
 	}
 
 	return fmt.Errorf("openai [%s]: %w", name, err)
+}
+
+// openaiInBandError returns the error object of a stream event, or nil. The
+// streams run in events mode because the SDK's own check also fires on
+// "error": null, which some endpoints put in every chunk.
+func openaiInBandError(raw string) error {
+	if !strings.Contains(raw, `"error"`) {
+		return nil
+	}
+	var top struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal([]byte(raw), &top) != nil || len(top.Error) == 0 || string(top.Error) == "null" {
+		return nil
+	}
+	return &ssestream.StreamError{
+		Message: "received error while streaming: " + string(top.Error),
+		Event:   ssestream.Event{Data: []byte(raw)},
+	}
 }
 
 // classifyOpenAIStreamError maps an error object sent inside an HTTP 200 stream
@@ -744,6 +770,10 @@ func classifyOpenAIStreamError(name string, se *ssestream.StreamError) error {
 	switch code {
 	case "401":
 		return NewLLMError(name, 401, fmt.Errorf("%s: %w", detail, ErrAuth))
+	case "403":
+		return NewLLMError(name, 403, fmt.Errorf("%s: %w", detail, ErrAuth))
+	case "413":
+		return NewLLMError(name, 413, fmt.Errorf("%s: %w", detail, ErrContextLength))
 	case "402":
 		return NewLLMError(name, 402, NewRateLimitError(KindQuota, detail))
 	case "429":

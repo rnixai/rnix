@@ -47,7 +47,7 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 			return []ui.Mode{{Name: "view", Value: view}}
 		},
 	}
-	l.Docs["1/2/3"] = ui.KeyDoc{Key: "1/2/3", Description: "Switch sub-view"}
-	l.Docs["o"] = ui.KeyDoc{Key: "o", Description: "Sort by score"}
+	l.Docs["!/@/#"] = ui.KeyDoc{Key: "!/@/#", Description: "Reputation / Topology / Synergy"}
+	l.Docs["h/l"] = ui.KeyDoc{Key: "h/l", Description: "Prev / next sub-view"}
 	return l
 }

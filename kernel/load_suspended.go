@@ -177,6 +177,7 @@ func (k *KernelImpl) LoadSuspendedFromDisk() (int, error) {
 
 		k.procTable.Store(proc.PID, proc)
 		k.msgQueues.Store(proc.PID, newMessageQueue())
+		k.immuneDaemon.OnProcessResume(0, proc.PID, proc.AgentTemplate, projectIDFor(proc.ProjectConfig, "global"))
 
 		// Attach event/step writers BEFORE the Resurrect emit so the
 		// Resurrect + downstream Mount events land in events.jsonl rather

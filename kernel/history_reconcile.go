@@ -115,6 +115,10 @@ func (k *KernelImpl) reconcileStaleHistoryEntry(baseDir string, info vfs.ProcInf
 	if info.ExitReason == "" {
 		info.ExitReason = exitReasonInterrupted
 	}
+	// Without a code the process would be listed as having exited with 0.
+	if !info.ExitCodeSet {
+		info.ExitCode, info.ExitCodeSet = 1, true
+	}
 
 	// 防御清理：Dead × SuspendReason 非空 = Story 44.5 修过的 EchoMatrix 矛盾；
 	// IsPaused / PausedAt 一并清零（裁决 4 + review P2——留 PausedAt 会产出

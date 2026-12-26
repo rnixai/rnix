@@ -141,7 +141,10 @@ func (m *MountManager) Mount(path string, config MCPConfig) error {
 // registry removal; transport.Close (which may block up to 5s on the 48.2
 // graceful SIGTERM→SIGKILL window) runs AFTER the lock is released, so one
 // path's Close never blocks another path's Mount/Unmount/Acquire.
-func (m *MountManager) Unmount(path string) error {
+func (m *MountManager) Unmount(path string) error { return m.unmount(path, false) }
+
+// unmount releases one reference, or all of them.
+func (m *MountManager) unmount(path string, all bool) error {
 	mount, ok := m.mounts.Load(path)
 	if !ok {
 		return fmt.Errorf("not mounted: %s", path)
@@ -167,6 +170,9 @@ func (m *MountManager) Unmount(path string) error {
 	}
 
 	mount.refCount--
+	if all {
+		mount.refCount = 0
+	}
 	if mount.refCount > 0 {
 		// Other owners still hold the mount; only this owner has released.
 		mount.unlock()
@@ -271,7 +277,8 @@ func (m *MountManager) ListMounts() []MCPMount {
 	return result
 }
 
-// UnmountAll unmounts all MCP servers. Called during daemon shutdown.
+// UnmountAll closes all MCP servers, however many owners they still have. Called
+// during daemon shutdown.
 func (m *MountManager) UnmountAll() error {
 	var paths []string
 	m.mounts.Range(func(path string, _ *MCPMount) bool {
@@ -281,7 +288,7 @@ func (m *MountManager) UnmountAll() error {
 
 	var firstErr error
 	for _, path := range paths {
-		if err := m.Unmount(path); err != nil && firstErr == nil {
+		if err := m.unmount(path, true); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

@@ -432,7 +432,9 @@ func (k *KernelImpl) resumeOneForSubtreeMode(proc *Process, quotaWake bool) erro
 		k.finishProcess(proc, ExitStatus{Code: 1, Reason: "resume_failed"})
 		return fmt.Errorf("reopen llm device %q: %w", proc.PrimaryDevice, openErr)
 	}
+	proc.mu.Lock()
 	proc.FDTable[llmFD] = nil
+	proc.mu.Unlock()
 	k.setupDriverStreamHandler(proc, llmFD)
 
 	// Use ResumedFromStep if set by suspendOneForSubtree (in-memory pause), or

@@ -117,9 +117,9 @@ func TestCLISubagent_FinalizeByToolResult_SuccessReportWithFailWord(t *testing.T
 	}
 
 	// proc-info.json 落盘 round-trip。
-	hist, err := LoadProcHistory(baseDir, 100)
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("LoadProcHistory: %v", err)
+		t.Fatalf("loadProcHistory: %v", err)
 	}
 	loaded := hist.FindByUUID(c.uuid)
 	if loaded == nil {
@@ -169,9 +169,9 @@ func TestCLISubagent_FinalizeByToolResult_IsErrorTrue(t *testing.T) {
 		t.Error("is_error=true 的子代理应判定为失败")
 	}
 
-	hist, err := LoadProcHistory(baseDir, 100)
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("LoadProcHistory: %v", err)
+		t.Fatalf("loadProcHistory: %v", err)
 	}
 	loaded := hist.FindByUUID(c.uuid)
 	if loaded == nil {

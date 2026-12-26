@@ -174,6 +174,18 @@ func (k *KernelImpl) reapProcess(proc *Process) {
 				log.Printf("[reaper] proc-info.json write error pid=%d: %v", proc.PID, err)
 			}
 		}
+
+		// 12.5 Make the finished run searchable. steps.jsonl can be hundreds of
+		// megabytes, so it is read in the background; Shutdown waits for it.
+		if k.recallIndex != nil {
+			if stepsDir := k.resolveStepsDir(proc); stepsDir != "" {
+				k.reaperWg.Go(func() {
+					if err := k.recallIndex.IndexProcess(proc.UUID, stepsDir); err != nil {
+						log.Printf("[reaper] recall index update failed uuid=%s: %v", proc.UUID, err)
+					}
+				})
+			}
+		}
 	})
 
 	// 13. Writeback async knowledge extraction (Story 35.3, Architecture Decision 36)
@@ -612,37 +624,23 @@ func (k *KernelImpl) Shutdown() {
 	// on a child (ActionSpawn's WaitChildInReason) left the parent
 	// zombie+exit_code=1 — the dashboard's red ✗ marker — even though the
 	// user only paused the child. EchoMatrix 2026-05-26 reproduction.
+	//
+	// All processes are told to stop first and then waited for together, so that
+	// one slow process delays the shutdown once and not once per process.
 	k.stopSupervisors()
-	k.procTable.Range(func(_ types.PID, proc *Process) bool {
-		preState := proc.GetState()
-		if preState == types.StateRunning {
+	procs := k.ListProcesses()
+	wasRunning := make([]bool, len(procs))
+	for i, proc := range procs {
+		if wasRunning[i] = proc.GetState() == types.StateRunning; wasRunning[i] {
 			proc.suspendRequested.Store(true)
 		}
 		proc.Cancel()
-		wgDone := make(chan struct{})
-		go func() { proc.wg.Wait(); close(wgDone) }()
-		select {
-		case <-wgDone:
-		case <-time.After(15 * time.Second):
-			log.Printf("[shutdown] pid=%d wg.Wait timed out after 15s — skipping suspend", proc.PID)
-			return true
-		}
-		if preState == types.StateRunning && proc.GetState() == types.StateRunning {
-			if err := proc.Suspend(); err != nil {
-				log.Printf("[shutdown] suspend pid=%d failed: %v", proc.PID, err)
-			} else {
-				proc.mu.Lock()
-				proc.SuspendReason = "daemon_shutdown"
-				proc.Exit = &ExitStatus{Code: ExitSuspended, Reason: "suspended: daemon_shutdown"}
-				proc.pausedAt = time.Now()
-				proc.mu.Unlock()
-				// Without this a restart loses the prompt and every step since
-				// the last periodic checkpoint.
-				k.persistSuspendState(proc, "shutdown")
-			}
-		}
-		return true
-	})
+	}
+	var stopping sync.WaitGroup
+	for i, proc := range procs {
+		stopping.Go(func() { k.finishShutdown(proc, wasRunning[i]) })
+	}
+	stopping.Wait()
 
 	// Persist all remaining processes that weren't reaped before shutdown.
 	// This catches Running/Created processes that were cancelled above but whose
@@ -662,6 +660,38 @@ func (k *KernelImpl) Shutdown() {
 		}
 		return true
 	})
+}
+
+// shutdownWait is how long Shutdown waits for processes to stop. CLI drivers
+// give their program 20 seconds to exit before they kill it.
+const shutdownWait = 25 * time.Second
+
+// finishShutdown waits until the canceled proc has stopped and, if it was
+// running, leaves it suspended for the next daemon to resume.
+func (k *KernelImpl) finishShutdown(proc *Process, wasRunning bool) {
+	wgDone := make(chan struct{})
+	go func() { proc.wg.Wait(); close(wgDone) }()
+	select {
+	case <-wgDone:
+	case <-time.After(shutdownWait):
+		log.Printf("[shutdown] pid=%d did not stop within %s — skipping suspend", proc.PID, shutdownWait)
+		return
+	}
+	if !wasRunning || proc.GetState() != types.StateRunning {
+		return
+	}
+	if err := proc.Suspend(); err != nil {
+		log.Printf("[shutdown] suspend pid=%d failed: %v", proc.PID, err)
+		return
+	}
+	proc.mu.Lock()
+	proc.SuspendReason = "daemon_shutdown"
+	proc.Exit = &ExitStatus{Code: ExitSuspended, Reason: "suspended: daemon_shutdown"}
+	proc.pausedAt = time.Now()
+	proc.mu.Unlock()
+	// Without this a restart loses the prompt and every step since the last
+	// periodic checkpoint.
+	k.persistSuspendState(proc, "shutdown")
 }
 
 // stopSupervisors ends all supervisor trees. They are not suspended like other
@@ -684,8 +714,8 @@ func (k *KernelImpl) stopSupervisors() {
 			proc.Cancel()
 			select {
 			case <-proc.TerminatedCh():
-			case <-time.After(15 * time.Second):
-				log.Printf("[shutdown] supervisor pid=%d did not stop within 15s", proc.PID)
+			case <-time.After(shutdownWait):
+				log.Printf("[shutdown] supervisor pid=%d did not stop within %s", proc.PID, shutdownWait)
 			}
 		})
 	}

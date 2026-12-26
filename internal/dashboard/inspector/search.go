@@ -13,7 +13,7 @@ package inspector
 
 import (
 	"regexp"
-	"slices"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -31,16 +31,10 @@ func IsBackScrollKey(key string) bool {
 	return false
 }
 
-// FindInspectorMatchesByPos 在 content 中查找 query 全部子串匹配（大小写不敏感），
-// 返回每条匹配的精确位置（line / byte 范围）。Story 38-3 AC#8 词级搜索。
-//
-// 行为：
-//   - 空 query → 返回 nil（不报错）
-//   - 用 (?i) 大小写不敏感正则匹配，QuoteMeta 转义元字符；正则编译失败 → 返回 nil
-//   - 按行扫描，每行内 FindAllStringIndex 报告所有匹配；ByteStart/End 是 content 全局偏移
-//   - LineIdx 从 0 开始递增（按 '\n' 分行）
-//
-// 性能：O(n) 单次扫描；不分配额外缓冲区（regexp 内部由 stdlib 处理）。
+// FindInspectorMatchesByPos locates every case-insensitive occurrence of query.
+// It matches the text as it is displayed: color sequences are ignored, also in
+// the middle of a match. The positions refer to content itself, so a range can
+// contain such sequences. An empty query matches nothing.
 func FindInspectorMatchesByPos(content, query string) []SearchMatchPos {
 	if query == "" {
 		return nil
@@ -50,53 +44,79 @@ func FindInspectorMatchesByPos(content, query string) []SearchMatchPos {
 		return nil
 	}
 	var out []SearchMatchPos
-	lineStart := 0
-	lineIdx := 0
-	for i := 0; i <= len(content); i++ {
-		if i == len(content) || (i < len(content) && content[i] == '\n') {
-			line := content[lineStart:i]
-			for _, m := range re.FindAllStringIndex(line, -1) {
-				out = append(out, SearchMatchPos{
-					LineIdx:   lineIdx,
-					ByteStart: lineStart + m[0],
-					ByteEnd:   lineStart + m[1],
-				})
+	lineStart, lineIdx := 0, 0
+	for line := range strings.SplitSeq(content, "\n") {
+		plain, offsets := plainText(line)
+		at := func(i int) int { // offset in content of byte i of plain
+			if offsets != nil {
+				i = offsets[i]
 			}
-			lineStart = i + 1
-			lineIdx++
+			return lineStart + i
 		}
+		for _, m := range re.FindAllStringIndex(plain, -1) {
+			out = append(out, SearchMatchPos{
+				LineIdx:   lineIdx,
+				ByteStart: at(m[0]),
+				ByteEnd:   at(m[1]-1) + 1,
+			})
+		}
+		lineStart += len(line) + 1
+		lineIdx++
 	}
 	return out
 }
 
-// ApplyWordLevelHighlight 把 positions 列表中的每条 hit 包成对应的 reverse-video
-// 样式：与 searchMatches[matchIdx] 同行 → curStyle；其他 → otherStyle。Story 38-3 AC#8。
+// plainText returns line without escape sequences, and for each of its bytes the
+// offset in line (nil when nothing was removed).
+func plainText(line string) (string, []int) {
+	if strings.IndexByte(line, 0x1b) < 0 {
+		return line, nil
+	}
+	var b strings.Builder
+	var offsets []int
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b {
+			i += escapeLen(line[i:])
+			continue
+		}
+		b.WriteByte(line[i])
+		offsets = append(offsets, i)
+		i++
+	}
+	return b.String(), offsets
+}
+
+// ApplyWordLevelHighlight renders the matches at positions (in ascending order)
+// with curStyle for the current match and otherStyle for the rest. The color of
+// the text around a match is restored after it.
 //
-// 实现要点：
-//   - 倒序处理（i := len(positions)-1; i >= 0; i--），让早插入的样式不影响后续偏移
-//   - 边界 case：ByteStart < 0 / ByteEnd > len(content) / ByteStart >= ByteEnd → 跳过
-//   - 输入 positions 必须按 ascending byteStart 排序（FindInspectorMatchesByPos 已保证）
-//
-// matchIdx 越界（< 0 或 ≥ len(searchMatches)） → currentLine = -1 → 全部用 otherStyle。
+// searchMatches holds the line of each match and matchIdx the current one. If
+// there is not one entry per position, every match on that line is current.
 func ApplyWordLevelHighlight(content string, positions []SearchMatchPos, searchMatches []int, matchIdx int, curStyle, otherStyle lipgloss.Style) string {
 	currentLine := -1
 	if matchIdx >= 0 && matchIdx < len(searchMatches) {
 		currentLine = searchMatches[matchIdx]
 	}
-	out := []byte(content)
-	for i := range slices.Backward(positions) {
-		p := positions[i]
-		if p.ByteStart < 0 || p.ByteEnd > len(out) || p.ByteStart >= p.ByteEnd {
+	perMatch := len(searchMatches) == len(positions)
+
+	var b strings.Builder
+	done := 0
+	color := ""
+	for i, p := range positions {
+		if p.ByteStart < done || p.ByteEnd > len(content) || p.ByteStart >= p.ByteEnd {
 			continue
 		}
-		matched := string(out[p.ByteStart:p.ByteEnd])
-		var styled string
-		if p.LineIdx == currentLine {
-			styled = curStyle.Render(matched)
-		} else {
-			styled = otherStyle.Render(matched)
+		before, matched := content[done:p.ByteStart], content[p.ByteStart:p.ByteEnd]
+		style := otherStyle
+		if (perMatch && i == matchIdx) || (!perMatch && p.LineIdx == currentLine) {
+			style = curStyle
 		}
-		out = append(out[:p.ByteStart], append([]byte(styled), out[p.ByteEnd:]...)...)
+		color = openSGR(matched, openSGR(before, color))
+		b.WriteString(before)
+		b.WriteString(style.Render(StripANSI(matched)))
+		b.WriteString(color)
+		done = p.ByteEnd
 	}
-	return string(out)
+	b.WriteString(content[done:])
+	return b.String()
 }

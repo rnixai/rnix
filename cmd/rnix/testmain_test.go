@@ -1,15 +1,19 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
 // builtBinDir holds the rnix binary built by the lifecycle tests, if any.
 var builtBinDir string
 
-// TestMain isolates the daemon socket for the entire cmd/rnix test binary.
+// TestMain isolates the daemon socket and the user's configuration and data for the
+// entire cmd/rnix test binary.
 //
 // Pointing XDG_RUNTIME_DIR at an empty temp directory makes ipc.SocketPath()
 // resolve to a non-existent socket, so any test that dials the daemon without
@@ -42,7 +46,20 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "testmain: MkdirTemp failed; aborting to avoid running against a live daemon:", err)
 		os.Exit(1)
 	}
+	// Some tests build the binary: keep Go's caches where they are.
+	if env, err := exec.Command("go", "env", "-json", "GOCACHE", "GOMODCACHE", "GOPATH").Output(); err == nil {
+		var dirs map[string]string
+		if json.Unmarshal(env, &dirs) == nil {
+			for name, value := range dirs {
+				os.Setenv(name, value)
+			}
+		}
+	}
 	os.Setenv("XDG_RUNTIME_DIR", dir)
+	// Commands read and write the user's configuration and data.
+	os.Setenv("HOME", dir)
+	os.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	os.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 	code := m.Run()
 	os.RemoveAll(dir)
 	if builtBinDir != "" {

@@ -1,8 +1,6 @@
 package kernel
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -122,70 +119,56 @@ func (rw *RawWriter) Path() string {
 	return rw.path
 }
 
-// ReadAllRaw scans a raw.jsonl file and returns all records in order. Lines
-// that fail to unmarshal are skipped (best-effort, mirroring ReadAllEvents).
-// A missing file returns ([]vfs.RawCapture(nil), nil) so callers can treat
-// "never captured" and "capture disabled" alike.
-//
-// Thin wrapper over ReadAllRawWithErrors (Story 56.4 AC#8) — existing callers
-// keep the 2-value signature; the parse-error count is discarded here.
-func ReadAllRaw(path string) ([]vfs.RawCapture, error) {
-	records, _, err := ReadAllRawWithErrors(path)
-	return records, err
-}
-
 // ReadAllRawWithErrors scans a raw.jsonl file and returns all records in order
 // plus a count of lines that failed to unmarshal (Story 56.4 AC#8 /消化
 // deferred #17). The malformed count makes "silently skipped" lines observable
 // to the三路 query consumers instead of being swallowed. A missing file returns
 // (nil, 0, nil).
 func ReadAllRawWithErrors(path string) ([]vfs.RawCapture, int, error) {
+	var records []vfs.RawCapture
+	parseErrors, err := ScanRaw(path, func(rec vfs.RawCapture) error {
+		records = append(records, rec)
+		return nil
+	})
+	return records, parseErrors, err
+}
+
+// ScanRaw calls fn for each record of a raw.jsonl file, without loading the whole
+// file: it can be many times larger than the memory it is worth. It stops at the
+// first error of fn and returns it. Lines that fail to unmarshal are skipped and
+// counted. A missing file has no records.
+func ScanRaw(path string, fn func(vfs.RawCapture) error) (parseErrors int, err error) {
+	return scanRawLines(path, func(line []byte) error {
+		var rec vfs.RawCapture
+		if json.Unmarshal(line, &rec) != nil {
+			return errMalformedLine
+		}
+		return fn(rec)
+	})
+}
+
+var errMalformedLine = errors.New("malformed line")
+
+// scanRawLines calls fn for each line and counts those it rejects with
+// errMalformedLine. The slice is only valid during the call.
+func scanRawLines(path string, fn func(line []byte) error) (parseErrors int, err error) {
 	f, err := jsonl.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, nil
+			return 0, nil
 		}
-		return nil, 0, err
+		return 0, err
 	}
 	defer f.Close()
-
-	var records []vfs.RawCapture
-	parseErrors := 0
-	scanner := bufio.NewScanner(f)
-	// raw bodies can be large; bump the per-line limit to 4MB (the configured
-	// MaxOutputBytes default).
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		// Skip blank lines without counting them as parse errors — a trailing
-		// newline produces an empty final token under bufio.Scanner.
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var rec vfs.RawCapture
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// Story 56.4 AC#8: count malformed lines so the三路 consumers can
-			// surface "N lines skipped (malformed)" instead of silent loss.
+	err = jsonl.Scan(f, path, func(line []byte) error {
+		err := fn(line)
+		if errors.Is(err, errMalformedLine) {
 			parseErrors++
-			continue
+			return nil
 		}
-		records = append(records, rec)
-	}
-	if err := scanner.Err(); err != nil {
-		return records, parseErrors, err
-	}
-	return records, parseErrors, nil
-}
-
-// ReadRawForStep returns the RawCapture record whose Step matches the given
-// step number, or nil if no such record exists.
-//
-// Thin wrapper over ReadRawForStepWithErrors (Story 56.4 review patch) —
-// existing callers keep the 2-value signature; the parse-error count is
-// discarded here.
-func ReadRawForStep(path string, step int) (*vfs.RawCapture, error) {
-	rec, _, err := ReadRawForStepWithErrors(path, step)
-	return rec, err
+		return err
+	})
+	return parseErrors, err
 }
 
 // ReadRawForStepWithErrors returns the RawCapture record whose Step matches the
@@ -200,18 +183,38 @@ func ReadRawForStep(path string, step int) (*vfs.RawCapture, error) {
 // fallback call in the same reason-loop iteration. The fallback record is
 // appended later and represents the step's terminal outcome, so the single-step
 // query returns it. Files with one record per step (all pre-56.7 data) behave
-// identically to the previous first-match scan.
+// identically to the previous first-match scan. The step's own call wins over a
+// compaction recorded under the same step.
 func ReadRawForStepWithErrors(path string, step int) (*vfs.RawCapture, int, error) {
-	all, parseErrors, err := ReadAllRawWithErrors(path)
-	if err != nil {
+	var last, side []byte
+	parseErrors, err := scanRawLines(path, func(line []byte) error {
+		var head struct {
+			Step    int    `json:"step"`
+			Purpose string `json:"purpose"`
+		}
+		if json.Unmarshal(line, &head) != nil {
+			return errMalformedLine
+		}
+		switch {
+		case head.Step != step:
+		case head.Purpose == "":
+			last = append(last[:0], line...)
+		default:
+			side = append(side[:0], line...)
+		}
+		return nil
+	})
+	if last == nil {
+		last = side
+	}
+	if err != nil || last == nil {
 		return nil, parseErrors, err
 	}
-	for i := range slices.Backward(all) {
-		if all[i].Step == step {
-			return &all[i], parseErrors, nil
-		}
+	var rec vfs.RawCapture
+	if err := json.Unmarshal(last, &rec); err != nil {
+		return nil, parseErrors, err
 	}
-	return nil, parseErrors, nil
+	return &rec, parseErrors, nil
 }
 
 // captureRawLLMCall is the kernel reasonStep hook (Story 56.1 AC#6/#7). It
@@ -240,6 +243,14 @@ func ReadRawForStepWithErrors(path string, step int) (*vfs.RawCapture, int, erro
 // All failures are logged but never propagated upward; the reasonStep loop
 // is the source of truth for liveness, raw observability is best-effort.
 func (k *KernelImpl) captureRawLLMCall(proc *Process, fd types.FD, step int, callErr error) {
+	k.captureRawCall(proc, fd, step, "", callErr)
+}
+
+// rawPurposeCompact marks the request that asks for a summary of the history.
+const rawPurposeCompact = "compact"
+
+// captureRawCall is captureRawLLMCall for a request with a purpose of its own.
+func (k *KernelImpl) captureRawCall(proc *Process, fd types.FD, step int, purpose string, callErr error) {
 	cfg := k.RawCaptureCfg()
 	if !cfg.Enabled {
 		return
@@ -274,6 +285,7 @@ func (k *KernelImpl) captureRawLLMCall(proc *Process, fd types.FD, step int, cal
 	if rec.Step == 0 {
 		rec.Step = step
 	}
+	rec.Purpose = purpose
 	// Story 56.7 裁决 3: failure markers go on the deep-copied rec only (P4
 	// deep-copy discipline — never mutate the driver's cached capture).
 	// Successful records leave both fields empty so omitempty keeps the JSON

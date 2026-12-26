@@ -58,6 +58,14 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 		}
 	}
 
+	if len(req.Skills) > 0 {
+		agentInfo, err = withSkills(agentInfo, req.Skills, s.skillSearchDirs(req.ProjectDir))
+		if err != nil {
+			writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "NOT_FOUND", Message: err.Error()}})
+			return
+		}
+	}
+
 	eventCh := make(chan StreamEvent, 64)
 
 	var parentPID types.PID
@@ -183,12 +191,97 @@ func (s *Server) handleSpawn(conn net.Conn, rawPayload json.RawMessage) {
 	streamProcessEvents(conn, eventCh, completion, s.done)
 }
 
+// withSkills returns a copy of the agent with further skills. The caller asked
+// for exactly these, so nothing is picked automatically on top. They add
+// instructions only: a skill must neither lift nor tighten the limits of the agent.
+func withSkills(agent *agents.AgentInfo, names, dirs []string) (*agents.AgentInfo, error) {
+	var out agents.AgentInfo
+	if agent != nil {
+		out = *agent
+	}
+	out.Skills = slices.Clone(out.Skills)
+	out.Manifest.Skills = slices.Clone(out.Manifest.Skills)
+	loader := skills.NewSkillLoader(dirs)
+	for _, name := range names {
+		if slices.ContainsFunc(out.Skills, func(s *skills.SkillInfo) bool { return s.Manifest.Name == name }) {
+			continue
+		}
+		info, err := loader.LoadFull(name)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: %w", name, err)
+		}
+		skill := *info
+		skill.Manifest.AllowedToolsRaw = ""
+		out.Skills = append(out.Skills, &skill)
+		out.Manifest.Skills = append(out.Manifest.Skills, name)
+	}
+	return &out, nil
+}
+
 func isSpawnParentNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
 	var scErr *kernel.SyscallError
 	return errors.As(err, &scErr) && scErr.Syscall == "Spawn" && scErr.Code == types.ErrNotFound
+}
+
+// MergeProjectProviders returns the providers a project works with: its own
+// providers.yaml on top of the global one, given as raw YAML.
+func MergeProjectProviders(globalRaw []byte, projectPath string) (*llm.ProvidersConfig, error) {
+	projectRaw, err := os.ReadFile(projectPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading project providers %s: %w", projectPath, err)
+	}
+	if len(globalRaw) == 0 || len(projectRaw) == 0 {
+		cfg, err := llm.LoadProvidersConfig(projectPath)
+		if err != nil {
+			return nil, fmt.Errorf("project providers config %s: %w", projectPath, err)
+		}
+		return cfg, nil
+	}
+
+	var globalMap, projectMap map[string]any
+	if err := yaml.Unmarshal(globalRaw, &globalMap); err != nil {
+		return nil, fmt.Errorf("parsing global providers YAML: %w", err)
+	}
+	if err := yaml.Unmarshal(projectRaw, &projectMap); err != nil {
+		return nil, fmt.Errorf("parsing project providers YAML: %w", err)
+	}
+	merged := config.DeepMergeYAML(globalMap, projectMap)
+	if baseSlice, ok := globalMap["providers"].([]any); ok {
+		if overSlice, ok := projectMap["providers"].([]any); ok {
+			merged["providers"] = config.MergeNamedSlice(baseSlice, overSlice, "name")
+		}
+	}
+	mergedBytes, err := yaml.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling merged providers: %w", err)
+	}
+	cfg, err := llm.ParseProvidersConfig(mergedBytes)
+	if err != nil {
+		return nil, fmt.Errorf("validating merged providers config: %w", err)
+	}
+	return cfg, nil
+}
+
+// skillSearchDirs returns where skills are looked up for a project ("" = none),
+// via the same agentskills.io scope resolver the CLI uses, so spawn-time skill
+// visibility matches `rnix skill list`. This adds project + user .agents/skills
+// (the cross-tool shared namespace). Default opts: no ancestor traversal
+// (projectDir is already the resolved root, matching CLI behavior).
+func (s *Server) skillSearchDirs(projectDir string) []string {
+	var dirs []string
+	for _, sp := range config.ResolveSkillScopes(projectDir) {
+		dirs = append(dirs, sp.Path)
+	}
+	// gc.SkillsDir equals the user-native scope path in production (both are
+	// GlobalDir()/skills) and is deduped here; tests / custom configs may point it
+	// elsewhere, so keep it searchable as the lowest-priority fallback.
+	if gc := s.globalConfig; gc != nil && gc.SkillsDir != "" && !slices.Contains(dirs, gc.SkillsDir) {
+		dirs = append(dirs, gc.SkillsDir)
+	}
+	return dirs
 }
 
 // resolveProjectContext builds a ProjectConfig and project-aware agent loader for a spawn request.
@@ -229,24 +322,7 @@ func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.Proj
 	projectAgentsDir := filepath.Join(projectDir, ".rnix", "agents")
 	agentDirs := []string{projectAgentsDir, gc.AgentsDir}
 
-	// Skill search dirs via the same agentskills.io scope resolver the CLI uses
-	// (config.ResolveSkillScopes), so spawn-time skill visibility matches
-	// `rnix skill list`. This adds project + user `.agents/skills` (the cross-tool
-	// shared namespace) on top of the old [.rnix/skills, global] pair — closing the
-	// epic-47 runtime gap (see investigations/skill-allowed-tools-...md §Backlog #6).
-	// Default opts: no ancestor traversal (projectDir is already the resolved root,
-	// matching CLI behavior).
-	scopePaths := config.ResolveSkillScopes(projectDir)
-	skillDirs := make([]string, 0, len(scopePaths)+1)
-	for _, sp := range scopePaths {
-		skillDirs = append(skillDirs, sp.Path)
-	}
-	// gc.SkillsDir equals the user-native scope path in production (both are
-	// GlobalDir()/skills) and is deduped here; tests / custom configs may point it
-	// elsewhere, so keep it searchable as the lowest-priority fallback.
-	if gc.SkillsDir != "" && !slices.Contains(skillDirs, gc.SkillsDir) {
-		skillDirs = append(skillDirs, gc.SkillsDir)
-	}
+	skillDirs := s.skillSearchDirs(projectDir)
 
 	// Load .env files from project directory
 	dotenvVars, dotenvErr := config.LoadDotenvDir(projectDir, rnixEnv)
@@ -260,45 +336,10 @@ func (s *Server) resolveProjectContext(projectDir, rnixEnv string) (*config.Proj
 	var mergedProvidersCfg *llm.ProvidersConfig
 
 	if _, statErr := os.Stat(projectProvidersPath); statErr == nil {
-		projectRaw, readErr := os.ReadFile(projectProvidersPath)
-		if readErr != nil {
-			return nil, nil, fmt.Errorf("reading project providers %s: %w", projectProvidersPath, readErr)
-		}
-
-		if len(s.globalProvidersRaw) > 0 && len(projectRaw) > 0 {
-			var globalMap, projectMap map[string]any
-			if unmarshalErr := yaml.Unmarshal(s.globalProvidersRaw, &globalMap); unmarshalErr != nil {
-				return nil, nil, fmt.Errorf("parsing global providers YAML: %w", unmarshalErr)
-			}
-			if unmarshalErr := yaml.Unmarshal(projectRaw, &projectMap); unmarshalErr != nil {
-				return nil, nil, fmt.Errorf("parsing project providers YAML: %w", unmarshalErr)
-			}
-
-			merged := config.DeepMergeYAML(globalMap, projectMap)
-
-			if baseSlice, ok := globalMap["providers"].([]any); ok {
-				if overSlice, ok := projectMap["providers"].([]any); ok {
-					merged["providers"] = config.MergeNamedSlice(baseSlice, overSlice, "name")
-				}
-			}
-
-			mergedBytes, marshalErr := yaml.Marshal(merged)
-			if marshalErr != nil {
-				return nil, nil, fmt.Errorf("marshaling merged providers: %w", marshalErr)
-			}
-
-			var parseErr error
-			mergedProvidersCfg, parseErr = llm.ParseProvidersConfig(mergedBytes)
-			if parseErr != nil {
-				return nil, nil, fmt.Errorf("validating merged providers config: %w", parseErr)
-			}
-		} else {
-			// No global raw bytes — just load project config directly
-			var loadErr error
-			mergedProvidersCfg, loadErr = llm.LoadProvidersConfig(projectProvidersPath)
-			if loadErr != nil {
-				return nil, nil, fmt.Errorf("project providers config %s: %w", projectProvidersPath, loadErr)
-			}
+		var mergeErr error
+		mergedProvidersCfg, mergeErr = MergeProjectProviders(s.globalProvidersRaw, projectProvidersPath)
+		if mergeErr != nil {
+			return nil, nil, mergeErr
 		}
 	}
 

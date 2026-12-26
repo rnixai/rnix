@@ -167,21 +167,17 @@ func hasEnded(ctrl SuspendController) bool {
 
 // NewScriptExecutor creates a ScriptExecutor with the given spawner and environment.
 func NewScriptExecutor(spawner KernelSpawner, env *Environment) *ScriptExecutor {
-	return &ScriptExecutor{
-		spawner:     spawner,
-		env:         env,
-		captures:    make(map[string]*SpawnResult),
-		fileReader:  &OSFileReader{},
-		sourceStack: make(map[string]bool),
-	}
+	return NewScriptExecutorWithReader(spawner, env, &OSFileReader{})
 }
 
 // NewScriptExecutorWithReader creates a ScriptExecutor with an injected FileReader.
 func NewScriptExecutorWithReader(spawner KernelSpawner, env *Environment, reader FileReader) *ScriptExecutor {
+	captures := make(map[string]*SpawnResult)
+	env.captures = captures
 	return &ScriptExecutor{
 		spawner:     spawner,
 		env:         env,
-		captures:    make(map[string]*SpawnResult),
+		captures:    captures,
 		fileReader:  reader,
 		sourceStack: make(map[string]bool),
 	}
@@ -979,31 +975,31 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 			if err != nil {
 				return err
 			}
-			if s.OnError != nil {
-				expandedOnErr, err := e.env.ExpandStrict(s.OnError.Intent)
-				if err != nil {
-					return fmt.Errorf("line %d: on-error: %w", s.Line, err)
-				}
-				task.expandedOnError = expandedOnErr
-				task.expandedOnErrAgent, err = e.env.ExpandStrict(s.OnError.Agent)
-				if err != nil {
-					return fmt.Errorf("line %d: on-error: --agent: %w", s.Line, err)
-				}
-				task.expandedOnErrModel, err = e.env.ExpandStrict(s.OnError.Model)
-				if err != nil {
-					return fmt.Errorf("line %d: on-error: --model: %w", s.Line, err)
-				}
-				task.expandedOnErrProvider, task.expandedOnErrFbProvider, task.expandedOnErrFbModel, task.expandedOnErrEffort, task.expandedOnErrTools, err = expandSpawnProviders(e.env, s.OnError, "on-error: ", s.Line)
-				if err != nil {
-					return err
-				}
-			}
 		case StmtPipeline:
 			expanded, err := expandPipelineCommandsStrict(e.env, s.Pipeline)
 			if err != nil {
 				return fmt.Errorf("line %d: %w", s.Line, err)
 			}
 			task.expandedPipeline = expanded
+		}
+		if s.OnError != nil {
+			expandedOnErr, err := e.env.ExpandStrict(s.OnError.Intent)
+			if err != nil {
+				return fmt.Errorf("line %d: on-error: %w", s.Line, err)
+			}
+			task.expandedOnError = expandedOnErr
+			task.expandedOnErrAgent, err = e.env.ExpandStrict(s.OnError.Agent)
+			if err != nil {
+				return fmt.Errorf("line %d: on-error: --agent: %w", s.Line, err)
+			}
+			task.expandedOnErrModel, err = e.env.ExpandStrict(s.OnError.Model)
+			if err != nil {
+				return fmt.Errorf("line %d: on-error: --model: %w", s.Line, err)
+			}
+			task.expandedOnErrProvider, task.expandedOnErrFbProvider, task.expandedOnErrFbModel, task.expandedOnErrEffort, task.expandedOnErrTools, err = expandSpawnProviders(e.env, s.OnError, "on-error: ", s.Line)
+			if err != nil {
+				return err
+			}
 		}
 		tasks = append(tasks, task)
 	}
@@ -1046,39 +1042,6 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 				if err == nil && t.stmt.Spawn.ResultLastLine {
 					res = extractLastLine(res)
 				}
-				if exitCode != 0 && t.stmt.OnError != nil && err == nil {
-					if e.OnEvent != nil {
-						e.emitEvent(ScriptSpawn, t.stmt.Line, t.expandedOnError, map[string]any{
-							"intent":           t.expandedOnError,
-							"agent":            t.expandedOnErrAgent,
-							"model":            t.expandedOnErrModel,
-							"provider":         t.expandedOnErrProvider,
-							"reasoning_effort": t.expandedOnErrEffort,
-							"tools":            t.expandedOnErrTools,
-							"assign":           t.stmt.Assign,
-							"parallel":         true,
-							"on_error":         true,
-						})
-					}
-					hRes, hExitCode, hTokens, hErr := e.spawner.SpawnAndWait(ctx, SpawnRequest{
-						Intent:           t.expandedOnError,
-						Agent:            t.expandedOnErrAgent,
-						Model:            t.expandedOnErrModel,
-						Provider:         t.expandedOnErrProvider,
-						FallbackProvider: t.expandedOnErrFbProvider,
-						FallbackModel:    t.expandedOnErrFbModel,
-						ReasoningEffort:  t.expandedOnErrEffort,
-						Tools:            t.expandedOnErrTools,
-					})
-					if hErr == nil {
-						if t.stmt.OnError.ResultLastLine {
-							hRes = extractLastLine(hRes)
-						}
-						res, exitCode, tokens = hRes, hExitCode, tokens+hTokens
-					} else {
-						err = hErr
-					}
-				}
 				results[idx] = parallelResult{result: res, exitCode: exitCode, tokens: tokens, err: err}
 			case StmtPipeline:
 				pExec := NewPipelineExecutor(e.spawner)
@@ -1094,6 +1057,9 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 					}
 					results[idx] = pr
 				}
+			}
+			if pr := results[idx]; pr.exitCode != 0 && pr.err == nil && t.stmt.OnError != nil {
+				results[idx] = e.runParallelOnError(ctx, t, pr)
 			}
 		}(i, task)
 	}
@@ -1133,6 +1099,42 @@ func (e *ScriptExecutor) executeParallel(ctx context.Context, stmt Statement, re
 
 	result.LastExitCode = 0 // failures are in parallelExit
 	return firstErr
+}
+
+// runParallelOnError runs the on-error handler of a failed task. Its outcome
+// replaces that of the task; the tokens add up.
+func (e *ScriptExecutor) runParallelOnError(ctx context.Context, t parallelTask, failed parallelResult) parallelResult {
+	if e.OnEvent != nil {
+		e.emitEvent(ScriptSpawn, t.stmt.Line, t.expandedOnError, map[string]any{
+			"intent":           t.expandedOnError,
+			"agent":            t.expandedOnErrAgent,
+			"model":            t.expandedOnErrModel,
+			"provider":         t.expandedOnErrProvider,
+			"reasoning_effort": t.expandedOnErrEffort,
+			"tools":            t.expandedOnErrTools,
+			"assign":           t.stmt.Assign,
+			"parallel":         true,
+			"on_error":         true,
+		})
+	}
+	res, exitCode, tokens, err := e.spawner.SpawnAndWait(ctx, SpawnRequest{
+		Intent:           t.expandedOnError,
+		Agent:            t.expandedOnErrAgent,
+		Model:            t.expandedOnErrModel,
+		Provider:         t.expandedOnErrProvider,
+		FallbackProvider: t.expandedOnErrFbProvider,
+		FallbackModel:    t.expandedOnErrFbModel,
+		ReasoningEffort:  t.expandedOnErrEffort,
+		Tools:            t.expandedOnErrTools,
+	})
+	if err != nil {
+		failed.err = err
+		return failed
+	}
+	if t.stmt.OnError.ResultLastLine {
+		res = extractLastLine(res)
+	}
+	return parallelResult{result: res, exitCode: exitCode, tokens: failed.tokens + tokens}
 }
 
 func (e *ScriptExecutor) expandReturnValue(val string) string {

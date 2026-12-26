@@ -2,18 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/rnixai/rnix/internal/jsonl"
 	"github.com/rnixai/rnix/internal/types"
-	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
+	"github.com/rnixai/rnix/kernel"
 	"github.com/spf13/cobra"
 )
 
@@ -69,25 +68,14 @@ func runRecordStart(cmd *cobra.Command, args []string) error {
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			"no active daemon", "", "rnix ps  to see active processes")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, fmt.Sprintf("PID %d", pid),
+			"no active daemon", "nothing is running", "rnix ps -a  to see all processes")
 	}
 	defer client.Close()
 
 	recordID, err := client.RecordStart(pid)
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			err.Error(), "", "check that the process exists and is running")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, fmt.Sprintf("PID %d", pid), err.Error(), "nothing was changed", "check that the process exists and is running")
 	}
 
 	if flagJSON {
@@ -109,25 +97,14 @@ func runRecordStop(cmd *cobra.Command, args []string) error {
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			"no active daemon", "", "rnix ps  to see active processes")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, fmt.Sprintf("PID %d", pid),
+			"no active daemon", "nothing is running", "rnix ps -a  to see all processes")
 	}
 	defer client.Close()
 
 	eventCount, err := client.RecordStop(pid)
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			err.Error(), "", "check that the process is being recorded")
-		exitCode = 1
-		return nil
+		return fail(os.Stdout, fmt.Sprintf("PID %d", pid), err.Error(), "nothing was changed", "check that the process is being recorded")
 	}
 
 	if flagJSON {
@@ -159,13 +136,7 @@ func runRecordList(cmd *cobra.Command, args []string) error {
 
 	records, err := client.RecordList()
 	if err != nil {
-		mode := resolveOutputMode()
-		renderer := ui.NewRenderer(os.Stdout, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, "record",
-			err.Error(), "", "check that the daemon is running properly")
-		exitCode = 1
-		return nil
+		return fail(w, "record", err.Error(), "the recordings are unknown", "check that the daemon is running properly")
 	}
 
 	if flagJSON {
@@ -183,10 +154,7 @@ func runRecordList(cmd *cobra.Command, args []string) error {
 			"RECORD-ID", "PID", "STATUS", "EVENTS", "START", "INTENT")
 		for _, r := range records {
 			startStr := time.UnixMilli(r.StartTime).Format("2006-01-02 15:04:05")
-			intent := r.Intent
-			if len(intent) > 30 {
-				intent = intent[:27] + "..."
-			}
+			intent := truncateRuneWidth(r.Intent, 30)
 			fmt.Fprintf(w, "%-20s %-6d %-12s %-8d %-20s %s\n",
 				r.RecordID, r.PID, r.Status, r.EventCount, startStr, intent)
 		}
@@ -224,7 +192,7 @@ func listStepSessions() []stepSession {
 			}
 
 			stepsPath := filepath.Join(stepsDir, name, "steps.jsonl")
-			stepCount := countJSONLLines(stepsPath)
+			stepCount := countSteps(stepsPath)
 
 			if _, err := uuid.Parse(name); err == nil {
 				pid := readMetaPID(filepath.Join(stepsDir, name, "process-meta.json"))
@@ -277,27 +245,13 @@ func printStepSessions(w interface{ Write([]byte) (int, error) }) {
 	}
 }
 
-// countJSONLLines counts non-blank lines in an NDJSON file.
-//
-// Story 72.1 AC2: the former 1 MB scanner limit made `rnix record list` show a
-// low step count with no indication anything was missed, and the read error was
-// not checked. The return semantic is unchanged (best-effort count); a read
-// failure now reports to stderr instead of passing silently.
-func countJSONLLines(path string) int {
-	f, err := jsonl.Open(path)
-	if err != nil {
-		return 0
+// countSteps returns how many step records a session has, 0 if that is unknown.
+func countSteps(path string) int {
+	n, err := kernel.CountSteps(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "warning: %s: read failed after %d lines: %v\n", path, n, err)
 	}
-	defer f.Close()
-	count := 0
-	scanErr := jsonl.Scan(f, path, func(line []byte) error {
-		count++
-		return nil
-	})
-	if scanErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: %s: read failed after %d lines: %v\n", path, count, scanErr)
-	}
-	return count
+	return n
 }
 
 func readMetaPID(path string) types.PID {
@@ -317,92 +271,4 @@ func readMetaPID(path string) types.PID {
 func isUUIDDir(name string) bool {
 	_, err := uuid.Parse(name)
 	return err == nil
-}
-
-func isLegacyPIDDir(name string) bool {
-	n, err := strconv.Atoi(name)
-	return err == nil && n > 0
-}
-
-func scanStepSessions(baseDir string) ([]StepSessionEntry, error) {
-	stepsDir := filepath.Join(baseDir, "data", "steps")
-	entries, err := os.ReadDir(stepsDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	var sessions []StepSessionEntry
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		stepsPath := filepath.Join(stepsDir, name, "steps.jsonl")
-		if !jsonl.Exists(stepsPath) {
-			continue
-		}
-
-		if isUUIDDir(name) {
-			pid := readMetaPID(filepath.Join(stepsDir, name, "process-meta.json"))
-			sessions = append(sessions, StepSessionEntry{
-				UUID:     name,
-				PID:      pid,
-				StepFile: stepsPath,
-			})
-		} else if isLegacyPIDDir(name) {
-			pidNum, _ := strconv.ParseUint(name, 10, 64)
-			sessions = append(sessions, StepSessionEntry{
-				UUID:     name,
-				PID:      types.PID(pidNum),
-				IsLegacy: true,
-				StepFile: stepsPath,
-			})
-		}
-	}
-	return sessions, nil
-}
-
-func matchStepUUIDPrefix(baseDir, prefix string) (string, error) {
-	stepsDir := filepath.Join(baseDir, "data", "steps")
-	entries, err := os.ReadDir(stepsDir)
-	if err != nil {
-		return "", fmt.Errorf("steps directory not found: %w", err)
-	}
-
-	var matched string
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		name := e.Name()
-		if !isUUIDDir(name) {
-			continue
-		}
-		if !strings.HasPrefix(name, prefix) {
-			continue
-		}
-		stepsPath := filepath.Join(stepsDir, name, "steps.jsonl")
-		if !jsonl.Exists(stepsPath) {
-			continue
-		}
-		if matched != "" {
-			return "", fmt.Errorf("ambiguous prefix %q matches multiple directories", prefix)
-		}
-		matched = filepath.Join(stepsDir, name)
-	}
-	if matched == "" {
-		return "", fmt.Errorf("no step session matching prefix %q", prefix)
-	}
-	return matched, nil
-}
-
-// StepSessionEntry represents a step session directory entry for CLI display.
-type StepSessionEntry struct {
-	UUID     string
-	PID      types.PID
-	IsLegacy bool
-	StepFile string
 }

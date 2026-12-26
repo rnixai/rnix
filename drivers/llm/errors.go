@@ -3,7 +3,7 @@ package llm
 import (
 	"errors"
 	"fmt"
-	"net"
+	"strings"
 )
 
 // Sentinel errors for LLM-specific failure categories.
@@ -83,21 +83,6 @@ func IsTransient(err error) bool {
 		errors.Is(err, ErrStreamIncomplete)
 }
 
-// classifyTransportError maps low-level HTTP transport failures to typed LLM
-// errors. Timeout-flavoured net.Error values (TLS handshake timeout, dial
-// timeout, response header timeout) are transient by nature and map to
-// ErrTimeout so the kernel retry path applies; anything else keeps the
-// generic wrap.
-func classifyTransportError(provider string, err error) error {
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		// Preserve the original error text ("TLS handshake timeout", "dial
-		// timeout", …) for logs while keeping errors.Is(…, ErrTimeout) true.
-		return NewLLMError(provider, 0, fmt.Errorf("%w: %v", ErrTimeout, err))
-	}
-	return fmt.Errorf("http request failed: %w", err)
-}
-
 // StreamInterruptedError indicates the LLM stream was interrupted by context
 // cancellation before a "done" event was received. Partial carries any text
 // content accumulated before the interruption. This error is NOT transient
@@ -136,4 +121,27 @@ func (e *LLMError) Unwrap() error {
 // NewLLMError constructs a new LLMError.
 func NewLLMError(provider string, statusCode int, err error) *LLMError {
 	return &LLMError{Provider: provider, StatusCode: statusCode, Err: err}
+}
+
+// contextLengthMarkers are phrases (lower case) that only appear when the prompt
+// does not fit the model. A bare "token" or "context" also matches errors about
+// max_tokens or thinking budgets, which a shorter prompt cannot fix.
+var contextLengthMarkers = []string{
+	"context_length",
+	"context length",
+	"context window",
+	"context limit",
+	"context size",
+	"prompt is too long",
+	"prompt too long",
+	"prompt exceeds max length",
+	"input is too long",
+	"input token count",              // Gemini
+	"range of input length should be", // Qwen
+	"exceeded model token limit",      // Kimi
+}
+
+// isContextLengthMessage reports whether a 400's text says the prompt is too long.
+func isContextLengthMessage(msg string) bool {
+	return containsAnyMarker(strings.ToLower(msg), contextLengthMarkers)
 }

@@ -14,15 +14,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
-	rnixctx "github.com/rnixai/rnix/context"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/vfs"
 )
 
 const (
-	// maxResultChars is the maximum character count for web_fetch results.
+	// maxResultChars is the maximum character count for WebFetch results.
 	maxResultChars = 100000
+	// maxPageBytes is how much of a page is downloaded.
+	maxPageBytes = maxResultChars * 4
 	// cacheTTL is how long fetched pages are cached.
 	cacheTTL = 15 * time.Minute
 	// httpTimeout is the HTTP client request timeout.
@@ -91,6 +93,7 @@ type WebDriver struct {
 	// searchRegistry is the multi-backend dispatcher introduced in 41.1.
 	// When non-nil, web_search calls go to searchRegistry.Default().
 	searchRegistry *SearchBackendRegistry
+	registryFor    func(workDir string) *SearchBackendRegistry
 	extractor      ContentExtractor
 
 	mu    sync.Mutex
@@ -177,7 +180,10 @@ type DriverOpts struct {
 	// SearchRegistry is the 41.1 multi-backend dispatcher. When set, takes
 	// precedence over Search.
 	SearchRegistry *SearchBackendRegistry
-	Extractor      ContentExtractor
+	// SearchRegistryFor returns the dispatcher of the project at workDir, and takes
+	// precedence over SearchRegistry. It is called for every search.
+	SearchRegistryFor func(workDir string) *SearchBackendRegistry
+	Extractor         ContentExtractor
 }
 
 // NewDriver creates a WebDriver with default production configuration.
@@ -186,7 +192,7 @@ type DriverOpts struct {
 // of NewDriverWithOptions still gets the zero-config TAVILY/EXA/SEARXNG path.
 func NewDriver() *WebDriver {
 	registry := BuildRegistryAuto(BuildOpts{
-		HTTPClient: defaultHTTPClient(),
+		HTTPClient: NewSearchClient(),
 		EnvLookup:  os.Getenv,
 	})
 	return &WebDriver{
@@ -204,6 +210,7 @@ func NewDriverWithOptions(opts DriverOpts) *WebDriver {
 		converter:      opts.Converter,
 		search:         opts.Search,
 		searchRegistry: opts.SearchRegistry,
+		registryFor:    opts.SearchRegistryFor,
 		extractor:      opts.Extractor,
 		cache:          make(map[string]cacheEntry),
 	}
@@ -317,7 +324,7 @@ func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, e
 		finalURL = loc.String()
 	}
 	if isCrossDomainRedirect(fetchURL, finalURL) {
-		return fmt.Sprintf("Cross-domain redirect detected.\nOriginal: %s\nRedirected to: %s\n\nTo access the redirected content, call web_fetch with the new URL.", fetchURL, finalURL), nil
+		return fmt.Sprintf("Cross-domain redirect detected.\nOriginal: %s\nRedirected to: %s\n\nTo access the redirected content, call WebFetch with the new URL.", fetchURL, finalURL), nil
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
@@ -335,9 +342,19 @@ func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, e
 		}
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxResultChars*4)))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("reading response: %w", err)
+	}
+	pageCut := len(body) > maxPageBytes
+	if pageCut {
+		body = body[:maxPageBytes]
+		for range utf8.UTFMax - 1 { // the cut may have split a character
+			if r, n := utf8.DecodeLastRune(body); r != utf8.RuneError || n != 1 {
+				break
+			}
+			body = body[:len(body)-1]
+		}
 	}
 
 	content := string(body)
@@ -351,13 +368,28 @@ func (d *WebDriver) fetch(ctx context.Context, rawURL, prompt string) (string, e
 		}
 	}
 
-	// Truncate to maxResultChars
-	truncated, _ := rnixctx.TruncateResult(content, maxResultChars)
+	truncated := limitResult(content, pageCut)
 
 	// Cache the result
 	d.setCache(fetchURL, truncated)
 
 	return d.formatResult(ctx, truncated, prompt)
+}
+
+// limitResult cuts content to maxResultChars and says so. pageCut means that the
+// page itself was longer than what was downloaded.
+func limitResult(content string, pageCut bool) string {
+	n := 0
+	for i := range content {
+		if n == maxResultChars {
+			return content[:i] + fmt.Sprintf("\n\n[Truncated: only the first %d characters of this page are shown]", maxResultChars)
+		}
+		n++
+	}
+	if pageCut {
+		return content + fmt.Sprintf("\n\n[Truncated: only the first %d bytes of this page were read]", maxPageBytes)
+	}
+	return content
 }
 
 // formatResult processes fetched content through the secondary model when a
@@ -418,6 +450,7 @@ func looksLikeHTML(content string) bool {
 type WebFile struct {
 	driver     *WebDriver
 	devicePath string
+	workDir    string
 	response   []byte
 	offset     int
 	closed     bool
@@ -450,7 +483,7 @@ func (f *WebFile) Write(ctx context.Context, data []byte) error {
 		result, err = f.driver.fetch(ctx, req.URL, req.Prompt)
 	case req.Query != "":
 		// web_search operation — dispatched via the registry when available
-		backend, backendErr := f.driver.searchBackendFor(req.Query)
+		backend, backendErr := f.driver.searchBackendFor(f.workDir)
 		if backendErr != nil {
 			return backendErr
 		}
@@ -490,13 +523,14 @@ func (f *WebFile) Write(ctx context.Context, data []byte) error {
 	return nil
 }
 
-// searchBackendFor returns the backend to use for the given query. Today the
-// selection is purely "the registry default"; the signature keeps `query` so a
-// future caller can add a `req.Backend` field or topic-based routing without
-// reshuffling the WebFile.Write dispatch.
-func (d *WebDriver) searchBackendFor(_ string) (SearchBackend, *types.DriverError) {
-	if d.searchRegistry != nil {
-		backend, err := d.searchRegistry.Default()
+// searchBackendFor returns the search backend of the project at workDir.
+func (d *WebDriver) searchBackendFor(workDir string) (SearchBackend, *types.DriverError) {
+	registry := d.searchRegistry
+	if d.registryFor != nil {
+		registry = d.registryFor(workDir)
+	}
+	if registry != nil {
+		backend, err := registry.Default()
 		if err == nil {
 			return backend, nil
 		}
@@ -568,6 +602,7 @@ func FileFactory(driver *WebDriver) vfs.VFSFileFactory {
 		return &WebFile{
 			driver:     driver,
 			devicePath: "/dev/web" + subpath,
+			workDir:    workDir,
 		}, nil
 	}
 }
@@ -594,22 +629,7 @@ func (c *simpleHTMLConverter) Convert(htmlContent string) (string, error) {
 	}
 
 	// Strip remaining tags
-	var sb strings.Builder
-	inTag := false
-	for _, ch := range result {
-		if ch == '<' {
-			inTag = true
-			continue
-		}
-		if ch == '>' {
-			inTag = false
-			continue
-		}
-		if !inTag {
-			sb.WriteRune(ch)
-		}
-	}
-	result = sb.String()
+	result = stripTags(result)
 
 	// Decode common HTML entities
 	result = strings.ReplaceAll(result, "&amp;", "&")
@@ -637,6 +657,37 @@ func (c *simpleHTMLConverter) Convert(htmlContent string) (string, error) {
 	}
 
 	return strings.TrimSpace(strings.Join(cleaned, "\n")), nil
+}
+
+// stripTags removes the tags and comments of s. As in browsers, a "<" that no
+// letter, "/", "!" or "?" follows is text ("a < b"), and so is one without a ">".
+func stripTags(s string) string {
+	var sb strings.Builder
+	for {
+		start := strings.IndexByte(s, '<')
+		if start == -1 || start == len(s)-1 {
+			break
+		}
+		next := s[start+1]
+		letter := 'a' <= next|0x20 && next|0x20 <= 'z'
+		if !letter && next != '/' && next != '!' && next != '?' {
+			sb.WriteString(s[:start+1])
+			s = s[start+1:]
+			continue
+		}
+		closer := ">"
+		if strings.HasPrefix(s[start:], "<!--") {
+			closer = "-->"
+		}
+		end := strings.Index(s[start:], closer)
+		if end == -1 {
+			break
+		}
+		sb.WriteString(s[:start])
+		s = s[start+end+len(closer):]
+	}
+	sb.WriteString(s)
+	return sb.String()
 }
 
 // removeTagBlock removes everything between <tag...> and </tag>, matching the

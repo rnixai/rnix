@@ -1,8 +1,10 @@
 package skills
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -192,13 +194,25 @@ func TestSkillManager_Create_EmptyAllowedTools(t *testing.T) {
 // AC4: Permission Boundary Tests (Triple Validation — Step 3)
 // =============================================================================
 
+// onlyDevices is a ToolCheck for a caller limited to devices.
+func onlyDevices(devices ...string) ToolCheck {
+	return func(tools []string) error {
+		for _, tool := range tools {
+			if !slices.Contains(devices, tool) {
+				return fmt.Errorf("%s not allowed", tool)
+			}
+		}
+		return nil
+	}
+}
+
 // 35.5-MGR-013: Create with tools exceeding caller's AllowedDevices is rejected
 func TestSkillManager_Create_PermissionBoundary_Exceeded(t *testing.T) {
 	dir := t.TempDir()
 	mgr := NewSkillManager(dir)
 
 	callerDevices := []string{"/dev/fs"}
-	err := mgr.Create("perm-exceed", "test", "/dev/fs /dev/shell", "body", callerDevices)
+	err := mgr.Create("perm-exceed", "test", "/dev/fs /dev/shell", "body", onlyDevices(callerDevices...))
 	if err == nil {
 		t.Error("expected permission boundary error when skill requests /dev/shell but caller only has /dev/fs")
 	}
@@ -210,7 +224,7 @@ func TestSkillManager_Create_PermissionBoundary_WithinBounds(t *testing.T) {
 	mgr := NewSkillManager(dir)
 
 	callerDevices := []string{"/dev/fs", "/dev/shell", "/dev/llm/claude"}
-	err := mgr.Create("perm-ok", "test", "/dev/fs /dev/shell", "body", callerDevices)
+	err := mgr.Create("perm-ok", "test", "/dev/fs /dev/shell", "body", onlyDevices(callerDevices...))
 	if err != nil {
 		t.Errorf("expected Create within permission boundary to succeed, got: %v", err)
 	}
@@ -225,18 +239,6 @@ func TestSkillManager_Create_PermissionBoundary_Unrestricted(t *testing.T) {
 	err := mgr.Create("unrestricted", "test", "/dev/fs /dev/shell /dev/llm/claude", "body", nil)
 	if err != nil {
 		t.Errorf("expected Create with nil callerDevices (unrestricted) to succeed, got: %v", err)
-	}
-}
-
-// 35.5-MGR-016: Create with empty callerDevices slice (unrestricted mode) skips permission check
-func TestSkillManager_Create_PermissionBoundary_EmptySlice(t *testing.T) {
-	dir := t.TempDir()
-	mgr := NewSkillManager(dir)
-
-	// Empty slice = unrestricted mode
-	err := mgr.Create("empty-devices", "test", "/dev/fs /dev/shell", "body", []string{})
-	if err != nil {
-		t.Errorf("expected Create with empty callerDevices to succeed, got: %v", err)
 	}
 }
 
@@ -360,7 +362,7 @@ func TestSkillManager_Patch_PermissionBoundary(t *testing.T) {
 	// Patch by a caller who only has /dev/fs — should fail because existing
 	// skill has /dev/shell in allowed_tools which the caller doesn't have
 	callerDevices := []string{"/dev/fs"}
-	err = mgr.Patch("patch-perm", "new body", callerDevices)
+	err = mgr.Patch("patch-perm", "new body", onlyDevices(callerDevices...))
 	if err == nil {
 		t.Error("expected permission boundary error: caller lacks /dev/shell")
 	}

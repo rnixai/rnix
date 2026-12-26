@@ -49,9 +49,9 @@ func TestATDD_56_3_INTK1_CaptureHook_CLI_TruncatesStdoutField(t *testing.T) {
 	_, proc, baseDir := newRawCaptureTestKernel(t, llm, cfg)
 
 	rawPath := filepath.Join(baseDir, "steps", proc.UUID, "raw.jsonl")
-	records, err := ReadAllRaw(rawPath)
+	records, _, err := ReadAllRawWithErrors(rawPath)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(records) != 1 {
 		t.Fatalf("len(records) = %d, want 1", len(records))

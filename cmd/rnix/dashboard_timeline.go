@@ -665,13 +665,14 @@ func (m dashboardModel) renderStepTimeline(width, height int) string {
 		// F2: Extract step indices for aggregation; render system events inline after
 		var stepIndices []int
 		var sysEventsForAgg []UnifiedEvent
+		indexOf := make(map[*stepEntry]int, len(m.timeline.StepEntries))
+		for i := range m.timeline.StepEntries {
+			indexOf[&m.timeline.StepEntries[i]] = i
+		}
 		for _, ev := range filtered {
 			if ev.StepEntry != nil {
-				for i := range m.timeline.StepEntries {
-					if &m.timeline.StepEntries[i] == ev.StepEntry {
-						stepIndices = append(stepIndices, i)
-						break
-					}
+				if i, ok := indexOf[ev.StepEntry]; ok {
+					stepIndices = append(stepIndices, i)
 				}
 			} else {
 				sysEventsForAgg = append(sysEventsForAgg, ev)
@@ -883,7 +884,7 @@ func (m dashboardModel) renderStepTimeline(width, height int) string {
 							// InputTokens; Anthropic semantics exclude it (see CLAUDE.md
 							// "Driver Token Semantics").
 							freshInput := detail.InputTokens
-							if !inspector.IsAnthropicDriver(detail.DriverType) {
+							if !inspector.InputExcludesCache(detail.DriverType) {
 								freshInput = max(0, detail.InputTokens-detail.CachedInputTokens)
 							}
 							totalFreshTok += freshInput + detail.OutputTokens
@@ -1226,6 +1227,12 @@ func (m *dashboardModel) autoExpandGroupForCursor() {
 		return
 	}
 	cursor := m.timeline.StepCursor
+	if m.filteredStepCount() > 100 {
+		if cursor >= 0 && cursor < len(filtered) && filtered[cursor].StepEntry != nil {
+			m.expandChunkGroup(unifiedCursorToStepOrd(filtered, cursor) / timeline.AggGroupSize)
+		}
+		return
+	}
 	for _, g := range buildToolAggGroups(filtered) {
 		if cursor > g.StartIdx && cursor < g.EndIdx {
 			key := g.StepNums[0]
@@ -1238,6 +1245,14 @@ func (m *dashboardModel) autoExpandGroupForCursor() {
 			break
 		}
 	}
+}
+
+// expandChunkGroup opens a group of the aggregated view (more than 100 steps).
+func (m *dashboardModel) expandChunkGroup(group int) {
+	if m.timeline.ExpandedChunkGroups == nil {
+		m.timeline.ExpandedChunkGroups = make(map[int]bool)
+	}
+	m.timeline.ExpandedChunkGroups[group] = true
 }
 
 // formatTokenCount — thin wrapper · 见 internal/dashboard/timeline.FormatTokenCount
@@ -1303,7 +1318,7 @@ func (m dashboardModel) isSelectedProcessDead() bool {
 	// Process not in the live list — if debug mode has loaded events for this PID,
 	// it was a dead process whose events were fetched from disk. Treat as dead to
 	// prevent the periodic running-process refresh from triggering unnecessary reloads.
-	if m.debugState.Mode && m.debugState.AttachedPID == m.selectedPID && len(m.debugState.Events) > 0 {
+	if m.debugState.Mode && m.isDebugAttached() && len(m.debugState.Events) > 0 {
 		return true
 	}
 	return false
@@ -1324,6 +1339,29 @@ func (m dashboardModel) fetchNextExpandedDetail() tea.Cmd {
 		return nil
 	}
 	filteredEvs := m.filteredUnifiedEvents()
+	state := m.timeline
+	state.DetailTick = m.heatmap.TickCount
+
+	if m.filteredStepCount() > 100 {
+		// Aggregated view: only the steps of expanded groups are on screen, and
+		// their rows show nothing from the detail unless they are expanded.
+		state.StepEntries = nil
+		ord := 0
+		for _, ev := range filteredEvs {
+			if ev.StepEntry == nil {
+				continue
+			}
+			if state.ExpandedChunkGroups[ord/timeline.AggGroupSize] {
+				state.StepEntries = append(state.StepEntries, *ev.StepEntry)
+			}
+			ord++
+		}
+		if step := timeline.FindNextDetailToFetch(state, nil, 0, 0); step >= 0 {
+			return fetchStepDetailCmd(m.selectedPID, m.selectedUUID, step)
+		}
+		return nil
+	}
+
 	pageSize := max(m.dashboardVisibleLines()-4, 1)
 	visStart := m.timeline.StepScrollTop
 	visEnd := min(visStart+pageSize, len(filteredEvs))
@@ -1334,7 +1372,7 @@ func (m dashboardModel) fetchNextExpandedDetail() tea.Cmd {
 		filteredEntries[i] = ev.StepEntry
 	}
 
-	step := timeline.FindNextDetailToFetch(m.timeline, filteredEntries, visStart, visEnd)
+	step := timeline.FindNextDetailToFetch(state, filteredEntries, visStart, visEnd)
 	if step < 0 {
 		return nil
 	}

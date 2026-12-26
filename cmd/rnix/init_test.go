@@ -218,30 +218,6 @@ func TestInitProject_DotRnixIsFile_NotTreatedAsDir(t *testing.T) {
 	}
 }
 
-func TestResolveDataDir_NewPath(t *testing.T) {
-	tmpDir := t.TempDir()
-	// No old path exists, should return new path
-	got := resolveDataDir(tmpDir, "records")
-	want := filepath.Join(tmpDir, ".rnix", "data", "records")
-	if got != want {
-		t.Errorf("resolveDataDir = %q, want %q", got, want)
-	}
-}
-
-func TestResolveDataDir_OldPathFallback(t *testing.T) {
-	tmpDir := t.TempDir()
-	// Create old path
-	oldPath := filepath.Join(tmpDir, ".rnix", "records")
-	if err := os.MkdirAll(oldPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	got := resolveDataDir(tmpDir, "records")
-	if got != oldPath {
-		t.Errorf("resolveDataDir = %q, want old path %q", got, oldPath)
-	}
-}
-
 // loadInitConfig must IGNORE any project-level .rnix/init.yaml — daemon
 // bootstrap is global-only (the daemon is a single shared per-user process).
 // This guards against re-introducing CWD-based project loading, which would let

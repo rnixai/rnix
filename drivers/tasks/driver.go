@@ -257,7 +257,7 @@ func (f *TasksFile) handleCreate(data []byte) (*Task, error) {
 		_ = f.store.AddBlockedBy(task.ID, blockerID) // non-fatal
 	}
 
-	return task, nil
+	return f.store.Get(task.ID), nil // with the dependencies just added
 }
 
 func (f *TasksFile) handleUpdate(data []byte) (*Task, error) {
@@ -305,7 +305,7 @@ func (f *TasksFile) handleUpdate(data []byte) (*Task, error) {
 		_ = f.store.AddBlockedBy(task.ID, blockerID)
 	}
 
-	return task, nil
+	return f.store.Get(task.ID), nil // with the dependencies just added
 }
 
 func (f *TasksFile) handleList(data []byte) ([]*Task, error) {

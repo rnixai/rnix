@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"fmt"
+
 	"github.com/goccy/go-yaml"
 )
 
@@ -22,9 +24,8 @@ type SkillsConfig struct {
 
 // StoreConfig controls the bounded file storage engine.
 type StoreConfig struct {
-	MemoryCharLimit int    `yaml:"memory_char_limit"`
-	UserCharLimit   int    `yaml:"user_char_limit"`
-	OverflowPolicy  string `yaml:"overflow_policy"`
+	MemoryCharLimit int `yaml:"memory_char_limit"`
+	UserCharLimit   int `yaml:"user_char_limit"`
 }
 
 // WritebackConfig controls async knowledge extraction after process completion.
@@ -48,6 +49,7 @@ type ProfileConfig struct {
 
 // InjectConfig controls memory injection into system prompts.
 type InjectConfig struct {
+	// Order is "global_first" (default) or "project_first".
 	Order string `yaml:"order"`
 }
 
@@ -58,7 +60,6 @@ func DefaultMemoryConfig() MemoryConfig {
 		Store: StoreConfig{
 			MemoryCharLimit: 4096,
 			UserCharLimit:   2048,
-			OverflowPolicy:  "error",
 		},
 		Writeback: WritebackConfig{
 			Enabled:          true,
@@ -97,6 +98,9 @@ func ParseMemorySection(section any) (MemoryConfig, error) {
 	}
 	if cfg.Store.UserCharLimit <= 0 {
 		cfg.Store.UserCharLimit = def.Store.UserCharLimit
+	}
+	if cfg.Inject.Order != "global_first" && cfg.Inject.Order != "project_first" {
+		return DefaultMemoryConfig(), fmt.Errorf("memory.inject.order: unknown value %q (valid: global_first, project_first)", cfg.Inject.Order)
 	}
 	return cfg, nil
 }

@@ -386,23 +386,10 @@ func formatElapsedHHMMSS(d time.Duration) string {
 	return title.FormatElapsedHHMMSS(d)
 }
 
-// elapsedDuration returns wall-clock elapsed time for the given process,
-// freezing at DeadAt once the process has exited.
-//
-// Epic 42 fix: previously `time.Since(CreatedAt)` was used unconditionally,
-// causing killed/dead/zombie processes to display a still-ticking elapsed
-// counter — making users think `K` had failed. After this fix:
-//   - DeadAt populated → return DeadAt-CreatedAt (frozen).
-//   - DeadAt zero → return time.Since(CreatedAt) (live).
-//
-// The kernel writes DeadAt during reap (`kernel/reap.go`) for both natural
-// completion and SIGTERM-triggered termination, so any process the user sees
-// as exited / killed in the tree pane will have DeadAt set.
+// elapsedDuration returns how long the process has been running, without the
+// time it spent paused. It stops once the process has exited.
 func elapsedDuration(proc vfs.ProcInfo) time.Duration {
-	if !proc.DeadAt.IsZero() && proc.DeadAt.After(proc.CreatedAt) {
-		return proc.DeadAt.Sub(proc.CreatedAt)
-	}
-	return time.Since(proc.CreatedAt)
+	return ui.ProcElapsed(proc, time.Now())
 }
 
 // pctColorStyle — thin wrapper · 见 internal/dashboard/title.PctColorStyle.

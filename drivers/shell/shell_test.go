@@ -646,26 +646,37 @@ func TestExtractCommand(t *testing.T) {
 		input       string
 		want        string
 		wantTimeout time.Duration
+		wantErr     bool
 	}{
-		{"plain string", "echo hello", "echo hello", 0},
-		{"JSON object", `{"command": "ls -la"}`, "ls -la", 0},
-		{"JSON empty command", `{"command": ""}`, `{"command": ""}`, 0},
-		{"empty string", "", "", 0},
-		{"invalid JSON", `{bad json`, "{bad json", 0},
-		{"JSON without command field", `{"foo": "bar"}`, `{"foo": "bar"}`, 0},
-		{"JSON with timeout", `{"command": "go build", "timeout": 300}`, "go build", 300 * time.Second},
-		{"JSON with zero timeout", `{"command": "ls", "timeout": 0}`, "ls", 0},
-		{"JSON with negative timeout", `{"command": "ls", "timeout": -5}`, "ls", 0},
+		{"plain string", "echo hello", "echo hello", 0, false},
+		{"JSON object", `{"command": "ls -la"}`, "ls -la", 0, false},
+		{"JSON empty command", `{"command": ""}`, "", 0, true},
+		{"empty string", "", "", 0, false},
+		{"invalid JSON", `{bad json`, "{bad json", 0, false},
+		{"JSON without command field", `{"foo": "bar"}`, "", 0, true},
+		{"shell group", `{ echo a; echo b; }`, `{ echo a; echo b; }`, 0, false},
+		{"timeout as string", `{"command": "ls", "timeout": "30"}`, "ls", 30 * time.Second, false},
+		{"timeout as duration", `{"command": "ls", "timeout": "2m"}`, "ls", 2 * time.Minute, false},
+		{"timeout as fraction", `{"command": "ls", "timeout": 1.5}`, "ls", 2 * time.Second, false},
+		{"timeout NaN", `{"command": "ls", "timeout": "NaN"}`, "ls", 0, false},
+		{"timeout is not a time", `{"command": "ls", "timeout": "soon"}`, "", 0, true},
+		{"command is not a string", `{"command": ["ls"]}`, "", 0, true},
+		{"JSON with timeout", `{"command": "go build", "timeout": 300}`, "go build", 300 * time.Second, false},
+		{"JSON with zero timeout", `{"command": "ls", "timeout": 0}`, "ls", 0, false},
+		{"JSON with negative timeout", `{"command": "ls", "timeout": -5}`, "ls", 0, false},
 		// Review P1: clamp in seconds-space before the multiply. A value above
 		// the 600s ceiling is clamped down; an int64-overflowing value (which
 		// would wrap to a tiny/negative duration past the Write-side clamp) is
 		// also caught here and clamped, never wrapped.
-		{"JSON with above-ceiling timeout", `{"command": "go build", "timeout": 99999}`, "go build", maxCommandTimeout},
-		{"JSON with overflow timeout", `{"command": "x", "timeout": 18446744074}`, "x", maxCommandTimeout},
+		{"JSON with above-ceiling timeout", `{"command": "go build", "timeout": 99999}`, "go build", maxCommandTimeout, false},
+		{"JSON with overflow timeout", `{"command": "x", "timeout": 18446744074}`, "x", maxCommandTimeout, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, gotTimeout := extractCommand([]byte(tt.input))
+			got, gotTimeout, err := extractCommand([]byte(tt.input))
+			if (err != nil) != tt.wantErr {
+				t.Errorf("extractCommand(%q) error = %v, want error: %v", tt.input, err, tt.wantErr)
+			}
 			if got != tt.want {
 				t.Errorf("extractCommand(%q) command = %q, want %q", tt.input, got, tt.want)
 			}

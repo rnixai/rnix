@@ -17,7 +17,7 @@ import (
 // t.Skip("RED")。dev-story 实现 bufio+mu+O_APPEND 后移除 skip 即转 GREEN。
 // ============================================================================
 
-// 56-1-UNIT-009: WriteRaw → ReadAllRaw / ReadRawForStep 一致 (round-trip)。
+// 56-1-UNIT-009: WriteRaw → ReadAllRawWithErrors / ReadRawForStepWithErrors 一致 (round-trip)。
 func TestATDD_56_1_009_RawWriter_RoundTrip(t *testing.T) {
 	baseDir := t.TempDir()
 	uuid := "test-uuid-roundtrip"
@@ -61,13 +61,13 @@ func TestATDD_56_1_009_RawWriter_RoundTrip(t *testing.T) {
 
 	path := filepath.Join(baseDir, "steps", uuid, "raw.jsonl")
 
-	// --- ReadAllRaw ---
-	all, err := ReadAllRaw(path)
+	// --- ReadAllRawWithErrors ---
+	all, _, err := ReadAllRawWithErrors(path)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(all) != len(records) {
-		t.Fatalf("ReadAllRaw len = %d, want %d", len(all), len(records))
+		t.Fatalf("ReadAllRawWithErrors len = %d, want %d", len(all), len(records))
 	}
 	for i, want := range records {
 		got := all[i]
@@ -78,25 +78,25 @@ func TestATDD_56_1_009_RawWriter_RoundTrip(t *testing.T) {
 		}
 	}
 
-	// --- ReadRawForStep ---
-	step2, err := ReadRawForStep(path, 2)
+	// --- ReadRawForStepWithErrors ---
+	step2, _, err := ReadRawForStepWithErrors(path, 2)
 	if err != nil {
-		t.Fatalf("ReadRawForStep(2): %v", err)
+		t.Fatalf("ReadRawForStepWithErrors(2): %v", err)
 	}
 	if step2 == nil {
-		t.Fatal("ReadRawForStep(2) returned nil, want record")
+		t.Fatal("ReadRawForStepWithErrors(2) returned nil, want record")
 	}
 	if step2.Kind != "cli" {
 		t.Errorf("step 2 Kind = %q, want %q", step2.Kind, "cli")
 	}
 
 	// 不存在的 step 返回 nil（无错误）
-	stepX, err := ReadRawForStep(path, 999)
+	stepX, _, err := ReadRawForStepWithErrors(path, 999)
 	if err != nil {
-		t.Fatalf("ReadRawForStep(999): %v", err)
+		t.Fatalf("ReadRawForStepWithErrors(999): %v", err)
 	}
 	if stepX != nil {
-		t.Errorf("ReadRawForStep(999) = %+v, want nil (no such step)", stepX)
+		t.Errorf("ReadRawForStepWithErrors(999) = %+v, want nil (no such step)", stepX)
 	}
 }
 
@@ -118,14 +118,14 @@ func TestATDD_56_1_010_RawWriter_CloseFlushIdempotent(t *testing.T) {
 		t.Errorf("second Close = %v, want nil (idempotent)", err)
 	}
 
-	// Close 后 ReadAllRaw 必须看到记录（说明 Flush 正确）
+	// Close 后 ReadAllRawWithErrors 必须看到记录（说明 Flush 正确）
 	path := filepath.Join(baseDir, "steps", "uuid-close", "raw.jsonl")
-	all, err := ReadAllRaw(path)
+	all, _, err := ReadAllRawWithErrors(path)
 	if err != nil {
-		t.Fatalf("ReadAllRaw post-close: %v", err)
+		t.Fatalf("ReadAllRawWithErrors post-close: %v", err)
 	}
 	if len(all) != 1 {
-		t.Errorf("post-close ReadAllRaw len = %d, want 1 (Flush should have persisted)", len(all))
+		t.Errorf("post-close ReadAllRawWithErrors len = %d, want 1 (Flush should have persisted)", len(all))
 	}
 }
 

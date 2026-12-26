@@ -8,6 +8,7 @@ Usage:
 - You can optionally specify a line offset (1-based) and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters
 - When a result is cut, a notice at the end gives the offset to continue with
 - Results are the plain file content, without line numbers. Use Grep with output_mode "content" to find the line number of something
+- Binary files are reported with their size, not shown
 - This operation can only read files, not directories. To list a directory, use Glob with pattern "*", or ls via Bash
 - If you read a file that exists but has empty contents, you will receive a system notice in place of file contents
 - If the file has not changed since the last read and its content is still in the conversation, a brief stub is returned instead of re-reading the full content

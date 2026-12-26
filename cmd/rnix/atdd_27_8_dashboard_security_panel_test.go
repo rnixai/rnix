@@ -27,6 +27,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/rnixai/rnix/internal/dashboard/security"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/vfs"
@@ -688,7 +689,8 @@ func TestATDD_27_8_AC3_FormatTimeAgo(t *testing.T) {
 // --- AC-3.7: [P1] securityAdjustScroll keeps cursor visible ---
 func TestATDD_27_8_SecurityAdjustScroll(t *testing.T) {
 	m := newSecurityModel()
-	m.height = 20 // visibleLines = max(20/2-3, 1) = 7
+	m.height = 20
+	m.security.Alerts = make([]ipc.AlertWire, 20)
 	m.security.ScrollOffset = 0
 	m.security.Cursor = 10
 
@@ -698,10 +700,8 @@ func TestATDD_27_8_SecurityAdjustScroll(t *testing.T) {
 		t.Error("scroll offset should have adjusted for cursor=10")
 	}
 	// cursor should be within visible range
-	visibleLines := max(m.height/2-3, 1)
-	if m.security.Cursor < m.security.ScrollOffset || m.security.Cursor >= m.security.ScrollOffset+visibleLines {
-		t.Errorf("cursor %d not in visible range [%d, %d)",
-			m.security.Cursor, m.security.ScrollOffset, m.security.ScrollOffset+visibleLines)
+	if start, end := security.AlertWindow(m.security, m.rightPaneInnerHeight()); m.security.Cursor < start || m.security.Cursor >= end {
+		t.Errorf("cursor %d not in visible range [%d, %d)", m.security.Cursor, start, end)
 	}
 }
 
@@ -709,6 +709,7 @@ func TestATDD_27_8_SecurityAdjustScroll(t *testing.T) {
 func TestATDD_27_8_SecurityAdjustScroll_Up(t *testing.T) {
 	m := newSecurityModel()
 	m.height = 20
+	m.security.Alerts = make([]ipc.AlertWire, 20)
 	m.security.ScrollOffset = 5
 	m.security.Cursor = 2
 

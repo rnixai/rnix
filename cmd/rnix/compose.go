@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/rnixai/rnix/agents"
 	"github.com/rnixai/rnix/compose"
@@ -16,6 +18,7 @@ import (
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/internal/xsync"
 	"github.com/rnixai/rnix/ipc"
+	"github.com/rnixai/rnix/kernel"
 	"github.com/rnixai/rnix/skills"
 	"github.com/rnixai/rnix/vfs"
 	"github.com/spf13/cobra"
@@ -99,11 +102,12 @@ func (s *ipcKernelSpawner) Spawn(intent string, agent *agents.AgentInfo, opts co
 		Provider:        opts.Provider,
 		ReasoningEffort: opts.ReasoningEffort,
 		MaxTokens:       opts.MaxTokens,
-		TimeoutMs:       opts.TimeoutMs,
 		Tools:           opts.Tools,
+		Skills:          opts.Skills,
 		TraceID:         string(opts.TraceID),
 		ParentSpanID:    string(opts.ParentSpanID),
 		ProjectDir:      s.projectDir,
+		RnixEnv:         os.Getenv("RNIX_ENV"),
 		ComposeNode:     opts.ComposeNode,
 		ComposeDeps:     opts.ComposeDeps,
 		ComposeFile:     s.file,
@@ -185,6 +189,16 @@ func (s *ipcKernelSpawner) Wait(pid types.PID) (compose.ComposeExitStatus, error
 	return wr.status, wr.err
 }
 
+// Kill stops a node that ran out of time.
+func (s *ipcKernelSpawner) Kill(pid types.PID) error {
+	client, err := ipc.DialTimeout(s.socketPath, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.Kill(pid, types.SIGTERM, types.KillOriginCompose)
+}
+
 func (s *ipcKernelSpawner) GetProcessResult(pid types.PID) (string, bool) {
 	return s.results.Load(pid)
 }
@@ -217,6 +231,48 @@ func (s *ipcKernelSpawner) SeedHistorical(pid types.PID, result string, tokens i
 	if spanID != "" {
 		s.spanIDs.Store(pid, spanID)
 	}
+}
+
+// newComposeEngine builds the engine with what the daemon would use: the agents
+// and skills visible from the project, and the reputation of earlier runs.
+func newComposeEngine(spec *compose.ComposeSpec, spawner compose.KernelSpawner, projectDir string) (*compose.Engine, error) {
+	globalDir, err := config.GlobalDir()
+	if err != nil {
+		return nil, err
+	}
+	var agentDirs []string
+	if projectDir != "" {
+		agentDirs = append(agentDirs, filepath.Join(projectDir, ".rnix", "agents"))
+	}
+	agentDirs = append(agentDirs, filepath.Join(globalDir, "agents"))
+	var skillDirs []string
+	for _, scope := range config.ResolveSkillScopes(projectDir) {
+		skillDirs = append(skillDirs, scope.Path)
+	}
+
+	loadMCP := func(dir string) *mcp.MCPGlobalConfig {
+		path := filepath.Join(dir, "mcp.yaml")
+		if _, err := os.Stat(path); err != nil {
+			return nil
+		}
+		cfg, err := mcp.LoadMCPConfig(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[compose] warn: failed to load %s: %v\n", path, err)
+			return nil
+		}
+		return cfg
+	}
+	mcpCfg := loadMCP(globalDir)
+	if projectDir != "" {
+		mcpCfg = mcp.MergeGlobalConfig(mcpCfg, loadMCP(filepath.Join(projectDir, ".rnix")))
+	}
+	loader := agents.NewAgentLoader(agentDirs, skills.NewSkillLoader(skillDirs), mcpCfg)
+
+	var reputation *kernel.ReputationStore
+	if dataDir, err := config.DataDir(); err == nil {
+		reputation = kernel.NewReputationStore(filepath.Join(dataDir, "reputation"))
+	}
+	return compose.NewEngineWithReputation(spec, spawner, loader.Load, reputation)
 }
 
 // runComposeUp implements the `rnix compose up` command.
@@ -254,35 +310,8 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 	spawner := newIPCKernelSpawner(socketPath, cmp.Or(projectDir, cwd))
 	spawner.file = newComposeScope(flagComposeFile).file
 
-	// 5. Create AgentLoaderFunc (local loading)
-	globalDir, _ := config.GlobalDir()
-
-	var skillSearchDirs []string
-	var agentSearchDirs []string
-	if projectDir != "" {
-		skillSearchDirs = append(skillSearchDirs, filepath.Join(projectDir, ".rnix", "skills"))
-		agentSearchDirs = append(agentSearchDirs, filepath.Join(projectDir, ".rnix", "agents"))
-	}
-	skillSearchDirs = append(skillSearchDirs, filepath.Join(globalDir, "skills"))
-	agentSearchDirs = append(agentSearchDirs, filepath.Join(globalDir, "agents"))
-
-	skillLoader := skills.NewSkillLoader(skillSearchDirs)
-
-	// Load global MCP configuration (consistent with daemon behavior)
-	var mcpCfg *mcp.MCPGlobalConfig
-	mcpPath := filepath.Join(globalDir, "mcp.yaml")
-	if _, err := os.Stat(mcpPath); err == nil {
-		mcpCfg, err = mcp.LoadMCPConfig(mcpPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[compose] warn: failed to load %s: %v\n", mcpPath, err)
-		}
-	}
-
-	agentLoader := agents.NewAgentLoader(agentSearchDirs, skillLoader, mcpCfg)
-	agentLoaderFunc := compose.AgentLoaderFunc(agentLoader.Load)
-
 	// 5. Create Engine
-	engine, err := compose.NewEngine(spec, spawner, agentLoaderFunc)
+	engine, err := newComposeEngine(spec, spawner, projectDir)
 	if err != nil {
 		outputError(renderer, mode, "compose", err.Error(),
 			"compose engine creation failed", "check .rnix/compose.yaml for circular dependencies")
@@ -314,6 +343,7 @@ func runComposeUp(cmd *cobra.Command, args []string) error {
 		renderComposeJSON(renderer, results, execErr, spawner)
 	} else {
 		renderComposeResults(renderer, results, spawner)
+		renderComposeOutputs(renderer, spec, results, flagComposeFile)
 	}
 
 	// 10. Set exit code
@@ -336,15 +366,7 @@ func renderComposeResults(r *ui.Renderer, results []compose.ScheduleResult, spaw
 	total := len(results)
 	for i, res := range results {
 		idx := i + 1
-		if res.Err != nil {
-			if res.PID == 0 {
-				ui.RenderComposeProgress(r, res.Name, "skipped", idx, total, -1)
-			} else {
-				ui.RenderComposeProgress(r, res.Name, "failed", idx, total, res.ExitCode)
-			}
-		} else {
-			ui.RenderComposeProgress(r, res.Name, "done", idx, total, res.ExitCode)
-		}
+		ui.RenderComposeProgress(r, res.Name, res.Status(), idx, total, res.ExitCode)
 	}
 
 	// Enrich results with token data from the IPC spawner
@@ -360,6 +382,29 @@ func renderComposeResults(r *ui.Renderer, results []compose.ScheduleResult, spaw
 	}
 
 	ui.RenderComposeSummary(r, results, tokenMap)
+}
+
+// renderComposeOutputs shows what the workflow produced: the output of the nodes
+// nothing else consumes. The others are in the JSON output and in `rnix log`.
+func renderComposeOutputs(r *ui.Renderer, spec *compose.ComposeSpec, results []compose.ScheduleResult, composeFile string) {
+	if r.OutputMode == ui.ModeQuiet {
+		return
+	}
+	consumed := make(map[string]bool)
+	for _, agent := range spec.Agents {
+		for dep := range agent.DependsOn {
+			consumed[dep] = true
+		}
+	}
+	for _, res := range results {
+		if !consumed[res.Name] && res.Output != "" {
+			fmt.Fprintf(r.Writer, "\n%s\n%s\n", ui.KernelStyle.Render("["+res.Name+"]"), res.Output)
+		}
+	}
+	if i := slices.IndexFunc(results, func(res compose.ScheduleResult) bool { return res.Suspended }); i >= 0 {
+		fmt.Fprintf(r.Writer, "\n  %s was suspended and can go on:\n    rnix compose resume --node %s -f %s\n",
+			results[i].Name, results[i].Name, composeFile)
+	}
 }
 
 // renderComposeJSON outputs the compose results as JSON.

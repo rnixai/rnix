@@ -234,7 +234,7 @@ func (p *Process) GdbPause(reason string, hitBP *Breakpoint, extraArgs ...map[st
 	}
 	event := debug.NewEvent(p.PID, p.CreatedAt, "GdbPause", args)
 	if p.DebugChan != nil {
-		debug.EmitEvent(p.DebugChan, event)
+		p.debugDropped.Add(int64(debug.EmitEvent(p.DebugChan, event)))
 	}
 	var cancelled <-chan struct{}
 	if p.ctx != nil {

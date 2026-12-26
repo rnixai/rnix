@@ -5,9 +5,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +22,7 @@ const (
 	CodexDefaultSandboxMode = "workspace-write"
 	// CodexDefaultTimeout is the default timeout for a single Codex CLI invocation.
 	// Codex exec tasks with tool use can take several minutes.
-	CodexDefaultTimeout = 5 * time.Minute
+	CodexDefaultTimeout = CLIDefaultTimeout
 )
 
 // CodexCliDriver implements LLMDriver by invoking the Codex CLI (codex exec).
@@ -133,26 +133,51 @@ func NewCodexCliDriver(opts ...CodexCliOption) *CodexCliDriver {
 	return d
 }
 
+// codexItem is one entry of the thread (codex-rs exec/src/exec_events.rs).
+type codexItem struct {
+	ID      string `json:"id,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Command string `json:"command,omitempty"`
+	Status  string `json:"status,omitempty"`
+	// Codex 0.14x 实测 schema（调查 codex-cli-observability-parity）：
+	// command_execution 的输出字段是 aggregated_output（非 output），
+	// 另携带 exit_code；collab_tool_call（multi_agent_v2）携带 tool
+	// （wait/spawn_agent/...）；error item 携带 message。
+	AggregatedOutput string `json:"aggregated_output,omitempty"`
+	ExitCode         *int   `json:"exit_code,omitempty"`
+	Tool             string `json:"tool,omitempty"`
+	Message          string `json:"message,omitempty"`
+
+	Changes []codexFileChange `json:"changes,omitempty"` // file_change
+
+	// mcp_tool_call
+	Server    string          `json:"server,omitempty"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Result    *struct {
+		Content           []map[string]any `json:"content"`
+		StructuredContent json.RawMessage  `json:"structured_content"`
+	} `json:"result,omitempty"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+
+	Query  string          `json:"query,omitempty"`  // web_search
+	Action json.RawMessage `json:"action,omitempty"` // web_search
+	Items  json.RawMessage `json:"items,omitempty"`  // todo_list
+}
+
+type codexFileChange struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+}
+
 // codexStreamEvent represents a single JSONL event from `codex exec --json`.
 type codexStreamEvent struct {
-	Type     string `json:"type"`
-	ThreadID string `json:"thread_id,omitempty"`
-	Item     *struct {
-		ID      string `json:"id,omitempty"`
-		Type    string `json:"type,omitempty"`
-		Text    string `json:"text,omitempty"`
-		Command string `json:"command,omitempty"`
-		Status  string `json:"status,omitempty"`
-		// Codex 0.14x 实测 schema（调查 codex-cli-observability-parity）：
-		// command_execution 的输出字段是 aggregated_output（非 output），
-		// 另携带 exit_code；collab_tool_call（multi_agent_v2）携带 tool
-		// （wait/spawn_agent/...）；error item 携带 message。
-		AggregatedOutput string `json:"aggregated_output,omitempty"`
-		ExitCode         *int   `json:"exit_code,omitempty"`
-		Tool             string `json:"tool,omitempty"`
-		Message          string `json:"message,omitempty"`
-	} `json:"item,omitempty"`
-	Usage *struct {
+	Type     string     `json:"type"`
+	ThreadID string     `json:"thread_id,omitempty"`
+	Item     *codexItem `json:"item,omitempty"`
+	Usage    *struct {
 		InputTokens       int `json:"input_tokens"`
 		CachedInputTokens int `json:"cached_input_tokens,omitempty"`
 		OutputTokens      int `json:"output_tokens"`
@@ -168,10 +193,7 @@ type codexStreamEvent struct {
 
 // codexFailure classifies a failure message reported by codex.
 func codexFailure(msg string) error {
-	if code, sentinel := classifyCliError(msg); sentinel != nil {
-		return NewLLMError("codex", code, sentinel)
-	}
-	return NewLLMError("codex", 0, errors.New(msg))
+	return cliReportedError("codex", msg)
 }
 
 // Call executes a synchronous LLM request via the Codex CLI.
@@ -186,10 +208,12 @@ func (d *CodexCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse
 	defer cancel()
 
 	args := d.buildArgs(req, false)
+	prompt := d.buildPrompt(req)
 	cmd := d.cmdBuilder(ctx, d.cliCommand, args...)
 	configureCommandGrace(cmd, d.graceSec)
 	configureCommandDir(cmd, req.ProjectDir)
 	configureCommandRnixParentEnv(cmd, req)
+	cmd.Stdin = strings.NewReader(prompt)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -197,12 +221,12 @@ func (d *CodexCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse
 
 	// 56.3 raw capture: 在 buildArgs 之后、cmd.Run() 之前填 Request（保留请求形态
 	// 即便后续执行失败）；cmd.Run 返回后再填 Response（stdout/stderr 此时已为终态）。
-	// codex-cli 的 prompt 在 argv 里传（buildArgs 末尾 append），故 stdin="" 。
+	// codex-cli 的 prompt 走 stdin（argv 末尾是 "-"）。
 	sink := rawSinkFromContext(ctx)
 	var rawCap *vfs.RawCapture
 	if sink != nil {
 		rawCap = newCLIRawCapture()
-		fillCLIRequest(rawCap, d.cliCommand, args, "", nil)
+		fillCLIRequest(rawCap, d.cliCommand, args, prompt, nil)
 		sink.set(rawCap)
 	}
 
@@ -221,18 +245,14 @@ func (d *CodexCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMResponse
 	content := strings.TrimSpace(stdout.String())
 
 	if err != nil {
-		errMsg := strings.TrimSpace(stderr.String())
+		errMsg := cliErrorText(stderr.String())
 		if errMsg == "" {
 			errMsg = content
 		}
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("codex cli exited with error: %v", err)
 		}
-		code, sentinel := classifyCliError(errMsg)
-		if sentinel != nil {
-			return nil, NewLLMError("codex", code, sentinel)
-		}
-		return nil, NewLLMError("codex", 0, fmt.Errorf("cli error: %s", errMsg))
+		return nil, codexFailure(errMsg)
 	}
 
 	if content == "" {
@@ -260,10 +280,12 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 	ctx, idle, cancel := NewIdleTimer(parent, timeout)
 
 	args := d.buildArgs(req, true)
+	prompt := d.buildPrompt(req)
 	cmd := d.cmdBuilder(ctx, d.cliCommand, args...)
 	configureCommandGrace(cmd, d.graceSec)
 	configureCommandDir(cmd, req.ProjectDir)
 	configureCommandRnixParentEnv(cmd, req)
+	cmd.Stdin = strings.NewReader(prompt)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -280,7 +302,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 	}
 
 	// 56.3 raw capture（Stream 路径，裁决 7 时序铁律）：
-	//   1. 先填 Request（buildArgs 之后即可，prompt 在 argv 里 codex stdin="" ）
+	//   1. 先填 Request（buildArgs 之后即可，prompt 走 stdin）
 	//   2. tee stdoutPipe → rawStdoutBuf 累积原样 stream-json 字节
 	//   3. goroutine 末尾（scanner 循环之后、close(ch) 触发之前）显式 cmd.Wait
 	//      取 exit code → fillCLIResponse → sink.set；不塞 defer（LIFO 易错）
@@ -290,7 +312,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 	scannerSrc := io.Reader(stdoutPipe)
 	if sink != nil {
 		rawCap = newCLIRawCapture()
-		fillCLIRequest(rawCap, d.cliCommand, args, "", nil)
+		fillCLIRequest(rawCap, d.cliCommand, args, prompt, nil)
 		sink.set(rawCap)
 		scannerSrc = io.TeeReader(stdoutPipe, &rawStdoutBuf)
 	}
@@ -323,6 +345,7 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 		var turnFailure string // turn.failed message; "" = the turn did not fail
 		var lastErrorLine string
 		var scanErr error
+		items := codexItems{started: make(map[string]bool)}
 
 		scanner := newStreamScanner(scannerSrc)
 		for scanner.Scan() {
@@ -358,132 +381,16 @@ func (d *CodexCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan Str
 					return
 				}
 
-			case "item.started":
+			case "item.started", "item.updated", "item.completed":
 				if evt.Item == nil {
 					continue
 				}
-				switch evt.Item.Type {
-				case "command_execution":
-					se := StreamEvent{
-						Type:    "tool_call",
-						Content: "started",
-						Data: map[string]any{
-							"tool":    "shell",
-							"command": evt.Item.Command,
-							"call_id": evt.Item.ID,
-							"subtype": "started",
-						},
-					}
-					select {
-					case ch <- se:
-					case <-ctx.Done():
-						return
-					}
-				case "collab_tool_call":
-					// multi_agent_v2 协作工具（wait/spawn_agent/close_agent/...）。
-					// 作为 tool_call 接入使子代理编排在 steps/events 可见，且
-					// started 帧刷新 kernel heartbeat，避免长 wait 期间的 STALL
-					// 误报（调查 codex-cli-observability-parity R2/R3）。
-					tool := evt.Item.Tool
-					if tool == "" {
-						tool = "collab"
-					}
-					se := StreamEvent{
-						Type:    "tool_call",
-						Content: "started",
-						Data: map[string]any{
-							"tool":    tool,
-							"call_id": evt.Item.ID,
-							"subtype": "started",
-						},
-					}
-					select {
-					case ch <- se:
-					case <-ctx.Done():
-						return
-					}
-				}
-
-			case "item.completed":
-				if evt.Item == nil {
-					continue
-				}
-				switch evt.Item.Type {
-				case "agent_message":
+				if evt.Type == "item.completed" && evt.Item.Type == "agent_message" {
 					lastAgentMessage = evt.Item.Text
-					// subtype 标记消息级 content：kernel 据此落 events.jsonl，
-					// 而 API driver 的 token 级 content delta 仅刷 heartbeat。
-					select {
-					case ch <- StreamEvent{Type: "content", Content: evt.Item.Text, Data: map[string]any{"subtype": "agent_message"}}:
-					case <-ctx.Done():
-						return
-					}
-				case "command_execution":
-					// "result" 键对齐 kernel 的回填白名单（observe.go completed
-					// 分支读 result/tool_result）；输出取实测 schema 的
-					// aggregated_output。
-					data := map[string]any{
-						"tool":    "shell",
-						"command": evt.Item.Command,
-						"call_id": evt.Item.ID,
-						"result":  evt.Item.AggregatedOutput,
-						"subtype": "completed",
-					}
-					if evt.Item.ExitCode != nil {
-						data["exit_code"] = *evt.Item.ExitCode
-					}
-					se := StreamEvent{
-						Type:    "tool_call",
-						Content: "completed",
-						Data:    data,
-					}
+				}
+				for _, se := range items.events(evt.Type, evt.Item) {
 					select {
 					case ch <- se:
-					case <-ctx.Done():
-						return
-					}
-				case "reasoning":
-					select {
-					case ch <- StreamEvent{Type: "thinking", Content: evt.Item.Text}:
-					case <-ctx.Done():
-						return
-					}
-				case "collab_tool_call":
-					tool := evt.Item.Tool
-					if tool == "" {
-						tool = "collab"
-					}
-					se := StreamEvent{
-						Type:    "tool_call",
-						Content: "completed",
-						Data: map[string]any{
-							"tool":    tool,
-							"call_id": evt.Item.ID,
-							"result":  evt.Item.Status,
-							"subtype": "completed",
-						},
-					}
-					select {
-					case ch <- se:
-					case <-ctx.Done():
-						return
-					}
-				default:
-					// 未知 item 类型不再静默丢弃：以通用 "item" 事件透传，
-					// kernel 落 events.jsonl 留痕（如 error item 承载的
-					// multi_agent_v2 警告此前完全不可见）。
-					data := map[string]any{
-						"item_type": evt.Item.Type,
-						"call_id":   evt.Item.ID,
-					}
-					if evt.Item.Text != "" {
-						data["text"] = evt.Item.Text
-					}
-					if evt.Item.Message != "" {
-						data["message"] = evt.Item.Message
-					}
-					select {
-					case ch <- StreamEvent{Type: "item", Content: evt.Item.Type, Data: data}:
 					case <-ctx.Done():
 						return
 					}
@@ -630,7 +537,6 @@ func (d *CodexCliDriver) Info() DriverInfo {
 
 // buildArgs constructs CLI arguments for a Codex exec invocation.
 func (d *CodexCliDriver) buildArgs(req LLMRequest, jsonMode bool) []string {
-	prompt := d.buildPrompt(req)
 	args := []string{"exec", "--sandbox", d.resolveSandboxMode()}
 
 	if jsonMode {
@@ -651,6 +557,13 @@ func (d *CodexCliDriver) buildArgs(req LLMRequest, jsonMode bool) []string {
 		args = append(args, "-c", "model_reasoning_effort="+effort)
 	}
 
+	// Codex refuses to run outside a git repository unless told otherwise. The
+	// working directory was chosen by whoever ran the task, and the sandbox mode
+	// is what limits codex, so a plain directory is fine.
+	if !slices.Contains(d.extraArgs, "--skip-git-repo-check") {
+		args = append(args, "--skip-git-repo-check")
+	}
+
 	args = append(args, d.extraArgs...)
 
 	if req.Session != nil {
@@ -661,8 +574,9 @@ func (d *CodexCliDriver) buildArgs(req LLMRequest, jsonMode bool) []string {
 		args = append(args, sub, req.Session.ID)
 	}
 
-	// Prompt must be the last argument per `codex exec [OPTIONS] [PROMPT]`.
-	args = append(args, prompt)
+	// "-" makes codex read the prompt from stdin. As an argument it would fail
+	// from 128 KiB on, the Linux limit for a single one.
+	args = append(args, "-")
 
 	return args
 }

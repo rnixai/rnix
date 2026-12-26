@@ -36,7 +36,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -60,7 +59,7 @@ const MetaTokenContextWindow = 200000
 func RenderMetaSectionHeader(title string, width int) string {
 	dim := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted))
 	prefix := "── " + title + " "
-	used := utf8.RuneCountInString(prefix)
+	used := lipgloss.Width(prefix)
 	fillCount := max(width-used, 3)
 	return dim.Render(prefix + strings.Repeat("─", fillCount))
 }
@@ -114,6 +113,17 @@ func RenderTokenLine(label string, count, total int, totalLine bool) string {
 		count,
 		RenderTokenBar(count, total, 20),
 		pct)
+}
+
+// RenderTokenCount is RenderTokenLine for a count that must not be compared with
+// the context window, such as the sum over all turns of a CLI session.
+func RenderTokenCount(label string, count int, note string) string {
+	dim := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted))
+	line := fmt.Sprintf("%s %d", dim.Render(fmt.Sprintf("%10s", label)), count)
+	if note != "" {
+		line += "  " + dim.Render(note)
+	}
+	return line
 }
 
 // FormatThousands 在非负整数中插入千位分隔符（US locale: ","）。
@@ -250,10 +260,11 @@ const (
 	driverGemini    = "gemini"
 )
 
-// IsAnthropicDriver 判断 driver 是否为 Anthropic 原生接口（cached 不含在 input
-// 内 · hit rate 公式分母为 input + cached）。
-func IsAnthropicDriver(driverType string) bool {
-	return driverType == driverAnthropic
+// InputExcludesCache reports whether input_tokens of the driver leaves out the
+// tokens read from the cache. This is the usage format of the Anthropic API,
+// which the Claude CLI passes on as it is; every other driver counts them in.
+func InputExcludesCache(driverType string) bool {
+	return driverType == driverAnthropic || driverType == driverClaudeCLI
 }
 
 // IsCLIDriver 判断 driver 是否为 CLI 族（claude-cli / cursor-cli / codex-cli /
@@ -312,37 +323,16 @@ func RenderRateLine(label string, numerator, denominator int, suffix string) str
 	)
 }
 
-// ComputeCacheHitRate 按 driver 类型分支计算 cache hit rate。
+// ComputeCacheHitRate returns the share of the prompt that came from the cache,
+// and the prompt size it refers to: input + cached for drivers whose input leaves
+// out cached tokens (InputExcludesCache), input for all others, including unknown
+// ones. (0, 0) means there is nothing to show.
 //
-// 公式表：
-//
-//	driverType                                 公式               分母
-//	─────────────────────────────────────────────────────────────────
-//	openai / deepseek                         cached / input     input
-//	anthropic                                  cached/(in+cached) input+cached
-//	claude-cli / cursor-cli / codex-cli /      cached / input     input   (OpenAI fallback)
-//	qwen-cli / gemini
-//	空 / 未知                                  cached / input     input   (OpenAI fallback)
-//
-// 边界：input == 0 时返回 (0, 0)，调用方决定不渲染（与 RenderRateLine 配套）。
-// cached > denom（hit rate >100%）原值返回，由渲染层 clamp。
-//
-// 返回值：
-//   - rate: 命中率（0.0 ~ N · 不 clamp · 渲染层处理 >100%）
-//   - denom: 实际使用的分母（input 或 input+cached）
-//
-// Story 41.2 AC#2.
+// The rate is not clamped: above 1 the driver reports usage in another format.
 func ComputeCacheHitRate(driverType string, input, cached int) (rate float64, denom int) {
-	if input == 0 {
-		return 0, 0
-	}
-	switch driverType {
-	case driverAnthropic:
+	denom = input
+	if InputExcludesCache(driverType) {
 		denom = input + cached
-	default:
-		// openai / deepseek / CLI drivers / 空 / unknown
-		// → OpenAI 语义（input 已含 cached）
-		denom = input
 	}
 	if denom == 0 {
 		return 0, 0

@@ -26,7 +26,7 @@ func NewRecordManager(baseDir string) *RecordManager {
 
 // StartRecording starts a new recording session for the given PID.
 // Returns the recording ID or an error if the PID is already being recorded.
-func (m *RecordManager) StartRecording(pid types.PID, intent string) (string, error) {
+func (m *RecordManager) StartRecording(pid types.PID, uuid, intent string) (string, error) {
 	// Check-then-act with LoadOrStore to avoid creating orphan directories on disk.
 	// We use a sentinel-then-replace pattern: store a nil sentinel first to claim the slot,
 	// then create the Recorder and replace the sentinel.
@@ -34,7 +34,7 @@ func (m *RecordManager) StartRecording(pid types.PID, intent string) (string, er
 		return "", fmt.Errorf("record: PID %d is already being recorded", pid)
 	}
 
-	rec, err := NewRecorder(m.baseDir, pid, intent)
+	rec, err := NewRecorder(m.baseDir, pid, uuid, intent)
 	if err != nil {
 		return "", err
 	}

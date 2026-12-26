@@ -58,12 +58,8 @@ func runLog(cmd *cobra.Command, args []string) error {
 
 	client, err := ipc.Dial(ipc.SocketPath())
 	if err != nil {
-		renderer := ui.NewRenderer(w, mode)
-		ui.InitStyles(renderer.Profile)
-		ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-			"no active daemon (process not found)", "",
-			"rnix ps  to see active processes")
-		return nil
+		return fail(w, fmt.Sprintf("PID %d", pid),
+			"no active daemon (process not found)", "no logs to show", "rnix ps -a  to see all processes")
 	}
 	defer client.Close()
 
@@ -118,19 +114,16 @@ func runLog(cmd *cobra.Command, args []string) error {
 	select {
 	case err := <-errCh:
 		if err != nil && isNotFoundError(err) {
-			if renderer != nil {
-				ui.RenderError(renderer, fmt.Sprintf("PID %d", pid),
-					"process not found",
-					fmt.Sprintf("PID %d: does not exist or has exited", pid),
-					"rnix ps  to see active processes")
-			}
-			exitCode = 1
-		} else if !flagJSON {
-			if err == nil {
-				fmt.Fprintf(w, "\n[rnix log] detached from PID %d (process exited)\n", pid)
-			} else {
-				fmt.Fprintf(w, "\n[rnix log] detached from PID %d (error: %v)\n", pid, err)
-			}
+			return fail(w, fmt.Sprintf("PID %d", pid), "process not found",
+				fmt.Sprintf("PID %d: does not exist or has exited", pid),
+				fmt.Sprintf("rnix strace %d  to see the recorded events of a finished process", pid))
+		}
+		if err != nil {
+			return fail(w, fmt.Sprintf("PID %d", pid), err.Error(),
+				"the log stream ended early", "rnix ps -a  to see all processes")
+		}
+		if !flagJSON {
+			fmt.Fprintf(w, "\n[rnix log] detached from PID %d (process exited)\n", pid)
 		}
 	case <-logCtx.Done():
 		if !flagJSON {
@@ -175,7 +168,11 @@ func FormatLogEntry(r *ui.Renderer, lew ipc.LogEntryWire) string {
 
 	content := strings.TrimSpace(lew.Content)
 	if types.LogCategory(category) == types.LogTool && lew.ToolPath != "" {
-		content = lew.ToolPath + " → " + content
+		arrow := "→"
+		if ui.IsASCIIMode() {
+			arrow = "->"
+		}
+		content = lew.ToolPath + " " + arrow + " " + content
 	}
 
 	return fmt.Sprintf("[%s] %s %s", timeStr, styledCategory, content)

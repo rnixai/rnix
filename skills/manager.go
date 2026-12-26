@@ -4,11 +4,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/goccy/go-yaml"
+	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/kernel/memory"
 )
+
+// ToolCheck returns an error if the caller may not grant one of tools (tool names
+// or device paths) to a skill. Nil means that the caller has no limits.
+type ToolCheck func(tools []string) error
 
 // SkillManager handles runtime skill create/patch/delete operations.
 // Operations are scoped to the project-level .rnix/skills/ directory.
@@ -21,8 +27,35 @@ func NewSkillManager(projectSkillDir string) *SkillManager {
 	return &SkillManager{projectSkillDir: projectSkillDir}
 }
 
+// ProjectManager returns the SkillManager for the project at projectDir. Outside a
+// project there is none: creating .rnix would turn the directory into one.
+func ProjectManager(projectDir string) (*SkillManager, error) {
+	if projectDir == "" {
+		return nil, fmt.Errorf("skills can only be managed inside a project")
+	}
+	root := filepath.Join(projectDir, ".rnix")
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("skills can only be managed inside a project: %s has no .rnix directory (rnix init creates it)", projectDir)
+	}
+	return NewSkillManager(filepath.Join(root, "skills")), nil
+}
+
+// ProjectWriter creates the skills that are suggested after a process has ended,
+// in the project of that process. It implements memory.SkillWriter.
+type ProjectWriter struct{}
+
+// CreateSkill creates a skill without a limit on its tools: a skill only ever
+// narrows what the process that loads it may use.
+func (ProjectWriter) CreateSkill(projectDir, name, description, allowedTools, body string) error {
+	m, err := ProjectManager(projectDir)
+	if err != nil {
+		return err
+	}
+	return m.Create(name, description, allowedTools, body, nil)
+}
+
 // Create writes a new SKILL.md file after triple validation.
-func (m *SkillManager) Create(name, description, allowedTools, body string, callerDevices []string) error {
+func (m *SkillManager) Create(name, description, allowedTools, body string, allowed ToolCheck) error {
 	if err := validateSkillName(name); err != nil {
 		return err
 	}
@@ -32,16 +65,19 @@ func (m *SkillManager) Create(name, description, allowedTools, body string, call
 		return fmt.Errorf("skill %q already exists", name)
 	}
 
-	if err := m.tripleValidation(name, description, allowedTools, body, callerDevices); err != nil {
+	if err := m.tripleValidation(name, description, allowedTools, body, allowed); err != nil {
 		return err
 	}
 
-	content := renderSkillFile(name, description, allowedTools, body)
+	content, err := renderSkillFile(name, description, allowedTools, body)
+	if err != nil {
+		return err
+	}
 	return m.writeSkillFile(name, content)
 }
 
 // Patch updates the body of an existing SKILL.md, preserving frontmatter.
-func (m *SkillManager) Patch(name, newBody string, callerDevices []string) error {
+func (m *SkillManager) Patch(name, newBody string, allowed ToolCheck) error {
 	if err := validateSkillName(name); err != nil {
 		return err
 	}
@@ -65,12 +101,12 @@ func (m *SkillManager) Patch(name, newBody string, callerDevices []string) error
 		return fmt.Errorf("parse frontmatter: %w", err)
 	}
 
-	if err := m.tripleValidation(manifest.Name, manifest.Description, manifest.AllowedToolsRaw, newBody, callerDevices); err != nil {
+	if err := m.tripleValidation(manifest.Name, manifest.Description, manifest.AllowedToolsRaw, newBody, allowed); err != nil {
 		return err
 	}
 
-	content := renderSkillFile(manifest.Name, manifest.Description, manifest.AllowedToolsRaw, newBody)
-	return m.writeSkillFile(name, content)
+	// The frontmatter stays as it is, with fields that rnix does not know.
+	return m.writeSkillFile(name, "---\n"+frontmatter+"\n---\n\n"+newBody+"\n")
 }
 
 // Delete removes a skill directory. Only project-level skills can be deleted.
@@ -87,14 +123,8 @@ func (m *SkillManager) Delete(name string) error {
 	return os.RemoveAll(skillDir)
 }
 
-// CreateSkill implements the SkillWriter interface for writeback integration.
-// It creates a skill without permission boundary checks (system-level operation).
-func (m *SkillManager) CreateSkill(name, description, allowedTools, body string) error {
-	return m.Create(name, description, allowedTools, body, nil)
-}
-
 // tripleValidation performs security scan + frontmatter validation + permission boundary check.
-func (m *SkillManager) tripleValidation(name, description, allowedTools, body string, callerDevices []string) error {
+func (m *SkillManager) tripleValidation(name, description, allowedTools, body string, allowed ToolCheck) error {
 	// 1. Security scan (reuse kernel/memory scanner)
 	fullContent := body
 	if description != "" {
@@ -110,8 +140,11 @@ func (m *SkillManager) tripleValidation(name, description, allowedTools, body st
 	}
 
 	// 3. Permission boundary check
-	if err := validatePermissions(allowedTools, callerDevices); err != nil {
-		return fmt.Errorf("permission boundary: %w", err)
+	manifest := SkillManifest{AllowedToolsRaw: allowedTools}
+	if tools := manifest.AllowedTools(); allowed != nil && len(tools) > 0 {
+		if err := allowed(tools); err != nil {
+			return fmt.Errorf("permission boundary: %w", err)
+		}
 	}
 
 	return nil
@@ -122,7 +155,7 @@ func validateSkillName(name string) error {
 	if name == "" {
 		return fmt.Errorf("skill name is required")
 	}
-	if strings.Contains(name, "..") {
+	if name == "." || strings.Contains(name, "..") {
 		return fmt.Errorf("invalid skill name %q: path traversal not allowed", name)
 	}
 	if strings.ContainsAny(name, `/\`) {
@@ -205,51 +238,67 @@ func validateFrontmatter(name, description, allowedTools string) error {
 	return nil
 }
 
-// validatePermissions checks that requested tools don't exceed caller's AllowedDevices.
-func validatePermissions(allowedTools string, callerDevices []string) error {
-	if len(callerDevices) == 0 {
-		return nil // unrestricted mode, skip check
-	}
-	for tool := range strings.FieldsSeq(allowedTools) {
-		found := false
-		for _, d := range callerDevices {
-			if tool == d || strings.HasPrefix(tool, d+"/") || strings.HasPrefix(d, tool+"/") {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("tool %q not in caller's allowed devices %v", tool, callerDevices)
-		}
-	}
-	return nil
-}
-
 // renderSkillFile generates the complete SKILL.md content.
-func renderSkillFile(name, description, allowedTools, body string) string {
+func renderSkillFile(name, description, allowedTools, body string) (string, error) {
+	allowedTools = strings.Join(strings.Fields(allowedTools), " ")
 	var sb strings.Builder
 	sb.WriteString("---\n")
 	fmt.Fprintf(&sb, "name: %s\n", yamlQuoteIfNeeded(name))
 	fmt.Fprintf(&sb, "description: %s\n", yamlQuoteIfNeeded(description))
 	if allowedTools != "" {
-		fmt.Fprintf(&sb, "allowed-tools: %s\n", allowedTools)
+		fmt.Fprintf(&sb, "allowed-tools: %s\n", yamlQuoteIfNeeded(allowedTools))
 	}
 	sb.WriteString("---\n\n")
 	sb.WriteString(body)
 	sb.WriteString("\n")
-	return sb.String()
+
+	// A file that does not load again would be a skill that silently is not there.
+	content := sb.String()
+	var got SkillManifest
+	frontmatter, _, err := parseSKILLMD(content, false)
+	if err == nil {
+		err = yaml.Unmarshal([]byte(frontmatter), &got)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the skill cannot be stored: %w", err)
+	}
+	if got.Name != name || got.Description != description || got.AllowedToolsRaw != allowedTools {
+		return "", fmt.Errorf("the skill cannot be stored: its name, description or allowed tools contain characters that YAML changes")
+	}
+	return content, nil
 }
 
-// yamlQuoteIfNeeded wraps a string in double quotes if it contains characters
-// that would cause YAML parsing issues (colons, braces, brackets, etc.).
+// plainYAML matches text that needs no quotes in YAML.
+var plainYAML = regexp.MustCompile(`^[A-Za-z/][A-Za-z0-9 _./,()+-]*$`)
+
+// yamlQuoteIfNeeded returns s as a YAML scalar that reads back as the string s.
 func yamlQuoteIfNeeded(s string) string {
-	if strings.ContainsAny(s, `:{}[]#&*!|>'"` + "\n") {
-		// Escape backslashes and double quotes, then wrap in double quotes
-		escaped := strings.ReplaceAll(s, `\`, `\\`)
-		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-		return `"` + escaped + `"`
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "yes", "no", "on", "off", "y", "n":
+	default:
+		if plainYAML.MatchString(s) && !strings.HasSuffix(s, " ") {
+			return s
+		}
 	}
-	return s
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"', '\\':
+			sb.WriteByte('\\')
+			sb.WriteRune(r)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
 }
 
 // writeSkillFile creates the skill directory and writes the SKILL.md file.
@@ -259,7 +308,7 @@ func (m *SkillManager) writeSkillFile(name, content string) error {
 		return fmt.Errorf("create skill directory: %w", err)
 	}
 	skillPath := filepath.Join(skillDir, "SKILL.md")
-	if err := os.WriteFile(skillPath, []byte(content), 0o644); err != nil {
+	if err := atomicfile.Rewrite(skillPath, []byte(content)); err != nil {
 		return fmt.Errorf("write SKILL.md: %w", err)
 	}
 	return nil

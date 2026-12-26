@@ -18,6 +18,10 @@ import (
 //
 //	inspector → 搜索输入 → replay → modal guards → 3 层 Dispatcher
 func (m dashboardModel) dashboardKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The terminal is in raw mode, so this is the only way out in every state.
+	if msg.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
 	if m.viewMode == viewStepInspector {
 		return m.inspectorKey(msg)
 	}

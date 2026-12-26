@@ -228,6 +228,9 @@ func (k *KernelImpl) acquireProviderGate(ctx gocontext.Context, proc *Process, p
 	waitEmitted := false
 	for {
 		chunk := min(gateAcquireTimeout-waited, heartbeatRefreshInterval)
+		if !waitEmitted && waited < gateWaitEmitThreshold {
+			chunk = min(chunk, gateWaitEmitThreshold-waited) // report the wait on time
+		}
 		select {
 		case <-entry.slots:
 			return nil

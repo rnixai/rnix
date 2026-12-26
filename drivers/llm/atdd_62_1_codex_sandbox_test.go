@@ -140,8 +140,8 @@ func TestATDD_62_1_Task2_CodexSandboxMode_DefaultAndOrder(t *testing.T) {
 	if sandboxIdx > extraIdx {
 		t.Errorf("--sandbox (%d) must precede extraArgs (%d): %s", sandboxIdx, extraIdx, joined)
 	}
-	if capturedArgs[len(capturedArgs)-1] != prompt {
-		t.Errorf("prompt must be the trailing arg, got args: %s", joined)
+	if capturedArgs[len(capturedArgs)-1] != "-" {
+		t.Errorf("the stdin marker must be the trailing arg, got args: %s", joined)
 	}
 }
 

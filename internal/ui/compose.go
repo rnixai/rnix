@@ -9,18 +9,8 @@ import (
 
 	"github.com/rnixai/rnix/compose"
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/rnixai/rnix/kernel"
 )
-
-// composeAgentStatus determines the display status for a compose agent result.
-func composeAgentStatus(r compose.ScheduleResult) string {
-	if r.Err != nil {
-		if r.PID == 0 && strings.Contains(r.Err.Error(), "upstream dependency failed") {
-			return "skipped"
-		}
-		return "failed"
-	}
-	return "done"
-}
 
 // RenderComposeProgress outputs a real-time progress line for a compose agent.
 // Format: [compose] [N/total] name: status (exit_code)
@@ -59,6 +49,28 @@ func RenderComposeHeader(r *Renderer, intent string) {
 	fmt.Fprintf(r.Writer, "%s Starting orchestration: %q\n", prefix, intent)
 }
 
+// composeWallClock returns the time from the first agent's start to the last
+// one's end. Agents of a layer run in parallel, so adding up their durations
+// would count the same minutes several times. Results without a start time
+// (agents that never ran) take no time.
+func composeWallClock(results []compose.ScheduleResult) time.Duration {
+	var first, last time.Time
+	var untimed time.Duration
+	for _, res := range results {
+		if res.StartedAt.IsZero() {
+			untimed = max(untimed, res.Duration)
+			continue
+		}
+		if first.IsZero() || res.StartedAt.Before(first) {
+			first = res.StartedAt
+		}
+		if end := res.StartedAt.Add(res.Duration); end.After(last) {
+			last = end
+		}
+	}
+	return max(last.Sub(first), untimed)
+}
+
 // RenderComposeSummary outputs the compose orchestration summary table.
 func RenderComposeSummary(r *Renderer, results []compose.ScheduleResult, tokenMap map[string]int) {
 	if r.OutputMode == ModeQuiet {
@@ -70,10 +82,10 @@ func RenderComposeSummary(r *Renderer, results []compose.ScheduleResult, tokenMa
 
 	// Calculate counts
 	var succeeded, failed, skipped int
-	var totalDuration time.Duration
+	totalDuration := composeWallClock(results)
 	var totalTokens int
 	for _, res := range results {
-		status := composeAgentStatus(res)
+		status := res.Status()
 		switch status {
 		case "done":
 			succeeded++
@@ -82,7 +94,6 @@ func RenderComposeSummary(r *Renderer, results []compose.ScheduleResult, tokenMa
 		case "skipped":
 			skipped++
 		}
-		totalDuration += res.Duration
 		if tokenMap != nil {
 			totalTokens += tokenMap[res.Name]
 		}
@@ -90,17 +101,18 @@ func RenderComposeSummary(r *Renderer, results []compose.ScheduleResult, tokenMa
 	total := len(results)
 
 	// Header
+	line := r.Sym("─")
 	fmt.Fprintf(r.Writer, "  %-16s %-10s %-6s %-8s %s\n", "Agent", "Status", "Exit", "Tokens", "Duration")
 	fmt.Fprintf(r.Writer, "  %-16s %-10s %-6s %-8s %s\n",
-		strings.Repeat("\u2500", 16),
-		strings.Repeat("\u2500", 10),
-		strings.Repeat("\u2500", 6),
-		strings.Repeat("\u2500", 8),
-		strings.Repeat("\u2500", 8))
+		strings.Repeat(line, 16),
+		strings.Repeat(line, 10),
+		strings.Repeat(line, 6),
+		strings.Repeat(line, 8),
+		strings.Repeat(line, 8))
 
 	// Rows
 	for _, res := range results {
-		status := composeAgentStatus(res)
+		status := res.Status()
 
 		exitStr := fmt.Sprintf("%d", res.ExitCode)
 		durStr := fmt.Sprintf("%.1fs", res.Duration.Seconds())
@@ -128,11 +140,36 @@ func RenderComposeSummary(r *Renderer, results []compose.ScheduleResult, tokenMa
 			styledStatus = WarningStyle.Render(status)
 		}
 
-		fmt.Fprintf(r.Writer, "  %-16s %-10s %-6s %-8s %s\n", res.Name, styledStatus, exitStr, tokenStr, durStr)
+		styledStatus += strings.Repeat(" ", max(10-len(status), 0)) // the style adds invisible bytes
+		fmt.Fprintf(r.Writer, "  %s %s %-6s %-8s %s\n", PadRight(res.Name, 16), styledStatus, exitStr, tokenStr, durStr)
+	}
+
+	// What went wrong, and how the agents did against their sla.
+	fmt.Fprintln(r.Writer)
+	for _, res := range results {
+		if res.Err != nil {
+			fmt.Fprintf(r.Writer, "  %s: %v\n", res.Name, res.Err)
+		}
+		if res.SLAResult == nil {
+			continue
+		}
+		verdict := "met"
+		if !res.SLAResult.Passed {
+			verdict = "not met"
+		}
+		var checks []string
+		for _, c := range res.SLAResult.Checks {
+			if !c.Passed {
+				checks = append(checks, fmt.Sprintf("%s: %s, limit %s", c.Name, c.Actual, c.Limit))
+			}
+		}
+		if len(checks) > 0 {
+			verdict += " (" + strings.Join(checks, "; ") + ")"
+		}
+		fmt.Fprintf(r.Writer, "  %s: sla %s\n", res.Name, verdict)
 	}
 
 	// Footer
-	fmt.Fprintln(r.Writer)
 	fmt.Fprintf(r.Writer, "  Total: %d agents | %d succeeded | %d failed | %d skipped\n",
 		total, succeeded, failed, skipped)
 	fmt.Fprintf(r.Writer, "  Tokens: %s | Duration: %.1fs\n", formatTokenCount(totalTokens), totalDuration.Seconds())
@@ -171,6 +208,11 @@ type composeJSONAgent struct {
 	ExitCode   int    `json:"exit_code"`
 	TokensUsed int    `json:"tokens_used"`
 	ElapsedMs  int64  `json:"elapsed_ms"`
+	Error      string `json:"error,omitempty"`
+	Output     string `json:"output,omitempty"`
+	Suspended  bool   `json:"suspended,omitempty"`
+
+	SLA *kernel.SLAResult `json:"sla,omitempty"`
 }
 
 // composeJSONSummary is the JSON summary section.
@@ -199,11 +241,11 @@ type composeJSONResponse struct {
 func RenderComposeSummaryJSON(r *Renderer, results []compose.ScheduleResult, tokenMap map[string]int) {
 	agentEntries := make([]composeJSONAgent, 0, len(results))
 	var succeeded, failed, skipped int
-	var totalElapsedMs int64
+	totalElapsedMs := composeWallClock(results).Milliseconds()
 	var totalTokens int
 
 	for _, res := range results {
-		status := composeAgentStatus(res)
+		status := res.Status()
 		switch status {
 		case "done":
 			succeeded++
@@ -214,7 +256,6 @@ func RenderComposeSummaryJSON(r *Renderer, results []compose.ScheduleResult, tok
 		}
 
 		elapsedMs := res.Duration.Milliseconds()
-		totalElapsedMs += elapsedMs
 
 		tokensUsed := 0
 		if tokenMap != nil {
@@ -222,17 +263,25 @@ func RenderComposeSummaryJSON(r *Renderer, results []compose.ScheduleResult, tok
 		}
 		totalTokens += tokensUsed
 
+		var errText string
+		if res.Err != nil {
+			errText = res.Err.Error()
+		}
 		agentEntries = append(agentEntries, composeJSONAgent{
 			Name:       res.Name,
 			Status:     status,
 			ExitCode:   res.ExitCode,
 			TokensUsed: tokensUsed,
 			ElapsedMs:  elapsedMs,
+			Error:      errText,
+			Output:     res.Output,
+			Suspended:  res.Suspended,
+			SLA:        res.SLAResult,
 		})
 	}
 
 	resp := composeJSONResponse{
-		OK: true,
+		OK: succeeded == len(results),
 		Data: composeJSONData{
 			Agents: agentEntries,
 			Summary: composeJSONSummary{
@@ -305,10 +354,10 @@ func RenderComposeDownSummary(r *Renderer, killed []ComposeDownEntry, skipped []
 	prefix := KernelStyle.Render("[compose]")
 
 	for _, entry := range killed {
-		fmt.Fprintf(r.Writer, "%s PID %d: killed (SIGTERM) — %q\n", prefix, entry.PID, entry.Intent)
+		fmt.Fprintf(r.Writer, r.Sym("%s PID %d: killed (SIGTERM) — %q\n"), prefix, entry.PID, entry.Intent)
 	}
 	for _, entry := range skipped {
-		fmt.Fprintf(r.Writer, "%s PID %d: skipped (already completed) — %q\n", prefix, entry.PID, entry.Intent)
+		fmt.Fprintf(r.Writer, r.Sym("%s PID %d: skipped (already completed) — %q\n"), prefix, entry.PID, entry.Intent)
 	}
 	for _, errMsg := range errors {
 		fmt.Fprintf(r.Writer, "%s %s: %s\n", prefix, ErrorStyle.Render("error"), errMsg)

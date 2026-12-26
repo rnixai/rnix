@@ -128,6 +128,7 @@ type InspectorState struct {
 	Lens           Lens
 	Viewports      [LensCount]viewport.Model
 	Contents       [LensCount]string
+	Stale          [LensCount]bool // the lens must be rendered again before it is shown
 	PrevMode       int // cmd/rnix.viewMode 数值（int 存储 · 见包级注释）
 	Fetching       bool
 	SystemExpanded bool

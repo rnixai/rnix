@@ -963,23 +963,12 @@ func TestAnthropicDriver_CacheControl_MessageHistory_MultiTurn(t *testing.T) {
 	if len(params.Messages) != 3 {
 		t.Fatalf("len(Messages) = %d, want 3", len(params.Messages))
 	}
-	// Second-to-last message (index 1, assistant) should have CacheControl
-	secondToLast := params.Messages[1]
-	if len(secondToLast.Content) == 0 {
-		t.Fatal("secondToLast has no content blocks")
-	}
-	cc := secondToLast.Content[len(secondToLast.Content)-1].GetCacheControl()
-	if cc == nil {
-		t.Fatal("last block of second-to-last message has no CacheControl field")
-	}
-	if cc.Type != "ephemeral" {
-		t.Errorf("second-to-last message CacheControl.Type = %q, want ephemeral", cc.Type)
-	}
-	// Last message should NOT have CacheControl
-	lastMsg := params.Messages[2]
-	for i, block := range lastMsg.Content {
-		if bcc := block.GetCacheControl(); bcc != nil && bcc.Type != "" {
-			t.Errorf("last message block[%d] has CacheControl.Type = %q, want empty", i, bcc.Type)
+	// The breakpoint sits on the last message, so the next request of a tool loop
+	// reads all of this one from the cache.
+	for i, msg := range params.Messages {
+		cc := msg.Content[len(msg.Content)-1].GetCacheControl()
+		if marked := cc != nil && cc.Type == "ephemeral"; marked != (i == 2) {
+			t.Errorf("message %d: cache breakpoint = %v", i, marked)
 		}
 	}
 }

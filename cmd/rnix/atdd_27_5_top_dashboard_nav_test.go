@@ -97,18 +97,6 @@ func TestATDD_27_5_AC1_Enter_ReturnsQuitCmd(t *testing.T) {
 	}
 }
 
-func TestATDD_27_5_AC1_Enter_DoesNotSetDetailPID(t *testing.T) {
-	m := newTopNavModel()
-	m.cursor = 1
-
-	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	um := updated.(topModel)
-
-	if um.detailPID != 0 {
-		t.Errorf("AC-1: detailPID should remain 0 after Enter (dashboard jump), got %d", um.detailPID)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // AC-2: dashboard --pid auto-focuses treeCursor
 // ---------------------------------------------------------------------------
@@ -237,55 +225,5 @@ func TestATDD_27_5_AC6_HelpLine_NoDetailsLabel(t *testing.T) {
 
 	if strings.Contains(v.Content, "[Enter] Details") {
 		t.Error("AC-6: help line should not use old '[Enter] Details' text")
-	}
-}
-
-func TestATDD_27_5_AC6_DetailView_HelpLine_NoEnterDashboard(t *testing.T) {
-	m := newTopNavModel()
-	m.detailPID = 1
-
-	v := m.View()
-
-	if strings.Contains(strings.ToLower(v.Content), "enter") && strings.Contains(strings.ToLower(v.Content), "dashboard") {
-		t.Error("AC-6: detail view help should not show Enter→dashboard hint")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// AC-7: Enter in detail view → no dashboard jump
-// ---------------------------------------------------------------------------
-
-func TestATDD_27_5_AC7_DetailView_Enter_NoDashboardJump(t *testing.T) {
-	m := newTopNavModel()
-	m.detailPID = 1
-
-	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	um := updated.(topModel)
-
-	if um.launchDashboardPID != 0 {
-		t.Errorf("AC-7: launchDashboardPID should be 0 in detail view, got %d", um.launchDashboardPID)
-	}
-}
-
-func TestATDD_27_5_AC7_DetailView_Enter_ReturnsNilCmd(t *testing.T) {
-	m := newTopNavModel()
-	m.detailPID = 1
-
-	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-
-	if cmd != nil {
-		t.Error("AC-7: Enter in detail view should not return a command (no quit)")
-	}
-}
-
-func TestATDD_27_5_AC7_DetailView_StaysInDetail(t *testing.T) {
-	m := newTopNavModel()
-	m.detailPID = 1
-
-	updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	um := updated.(topModel)
-
-	if um.detailPID != 1 {
-		t.Errorf("AC-7: detailPID should stay at 1 in detail view, got %d", um.detailPID)
 	}
 }

@@ -5,7 +5,7 @@ Thanks for your interest in contributing to Rnix! This document covers the guide
 ## Prerequisites
 
 - **Go 1.26+**
-- **golangci-lint** — `go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest`
+- **golangci-lint** — `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.9.0`
 - **At least one LLM provider** for integration testing (see [Configuration Guide](https://rnix.ai/guide/configuration))
 
 ## Quick Start
@@ -94,7 +94,7 @@ This validates the version is semver, checks the working tree is clean, verifies
 make publish VERSION=0.10.1
 ```
 
-This pushes the tag. That is the only outward action it takes. The pushed `v*` tag triggers the **Release** workflow, which runs the test suite, then GoReleaser builds the cross-platform archives + checksums and creates the GitHub release. Release notes are pulled from the matching `CHANGELOG.md` section; if no section exists, GoReleaser falls back to generating notes from commits and the workflow logs a warning.
+This must run on `main`. It pushes `main`, waits for the **Test Pipeline** run of that commit to pass, and then pushes the tag. The pushed `v*` tag triggers the **Release** workflow, which runs the test suite, then GoReleaser builds the cross-platform archives + checksums and creates the GitHub release. Release notes are pulled from the matching `CHANGELOG.md` section; if no section exists, GoReleaser falls back to generating notes from commits and the workflow logs a warning.
 
 Watch the run to completion:
 

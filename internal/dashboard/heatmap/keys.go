@@ -85,9 +85,6 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 			return modes
 		},
 	}
-	l.Docs["="] = ui.KeyDoc{Key: "=", Description: "Absolute scale"}
-	l.Docs["%"] = ui.KeyDoc{Key: "%", Description: "Relative scale"}
-	l.Docs["t"] = ui.KeyDoc{Key: "t", Description: "Toggle totals"}
-	l.Docs["f"] = ui.KeyDoc{Key: "f", Description: "Filter by segment kind"}
+	l.Docs["enter"] = ui.KeyDoc{Key: "enter", Description: "Show / hide segment details"}
 	return l
 }

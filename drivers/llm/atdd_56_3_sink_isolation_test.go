@@ -51,7 +51,8 @@ func TestATDD_56_3_INT001_CLI_ConcurrentNoCrossTalk(t *testing.T) {
 				errCh <- &workerErr{idx: idx, msg: "argv not []string"}
 				return
 			}
-			argvJoined := strings.Join(argv, " ")
+			stdin, _ := cap.Request["stdin"].(string) // the prompt
+			argvJoined := strings.Join(argv, " ") + " " + stdin
 			if !strings.Contains(argvJoined, sentinel) {
 				errCh <- &workerErr{idx: idx, msg: "missing self sentinel in argv: " + argvJoined}
 				return

@@ -18,6 +18,7 @@ import (
 
 type mockSkillWriter struct {
 	createCalls     int
+	lastProjectDir  string
 	lastCreateName  string
 	lastCreateDesc  string
 	lastCreateTools string
@@ -25,8 +26,9 @@ type mockSkillWriter struct {
 	createErr       error
 }
 
-func (m *mockSkillWriter) CreateSkill(name, description, allowedTools, body string) error {
+func (m *mockSkillWriter) CreateSkill(projectDir, name, description, allowedTools, body string) error {
 	m.createCalls++
+	m.lastProjectDir = projectDir
 	m.lastCreateName = name
 	m.lastCreateDesc = description
 	m.lastCreateTools = allowedTools
@@ -141,11 +143,11 @@ func TestWritebackWorker_AnalyzeForSkill_Diverse(t *testing.T) {
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read file"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run command"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "write file"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "verify"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read file"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run command"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write file"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "verify"},
 		{"step": 6, "action": "complete", "summary": "done"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
@@ -170,11 +172,11 @@ func TestWritebackWorker_AnalyzeForSkill_TooFewUnique(t *testing.T) {
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/fs", "summary": "write"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/shell", "summary": "run"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "read again"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "run again"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read again"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run again"},
 		{"step": 6, "action": "complete", "summary": "done"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
@@ -199,9 +201,9 @@ func TestWritebackWorker_AnalyzeForSkill_TooFewTotal(t *testing.T) {
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze"},
 		{"step": 4, "action": "complete", "summary": "done"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
@@ -269,17 +271,20 @@ func TestWritebackWorker_ProcessJob_SkillSuggestion(t *testing.T) {
 
 	// Create diverse tool call data
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read config"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run deploy"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze result"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "write report"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "verify status"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read config"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run deploy"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze result"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write report"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "verify status"},
 		{"step": 6, "action": "complete", "summary": "done"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
-	w.processJob(writebackJob{UUID: "skill-test", StepsDir: stepsDir})
+	w.processJob(writebackJob{UUID: "skill-test", StepsDir: stepsDir, ProjectDir: "/work/proj"})
 
+	if sw.lastProjectDir != "/work/proj" {
+		t.Errorf("skill created in project %q", sw.lastProjectDir)
+	}
 	// SkillWriter.CreateSkill should have been called
 	if sw.createCalls == 0 {
 		t.Error("expected SkillWriter.CreateSkill to be called for skill-worthy process")
@@ -313,11 +318,11 @@ func TestWritebackWorker_ProcessJob_SkillSuggestion_Skip(t *testing.T) {
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "write"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "verify"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "verify"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
@@ -352,11 +357,11 @@ func TestWritebackWorker_ProcessJob_SkillSuggestion_LLMFailure(t *testing.T) {
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "write"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "verify"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "verify"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 
@@ -398,11 +403,11 @@ func TestWritebackWorker_ProcessJob_SkillSuggestion_SecurityReject(t *testing.T)
 	}
 
 	steps := []map[string]any{
-		{"step": 1, "action": "tool_call", "tool": "/dev/fs", "summary": "read"},
-		{"step": 2, "action": "tool_call", "tool": "/dev/shell", "summary": "run"},
-		{"step": 3, "action": "tool_call", "tool": "/dev/llm/claude", "summary": "analyze"},
-		{"step": 4, "action": "tool_call", "tool": "/dev/fs", "summary": "write"},
-		{"step": 5, "action": "tool_call", "tool": "/dev/shell", "summary": "verify"},
+		{"step": 1, "action": "tool_call", "tool_path": "/dev/fs", "summary": "read"},
+		{"step": 2, "action": "tool_call", "tool_path": "/dev/shell", "summary": "run"},
+		{"step": 3, "action": "tool_call", "tool_path": "/dev/llm/claude", "summary": "analyze"},
+		{"step": 4, "action": "tool_call", "tool_path": "/dev/fs", "summary": "write"},
+		{"step": 5, "action": "tool_call", "tool_path": "/dev/shell", "summary": "verify"},
 	}
 	writeStepsWithToolPaths(t, stepsDir, steps)
 

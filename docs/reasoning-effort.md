@@ -8,7 +8,7 @@ effort 的最终生效值在 spawn 时按以下顺序解析，与 `model` 同构
 
 | 级别 | 来源 | 入口 | 说明 |
 |------|------|------|------|
-| 1（最高） | per-spawn override | CLI `rnix spawn --effort`、compose.yaml 节点、intent | 归一到 `opts.ReasoningEffort`，单次生效 |
+| 1（最高） | per-spawn override | CLI `--reasoning-effort`（`rnix -i`、`rnix run` 等）、AgentShell `spawn --effort=`、compose.yaml 的 `reasoning_effort` | 归一到 `opts.ReasoningEffort`，单次生效 |
 | 2 | **agent 清单默认** | `lib/agents/{name}/agent.yaml` 的 `models.reasoning_effort` | 该 agent 的「思考强度」身份默认值 |
 | 3 | driver 实例默认 | `providers.yaml` 的 `reasoning_effort` | 该 provider 实例的兜底值 |
 | 4（兜底） | 透传 `""` | — | 不下发该字段，落到 API/CLI 原生默认 |
@@ -259,7 +259,7 @@ providers:
 
 Claude 5.x 的思考块绑定了产出时的前缀。rnix 自己改写前缀之后（compact、上下文擦除、specialize、resume 等），只有在下面的条件下，内核才能主动让 API 丢弃失效的思考块：
 
-- 对话步骤（reasonStep）：任一级设置了 `reasoning_effort`（providers.yaml、agent.yaml、`--effort`），或者 providers.yaml 配了 `thinking_mode: adaptive`；
+- 对话步骤（reasonStep）：任一级设置了 `reasoning_effort`（providers.yaml、agent.yaml、`--reasoning-effort`），或者 providers.yaml 配了 `thinking_mode: adaptive`；
 - compact：只认 providers.yaml 中的 `reasoning_effort` / `thinking_mode`；
 - 端点必须是官方 API，或者配了 `thinking_binding: error`。
 

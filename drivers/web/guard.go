@@ -1,7 +1,7 @@
 package web
 
 import (
-	"crypto/tls"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -25,6 +25,9 @@ var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
 // it. Unless allowPrivate is set it refuses loopback and private networks;
 // link-local addresses, where cloud machines serve credentials, always.
 //
+// Behind a proxy it checks the address that the proxy is told to connect to, see
+// fetchTransport.
+//
 // 198.18.0.0/15 is allowed: local proxies in fake-IP mode resolve every name to it.
 func NewFetchClient(allowPrivate bool) *http.Client {
 	dialer := &net.Dialer{
@@ -38,21 +41,18 @@ func NewFetchClient(allowPrivate bool) *http.Client {
 			return checkAddress(ap.Addr(), allowPrivate)
 		},
 	}
+	direct := transport()
+	direct.DialContext = dialer.DialContext
 	return &http.Client{
 		Timeout: httpTimeout,
-		Transport: &http.Transport{
-			DialContext:     dialer.DialContext,
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		Transport: &fetchTransport{
+			direct: direct,
+			proxy:  http.ProxyFromEnvironment,
+			lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			},
+			allowPrivate: allowPrivate,
 		},
-	}
-}
-
-// defaultHTTPClient is for search backends. The operator configures them, and
-// they may well run on this machine.
-func defaultHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout:   httpTimeout,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
 	}
 }
 

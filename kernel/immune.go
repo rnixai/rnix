@@ -434,6 +434,7 @@ type BehaviorCollector struct {
 	syscallCounts map[string]int
 	deviceAccess  map[string]struct{}
 	reported      map[string]int // syscall → count at the last alert
+	partial       bool           // counts miss what happened before a restart; see OnProcessResume
 }
 
 // realertFactor is how far a count must grow past the last alert before the
@@ -1039,6 +1040,38 @@ func (d *ImmuneDaemon) OnProcessStart(pid types.PID, agentTemplate, projectID st
 	d.collectors[pid] = NewBehaviorCollector(pid, agentTemplate, projectID)
 }
 
+// OnProcessResume is OnProcessStart for a process restored from disk. If it
+// replaces an instance that is still being monitored (oldPID, else 0), it takes
+// over that instance's counts. Otherwise the calls made before are unknown: the
+// process is monitored, but its counts do not enter the baseline, which
+// describes whole runs.
+func (d *ImmuneDaemon) OnProcessResume(oldPID, pid types.PID, agentTemplate, projectID string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	old := d.collectors[oldPID]
+	delete(d.collectors, oldPID)
+	delete(d.alerts, oldPID)
+	if old != nil {
+		old.mu.Lock()
+		old.pid = pid
+		old.mu.Unlock()
+		d.collectors[pid] = old
+	}
+	d.mu.Unlock()
+	if old != nil {
+		return
+	}
+
+	d.OnProcessStart(pid, agentTemplate, projectID)
+	d.mu.Lock()
+	if c := d.collectors[pid]; c != nil {
+		c.partial = true
+	}
+	d.mu.Unlock()
+}
+
 // AgentTemplateForPID resolves the agent template name registered for pid via
 // OnProcessStart. Returns "" if d is nil, the pid has no collector, or the
 // collector is nil. Used by spawn/Send cooperation feed injection points to map
@@ -1197,7 +1230,7 @@ func (d *ImmuneDaemon) OnProcessExit(pid types.PID, tokensUsed int, exitNormal b
 	}
 	d.mu.Unlock()
 
-	if !ok {
+	if !ok || collector.partial {
 		return
 	}
 

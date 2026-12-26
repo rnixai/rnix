@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/rnixai/rnix/internal/jsonnum"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/xsync"
 )
@@ -33,6 +34,24 @@ type ToolCall struct {
 	Input map[string]any `json:"input,omitempty"`
 }
 
+// UnmarshalJSON keeps integers in Input that float64 would round.
+func (tc *ToolCall) UnmarshalJSON(data []byte) error {
+	type plain ToolCall
+	aux := struct {
+		*plain
+		Input json.RawMessage `json:"input"`
+	}{plain: (*plain)(tc)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.Input) == 0 {
+		return nil
+	}
+	input, err := jsonnum.Object(aux.Input)
+	tc.Input = input
+	return err
+}
+
 // ReasoningBlock carries a single thinking-mode content block across context
 // persistence and round-trips. Type selects the provider shape:
 //   - "thinking" / "redacted_thinking": Anthropic-style (Signature, Data)
@@ -53,6 +72,7 @@ type Message struct {
 	Role            Role             `json:"role"`
 	Content         string           `json:"content"`
 	ToolCallID      string           `json:"tool_call_id,omitempty"`
+	IsError         bool             `json:"is_error,omitempty"` // RoleTool: the call failed
 	ToolCalls       []ToolCall       `json:"tool_calls,omitempty"`
 	ReasoningBlocks []ReasoningBlock `json:"reasoning_blocks,omitempty"`
 	Reasoning       string           `json:"reasoning,omitempty"`
@@ -458,6 +478,15 @@ func (m *Manager) AppendMessage(cid types.CtxID, role Role, content string) erro
 
 // AppendToolResult appends a tool execution result message.
 func (m *Manager) AppendToolResult(cid types.CtxID, toolCallID string, content string) error {
+	return m.appendToolResult(cid, toolCallID, content, false)
+}
+
+// AppendToolError is AppendToolResult for a failed call.
+func (m *Manager) AppendToolError(cid types.CtxID, toolCallID string, content string) error {
+	return m.appendToolResult(cid, toolCallID, content, true)
+}
+
+func (m *Manager) appendToolResult(cid types.CtxID, toolCallID string, content string, isError bool) error {
 	ctx, err := m.getContext("AppendToolResult", cid)
 	if err != nil {
 		return err
@@ -479,6 +508,7 @@ func (m *Manager) AppendToolResult(cid types.CtxID, toolCallID string, content s
 		Role:       RoleTool,
 		Content:    content,
 		ToolCallID: toolCallID,
+		IsError:    isError,
 	})
 	return nil
 }

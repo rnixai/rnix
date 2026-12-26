@@ -7,20 +7,16 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/rnixai/rnix/agents"
 	"github.com/rnixai/rnix/compose"
-	"github.com/rnixai/rnix/drivers/mcp"
 	"github.com/rnixai/rnix/internal/config"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/internal/ui"
 	"github.com/rnixai/rnix/ipc"
-	"github.com/rnixai/rnix/skills"
 	"github.com/rnixai/rnix/vfs"
 	"github.com/spf13/cobra"
 )
@@ -134,8 +130,12 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// 6. Idempotent: the latest target succeeded. AC#5.
-	if isComposeProcIdempotent(target) {
+	// 6. Idempotent: the latest target succeeded. AC#5. It may have done so after
+	// `compose up` gave up on it, for example once a quota was available again;
+	// then what depends on it is still to run.
+	downstream := downstreamComposeNodes(spec, flagComposeResumeNode)
+	succeeded := isComposeProcIdempotent(target)
+	if succeeded && !downstreamNeverStarted(scope.only(procs), downstream, target) {
 		if mode == ui.ModeJSON {
 			payload := map[string]any{
 				"ok":           true,
@@ -155,7 +155,6 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	}
 
 	// 7. --dry-run: print plan only (AC#8)
-	downstream := downstreamComposeNodes(spec, flagComposeResumeNode)
 	if flagComposeResumeDryRun {
 		if mode == ui.ModeJSON {
 			downstreamEntries := make([]dsEntry, 0, len(downstream))
@@ -181,7 +180,10 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 	// the resumed compose node inherits project-level API keys.
 	workDir := spawnDir()
 	rnixEnv := os.Getenv("RNIX_ENV")
-	resumeResp, err := client.ResumeWithOptsV3(target.UUID, flagComposeResumeFork, flagComposeResumeFromStep, workDir, rnixEnv)
+	resumeResp := &ipc.ResumeResponse{PID: target.PID, UUID: target.UUID}
+	if !succeeded {
+		resumeResp, err = client.ResumeWithOptsV3(target.UUID, flagComposeResumeFork, flagComposeResumeFromStep, workDir, rnixEnv)
+	}
 	if err != nil {
 		outputError(renderer, mode, "compose-resume", err.Error(),
 			fmt.Sprintf("resume failed for UUID %s", target.UUID),
@@ -201,7 +203,9 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 
 	spawner := newIPCKernelSpawner(ipc.SocketPath(), workDir)
 	spawner.file = scope.file
-	spawner.interrupt.Track(resumeResp.PID)
+	if !succeeded {
+		spawner.interrupt.Track(resumeResp.PID)
+	}
 	defer watchInterrupts(func() {
 		if mode != ui.ModeJSON && mode != ui.ModeQuiet {
 			prefix := ui.KernelStyle.Render("[compose-resume]")
@@ -257,39 +261,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(os.Stderr, "[compose-resume] warning: config.ProjectDir failed: %v (skill/agent search confined to global dir)\n", projectErr)
 	}
 	spawner.interrupt.Done(resumeResp.PID)
-	globalDir, globalErr := config.GlobalDir()
-	if globalErr != nil {
-		fmt.Fprintf(os.Stderr, "[compose-resume] warning: config.GlobalDir failed: %v (skill/agent search will be incomplete)\n", globalErr)
-	}
-
-	var skillSearchDirs []string
-	var agentSearchDirs []string
-	if projectDir != "" {
-		skillSearchDirs = append(skillSearchDirs, filepath.Join(projectDir, ".rnix", "skills"))
-		agentSearchDirs = append(agentSearchDirs, filepath.Join(projectDir, ".rnix", "agents"))
-	}
-	if globalDir != "" {
-		skillSearchDirs = append(skillSearchDirs, filepath.Join(globalDir, "skills"))
-		agentSearchDirs = append(agentSearchDirs, filepath.Join(globalDir, "agents"))
-	}
-
-	skillLoader := skills.NewSkillLoader(skillSearchDirs)
-
-	var mcpCfg *mcp.MCPGlobalConfig
-	if globalDir != "" {
-		mcpPath := filepath.Join(globalDir, "mcp.yaml")
-		if _, statErr := os.Stat(mcpPath); statErr == nil {
-			if cfg, loadErr := mcp.LoadMCPConfig(mcpPath); loadErr == nil {
-				mcpCfg = cfg
-			} else {
-				fmt.Fprintf(os.Stderr, "[compose-resume] warning: mcp.LoadMCPConfig(%s) failed: %v (MCP servers will not be available)\n", mcpPath, loadErr)
-			}
-		}
-	}
-	agentLoader := agents.NewAgentLoader(agentSearchDirs, skillLoader, mcpCfg)
-	agentLoaderFunc := compose.AgentLoaderFunc(agentLoader.Load)
-
-	engine, err := compose.NewEngine(spec, spawner, agentLoaderFunc)
+	engine, err := newComposeEngine(spec, spawner, projectDir)
 	if err != nil {
 		outputError(renderer, mode, "compose-resume", err.Error(),
 			"compose engine creation failed", "check .rnix/compose.yaml for circular dependencies")
@@ -317,6 +289,7 @@ func runComposeResume(cmd *cobra.Command, args []string) error {
 		renderComposeResumeJSON(renderer.Writer, flagComposeResumeNode, resumeResp.UUID, results)
 	} else {
 		renderComposeResumeText(renderer.Writer, flagComposeResumeNode, resumeResp.PID, results)
+		renderComposeOutputs(renderer, spec, results, flagComposeResumeFile)
 	}
 
 	// 15. Set exit code = max(downstream exit codes). Matches Dev Notes
@@ -442,6 +415,14 @@ func isComposeProcIdempotent(p vfs.ProcInfo) bool {
 	return composeProcSucceeded(p)
 }
 
+// downstreamNeverStarted reports whether there are downstream nodes, none of
+// which ran since the given process was started.
+func downstreamNeverStarted(procs []vfs.ProcInfo, downstream []string, since vfs.ProcInfo) bool {
+	return len(downstream) > 0 && !slices.ContainsFunc(procs, func(p vfs.ProcInfo) bool {
+		return slices.Contains(downstream, p.ComposeNode) && p.CreatedAt.After(since.CreatedAt)
+	})
+}
+
 // buildHistoricalUpstream constructs a map[string]HistoricalNodeResult for the
 // resumed node's transitive upstream dependencies, sourcing from procs. Keys
 // are compose node names; values are the latest successful proc's
@@ -557,7 +538,7 @@ func renderComposeResumeText(w io.Writer, resumedNode string, resumedPID types.P
 		}
 		status := "done"
 		if r.Err != nil {
-			status = "failed"
+			status = fmt.Sprintf("%s: %v", r.Status(), r.Err)
 		} else if r.ExitCode != 0 {
 			status = fmt.Sprintf("exit %d", r.ExitCode)
 		}
@@ -586,11 +567,16 @@ func renderComposeResumeJSON(w io.Writer, resumedNode string, resumedUUID string
 		if r.Err != nil || r.ExitCode != 0 {
 			allOK = false
 		}
-		downstream = append(downstream, dsEntry{
+		entry := dsEntry{
 			Name:     r.Name,
 			ExitCode: r.ExitCode,
 			Tokens:   r.TokensUsed,
-		})
+			Output:   r.Output,
+		}
+		if r.Err != nil {
+			entry.Error = r.Err.Error()
+		}
+		downstream = append(downstream, entry)
 	}
 	payload := map[string]any{
 		"ok":           allOK,
@@ -610,4 +596,6 @@ type dsEntry struct {
 	ExitCode int    `json:"exit_code"`
 	Tokens   int    `json:"tokens"`
 	Planned  bool   `json:"planned,omitempty"`
+	Error    string `json:"error,omitempty"`
+	Output   string `json:"output,omitempty"`
 }

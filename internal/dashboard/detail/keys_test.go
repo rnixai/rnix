@@ -37,8 +37,10 @@ func TestKeyLayer_NameAndEmptyContract(t *testing.T) {
 	if l.Bindings == nil || len(l.Bindings) != 0 {
 		t.Errorf("expected empty Bindings map (38-1 detail pane has no pane-specific keys), got %d bindings", len(l.Bindings))
 	}
-	if l.Docs == nil || len(l.Docs) != 0 {
-		t.Errorf("expected empty Docs map (v/y placeholders removed in 38-1 M4), got %d docs", len(l.Docs))
+	for _, k := range []string{"v", "y"} {
+		if _, ok := l.Docs[k]; ok {
+			t.Errorf("Docs has %q, which the pane does not handle", k)
+		}
 	}
 }
 

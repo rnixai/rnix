@@ -253,7 +253,8 @@ func (s *OpenAIServer) handleListModels(w http.ResponseWriter, _ *http.Request) 
 	now := time.Now().Unix()
 
 	for _, name := range names {
-		if s.driverReg.GetHealth(name) == llm.HealthStatusUnhealthy {
+		switch s.driverReg.GetHealth(name) {
+		case llm.HealthStatusUnhealthy, llm.HealthStatusUnconfigured:
 			continue
 		}
 		driver, ok := s.driverReg.Get(name)

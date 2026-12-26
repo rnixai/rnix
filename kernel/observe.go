@@ -49,7 +49,7 @@ func (k *KernelImpl) emitEvent(proc *Process, syscall string, args map[string]an
 	ch := proc.DebugChan
 	ew := proc.eventWriter
 	if ch != nil {
-		debug.EmitEvent(ch, event)
+		proc.debugDropped.Add(int64(debug.EmitEvent(ch, event)))
 	}
 	proc.mu.Unlock()
 
@@ -145,9 +145,17 @@ func (k *KernelImpl) emitLog(proc *Process, step int, cat types.LogCategory, con
 	proc.AppendLogHistory(entry)
 	ch := proc.LogChan
 	if ch != nil {
-		select {
-		case ch <- entry:
-		default:
+		// Room for the newest entries; proc.mu makes this the only sender.
+		for sent := false; !sent; {
+			select {
+			case ch <- entry:
+				sent = true
+			default:
+				select {
+				case <-ch:
+				default:
+				}
+			}
 		}
 	}
 	proc.mu.Unlock()
@@ -785,6 +793,16 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 
 			evtType, _ := evt["type"].(string)
 
+			// The driver reports the end of every stream, also of a failed or
+			// cancelled one: record the tools that never got a result and the
+			// open thinking block, and settle subagents still shown as running.
+			if evtType == "done" || evtType == "error" {
+				flushAll()
+				flushThinking()
+				cleanupStreamTrackers()
+				return
+			}
+
 			// Story 56.6: route subagent-internal frames to their synthetic child
 			// BEFORE any host-side emit. A frame carrying parent_tool_use_id that
 			// matches a tracked Task dispatch is the subagent's own activity — its
@@ -864,6 +882,9 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 			}
 
 			syscallName := driverEventToSyscall(evtType)
+			if sub, _ := evt["subtype"].(string); evtType == "system" && sub != "" && sub != "init" {
+				syscallName = "DriverSystem" // status, task and hook notices, ...
+			}
 			k.emitEvent(proc, syscallName, evt, nil, nil, 0)
 
 			// Story 65.1 (AC #4, 裁决 3): thinking fragments no longer produce
@@ -896,6 +917,7 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 							if codexRolloutTracker == nil {
 								codexRolloutTracker = newCodexRolloutTracker(k, proc,
 									k.syntheticChildBaseDir(proc), threadID, codexRolloutDirForNow(time.Now()))
+								codexRolloutTracker.dirForNow = codexRolloutDirForNow
 								codexRolloutTracker.start()
 							}
 							streamTrackerMu.Unlock()
@@ -1147,11 +1169,13 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 				case "completed":
 					// codex/cursor flush each tool on its own `completed` event.
 					// Resolve the target by call_id when present (codex), else
-					// fall back to `current` (cursor carries no call_id).
+					// fall back to `current`.
 					p := current
 					if cid, _ := evt["call_id"].(string); cid != "" {
 						if tracked, ok := pendings[cid]; ok {
 							p = tracked
+						} else if p != nil && p.callID != "" {
+							p = nil // the result of some other call
 						}
 					}
 					if p != nil {
@@ -1166,38 +1190,12 @@ func (k *KernelImpl) setupDriverStreamHandler(proc *Process, llmFD types.FD) {
 						flushTool(p)
 					}
 				}
-			case "done":
-				// Stream-end backstop (review F1 / defer #36): flush any tool
-				// still pending. claude emits no `completed` for tool calls, so a
-				// terminal tool whose authoritative input never arrived (or whose
-				// assistant event was the stream's last meaningful message) would
-				// otherwise be dropped. flushAll drains both id-keyed and
-				// no-id pending tools.
-				flushAll()
-				// Story 65.1 backstop: flush a still-suspended thinking block at
-				// stream end (idempotent — the handler-top boundary check usually
-				// already flushed it).
-				flushThinking()
-				// Story 56.6 (AC4): finalize any subagent child still Running at
-				// stream end (no explicit Task tool_result) so synthetic nodes
-				// never leak in a perpetual Running state.
-				cleanupStreamTrackers()
-			// NOTE (Stories 40.4/62.5): user events only flush tools when their
-			// tool_result block matches the pending call_id. This preserves the
-			// 40.4 input fix (no unconditional user flush of the next tool) while
-			// letting claude/qwen populate ToolResult before the step is written.
-			// Remaining tools are drained by each tool's completed event
-			// (codex/cursor) or by the stream-end `done` backstop.
-			case "error":
-				// Stream-error backstop (65.1 review): an error terminates the
-				// stream just like `done` — drain pending tools so every tool
-				// call still gets its steps.jsonl record and aggregate event,
-				// then flush the suspended thinking block (both idempotent).
-				flushAll()
-				flushThinking()
-				// Story 56.6 (AC4): a terminating error also ends the stream —
-				// finalize dangling subagent children so they do not leak.
-				cleanupStreamTrackers()
+				// NOTE (Stories 40.4/62.5): user events only flush tools when their
+				// tool_result block matches the pending call_id. This preserves the
+				// 40.4 input fix (no unconditional user flush of the next tool) while
+				// letting claude/qwen populate ToolResult before the step is written.
+				// Remaining tools are drained by each tool's completed event
+				// (codex/cursor) or by the end-of-stream event above.
 			}
 		})
 	}

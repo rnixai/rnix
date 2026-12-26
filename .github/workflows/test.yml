@@ -22,13 +22,16 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   GO_VERSION: "1.26.12"
-  COVERAGE_THRESHOLD: "30"
+  COVERAGE_THRESHOLD: "70"
   # Use Node.js 24 for actions (Node 20 deprecated on GitHub-hosted runners)
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # Skip TSan's 1s atexit sleep per -race process exit — every test binary and

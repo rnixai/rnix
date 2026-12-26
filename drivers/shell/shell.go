@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -151,7 +153,10 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 		return &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("shell file closed"), Code: types.ErrDriver}
 	}
 
-	command, callTimeout := extractCommand(data)
+	command, callTimeout, err := extractCommand(data)
+	if err != nil {
+		return &types.DriverError{Op: "Write", Device: f.devicePath, Err: err, Code: types.ErrInvalid}
+	}
 	if command == "" {
 		return &types.DriverError{Op: "Write", Device: f.devicePath, Err: fmt.Errorf("empty command"), Code: types.ErrDriver}
 	}
@@ -201,7 +206,7 @@ func (f *ShellFile) Write(ctx context.Context, data []byte) error {
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined
 
-	err := cmd.Run()
+	err = cmd.Run()
 
 	// AC4: a true deadline timeout. Preserve whatever the command already wrote
 	// (truncated) so the agent can see where it stalled, append an explicit
@@ -349,27 +354,56 @@ func (f *ShellFile) Stat() (vfs.FileStat, error) {
 }
 
 // extractCommand extracts the command string and optional per-call timeout
-// from data. Accepts both JSON format {"command": "...", "timeout": N} (from
-// kernel ToolData) and plain strings. The returned timeout is in seconds; 0
-// means "unset — use the driver default" (Story 57.1 AC3, backward compatible:
-// a plain string or JSON without a timeout field yields 0).
-func extractCommand(data []byte) (string, time.Duration) {
-	var req struct {
-		Command string `json:"command"`
-		Timeout int    `json:"timeout"`
+// from data: a JSON object {"command": "...", "timeout": N} (what tool calls
+// send) or a plain command line. The returned timeout is in seconds; 0 means
+// "unset — use the driver default" (Story 57.1 AC3). An object that does not
+// fit is an error: run as a command it would only produce a puzzling "not found".
+func extractCommand(data []byte) (string, time.Duration, error) {
+	var req map[string]json.RawMessage
+	if json.Unmarshal(data, &req) != nil || req == nil {
+		return string(data), 0, nil
 	}
-	if json.Unmarshal(data, &req) == nil && req.Command != "" {
-		var timeout time.Duration
-		if req.Timeout > 0 {
-			// Clamp in seconds-space before converting: time.Duration(secs) *
-			// time.Second overflows int64 for absurd values and would wrap to a
-			// tiny/negative duration that slips past the Write-side clamp.
-			secs := min(req.Timeout, maxCommandTimeoutSeconds)
-			timeout = time.Duration(secs) * time.Second
+	var command string
+	if json.Unmarshal(req["command"], &command) != nil || strings.TrimSpace(command) == "" {
+		return "", 0, fmt.Errorf("'command' must be a non-empty string")
+	}
+	secs, err := timeoutSeconds(req["timeout"])
+	if err != nil {
+		return "", 0, err
+	}
+	return command, time.Duration(secs) * time.Second, nil
+}
+
+// timeoutSeconds reads a timeout argument. Models also send it as a fraction or
+// as a string ("30", "30s").
+func timeoutSeconds(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var secs float64
+	if err := json.Unmarshal(raw, &secs); err != nil {
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			return 0, fmt.Errorf("'timeout' must be a number of seconds, got %s", raw)
 		}
-		return req.Command, timeout
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return 0, nil
+		}
+		if secs, err = strconv.ParseFloat(text, 64); err != nil {
+			d, err := time.ParseDuration(text)
+			if err != nil {
+				return 0, fmt.Errorf("'timeout' must be a number of seconds, got %q", text)
+			}
+			secs = d.Seconds()
+		}
 	}
-	return string(data), 0
+	if !(secs > 0) { // also NaN
+		return 0, nil
+	}
+	// Clamp before converting: absurd values would overflow the conversion and
+	// come out as a tiny or negative duration.
+	return int(math.Ceil(min(secs, maxCommandTimeoutSeconds))), nil
 }
 
 // readOnlyPrefixes lists command prefixes that are known to be read-only.

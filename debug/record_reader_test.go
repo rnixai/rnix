@@ -320,3 +320,15 @@ func writeTestMetadata(t *testing.T, dir string, meta RecordMetadata) {
 		t.Fatalf("write metadata.json: %v", err)
 	}
 }
+
+func TestRecordReader_ReadErrorIsReported(t *testing.T) {
+	dir := t.TempDir()
+	writeTestMetadata(t, dir, RecordMetadata{RecordID: "1-1", Status: RecordStatusCompleted})
+	// A directory can be opened but not read.
+	if err := os.Mkdir(filepath.Join(dir, "events.jsonl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRecordReader(dir); err == nil {
+		t.Error("a recording that cannot be read was loaded as empty")
+	}
+}

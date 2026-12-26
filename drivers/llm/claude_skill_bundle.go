@@ -28,9 +28,8 @@ func prepareClaudeSkillsBundle(projectDir string, skills []Skill) (string, error
 	if len(skills) == 0 || projectDir == "" {
 		return "", nil
 	}
-	key := bundleKey(skills)
-	root := filepath.Join(config.ScratchDir(projectDir, "claude-bundles"), key)
-	skillsHome := filepath.Join(root, ".claude", "skills")
+	skillsHome := bundleSkillsHome(projectDir, skills)
+	root := filepath.Dir(filepath.Dir(skillsHome))
 
 	// Fast path: bundle already exists.
 	if _, err := os.Stat(skillsHome); err == nil {
@@ -81,6 +80,11 @@ func prepareClaudeSkillsBundle(projectDir string, skills []Skill) (string, error
 	}
 	cleanup = false
 	return root, nil
+}
+
+// bundleSkillsHome is where the bundle for these skills keeps them.
+func bundleSkillsHome(projectDir string, skills []Skill) string {
+	return filepath.Join(config.ScratchDir(projectDir, "claude-bundles"), bundleKey(skills), ".claude", "skills")
 }
 
 // bundleKey derives a stable identifier from the skill set. Only skill name

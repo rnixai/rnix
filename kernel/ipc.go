@@ -26,6 +26,10 @@ type Message struct {
 }
 
 // IPCManager defines the kernel's inter-process communication interface.
+//
+// Not connected yet: no tool, command or driver sends messages or opens pipes, so
+// agents cannot use them. The same goes for message persistence (ipc_persist.go)
+// and for threads and coroutines (thread.go, coroutine.go, concurrency.go).
 type IPCManager interface {
 	Send(senderPID, targetPID types.PID, data []byte) error
 	Recv(pid types.PID) (*Message, error)

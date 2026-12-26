@@ -2,14 +2,18 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -105,11 +109,16 @@ type jsonRPCError struct {
 type StdioTransport struct {
 	config    TransportConfig
 	cmd       *exec.Cmd
-	stdin     *json.Encoder
-	stdout    *bufio.Scanner
+	stdin     chan outMessage // to writeLoop, the only writer of the pipe
 	mu        sync.Mutex
 	connected bool
 	closed    bool // Story 48.2 AC3: idempotent Close gate
+	broken    bool // the pipes of the current child are unusable; the next Call restarts it
+
+	// closing is closed when Close begins. Everything that waits while holding mu,
+	// and the reconnect backoff, gives up then.
+	closing     chan struct{}
+	closingOnce sync.Once
 	nextID    atomic.Int64
 	// lastChildPID retains the PID of the most recently Started child (set
 	// just after cmd.Start, before initialize). Exposed via atomic so external
@@ -152,6 +161,9 @@ type readResult struct {
 	data []byte
 	id   int64
 	err  error
+	// oneMessage marks an error about a single message; if id is 0 it is not known
+	// which request the message answers. Other errors end the reader.
+	oneMessage bool
 }
 
 // NewStdioTransport creates a new StdioTransport with the given configuration.
@@ -170,6 +182,7 @@ func NewStdioTransport(config TransportConfig) *StdioTransport {
 	}
 	t := &StdioTransport{
 		config:    config,
+		closing:   make(chan struct{}),
 		stderrBuf: xsync.NewRingBuffer[string](stderrRingCapacity),
 	}
 	t.status.Store(int32(vfs.MCPStatusDisconnected))
@@ -274,18 +287,7 @@ func (t *StdioTransport) startProcessLocked(ctx context.Context) error {
 
 	t.cmd = cmd
 	t.lastChildPID.Store(int64(cmd.Process.Pid))
-	t.stdin = json.NewEncoder(stdinPipe)
-	sc := bufio.NewScanner(stdoutPipe)
-	// Story 48.6 §易错点 4: one MCP stdio response is a single line of JSON, so
-	// the scanner's max-line cap bounds the largest result we can read. It MUST
-	// be >= MaxOutputBytes — otherwise an 8MB max_output_bytes hits bufio's 4MB
-	// ErrTooLong first, the whole response is lost as a "read response" error,
-	// and the truncation path (AC3) never runs. Raise it to max(4MB, limit) so
-	// the line reads in and truncation happens AFTER (you can only truncate what
-	// you managed to read).
-	maxLine := max(4*1024*1024, int(t.config.MaxOutputBytes))
-	sc.Buffer(make([]byte, 0, 64*1024), maxLine)
-	t.stdout = sc
+	t.broken = false
 
 	// Single-reader pump for THIS cmd (Story 48.5). Fresh channel + done so a
 	// reconnect's reader is fully isolated from the previous one.
@@ -293,7 +295,11 @@ func (t *StdioTransport) startProcessLocked(ctx context.Context) error {
 	done := make(chan struct{})
 	t.respCh = ch
 	t.readDone = done
-	go t.readLoop(sc, ch, done)
+	// Buffered for the replies of readLoop, which must not wait: a server that is
+	// itself blocked writing to us would never read them.
+	t.stdin = make(chan outMessage, 16)
+	go writeLoop(stdinPipe, t.stdin, done)
+	go t.readLoop(bufio.NewReaderSize(stdoutPipe, 64*1024), readLimit(t.config.MaxOutputBytes), t.stdin, ch, done)
 
 	// Spawn the stderr pump for THIS cmd. It exits on pipe EOF when the child
 	// dies/Close runs, so it never outlives the process (Story 48.5 §易错点 9).
@@ -320,38 +326,235 @@ func handshakeTimeout(ctx context.Context) time.Duration {
 	return d
 }
 
-// readLoop is the SOLE scanner of a given stdout pipe. It pushes each response
+// readSlack is how much more than max_output_bytes of a response is read. A
+// result can only be shortened if it was read in full.
+const readSlack = 16 * 1024 * 1024
+
+func readLimit(maxOutputBytes int64) int64 { return maxOutputBytes + readSlack }
+
+// readLoop is the SOLE reader of a given stdout pipe. It pushes each response
 // line onto ch and exits on EOF (child death) or when done is closed (teardown
-// while a send is pending). Exactly one readLoop runs per cmd, so no two
-// goroutines ever scan the same Scanner (Story 48.5 §易错点 9 — the race a
-// per-call timeout goroutine would create).
-func (t *StdioTransport) readLoop(sc *bufio.Scanner, ch chan readResult, done chan struct{}) {
-	for sc.Scan() {
-		b := sc.Bytes()
-		cp := make([]byte, len(b))
-		copy(cp, b)
+// while a send is pending). Exactly one readLoop runs per cmd (Story 48.5
+// §易错点 9 — the race a per-call timeout goroutine would create).
+//
+// A line longer than limit is skipped, and the request it answers gets an error;
+// later requests are not affected.
+func (t *StdioTransport) readLoop(br *bufio.Reader, limit int64, stdin chan<- outMessage, ch chan readResult, done chan struct{}) {
+	send := func(r readResult) bool {
+		select {
+		case ch <- r:
+			return true
+		case <-done:
+			return false
+		}
+	}
+	for {
+		line, size, err := readLine(br, limit)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = fmt.Errorf("unexpected EOF")
+			}
+			send(readResult{err: err})
+			return
+		}
+		if size > limit {
+			t.stderrBuf.Push(fmt.Sprintf("[mcp] WARN: skipped a message of %d bytes (limit %d)", size, limit))
+			tooLong := fmt.Errorf("the response has %d bytes, more than the limit of %d; ask for less, or raise max_output_bytes in mcp.yaml", size, limit)
+			if !send(readResult{id: responseIDAtEdge(line), oneMessage: true, err: tooLong}) {
+				return
+			}
+			continue
+		}
+		if reply := serverRequestReply(line); reply != nil {
+			select {
+			case stdin <- outMessage{data: append(reply, '\n')}:
+			default: // the server does not read its input
+			}
+			continue
+		}
 		// Correlate responses by JSON-RPC id. Request ids start at 1 (nextID),
 		// so a line with id==0 is a notification (notifications/*), a server log
 		// line, or non-JSON garbage — drop it here so it never fills respCh and
 		// stalls the pump, and so a caller can never misattribute it to a
 		// request ([Review][Patch] P1).
 		var probe jsonRPCResponse
-		if err := json.Unmarshal(cp, &probe); err != nil || probe.ID == 0 {
+		if err := json.Unmarshal(line, &probe); err != nil || probe.ID == 0 {
 			continue
 		}
+		if !send(readResult{data: line, id: probe.ID}) {
+			return
+		}
+	}
+}
+
+// edgeBytes is how much of the start and end of an overlong line readLine keeps.
+const edgeBytes = 1024
+
+// readLine reads one line and returns it without its newline, and its length. Of
+// a line longer than limit it returns only the start and the end.
+func readLine(br *bufio.Reader, limit int64) ([]byte, int64, error) {
+	var line, tail []byte
+	var size int64
+	for {
+		chunk, err := br.ReadSlice('\n')
+		size += int64(len(chunk))
+		switch {
+		case size <= limit+1: // the newline does not count
+			line = append(line, chunk...)
+		case tail == nil:
+			tail = append(append([]byte{}, line[max(0, len(line)-edgeBytes):]...), chunk...)
+			line = append([]byte{}, line[:min(len(line), edgeBytes)]...)
+		default:
+			tail = append(tail, chunk...)
+		}
+		tail = tail[max(0, len(tail)-edgeBytes):]
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && (size == 0 || !errors.Is(err, io.EOF)) {
+			return nil, 0, err
+		}
+		if n := len(chunk); n > 0 && chunk[n-1] == '\n' {
+			size--
+		}
+		return bytes.TrimSuffix(append(line, tail...), []byte{'\n'}), size, nil
+	}
+}
+
+var (
+	idAtStart = regexp.MustCompile(`^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*(\d+)\s*,`)
+	idAtEnd   = regexp.MustCompile(`[,{]\s*"id"\s*:\s*(\d+)\s*(?:,\s*"jsonrpc"\s*:\s*"2\.0"\s*)?\}\s*$`)
+)
+
+// responseIDAtEdge finds the id of a response of which only the start and the end
+// are known. It returns 0 if the id is at neither.
+func responseIDAtEdge(line []byte) int64 {
+	for _, re := range []*regexp.Regexp{idAtStart, idAtEnd} {
+		if m := re.FindSubmatch(line); m != nil {
+			id, _ := strconv.ParseInt(string(m[1]), 10, 64)
+			return id
+		}
+	}
+	return 0
+}
+
+// serverRequestReply returns the answer to a request made by the server, or nil if
+// msg is not a request. rnix offers no client features, so apart from ping the
+// answer is an error; without one the server might wait forever.
+func serverRequestReply(msg []byte) []byte {
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(msg, &req) != nil || req.Method == "" || len(req.ID) == 0 || string(req.ID) == "null" {
+		return nil
+	}
+	reply := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	if req.Method == "ping" {
+		reply["result"] = map[string]any{}
+	} else {
+		reply["error"] = jsonRPCError{Code: -32601, Message: "method not supported: " + req.Method}
+	}
+	data, err := json.Marshal(reply)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// outMessage is a line for the child's stdin. result, if set, gets the outcome.
+type outMessage struct {
+	data   []byte
+	result chan error
+}
+
+// writeLoop writes messages to a child's stdin until done is closed. If the child
+// does not read, it blocks here and not under t.mu; killing the child ends that.
+func writeLoop(w io.Writer, messages <-chan outMessage, done <-chan struct{}) {
+	for {
 		select {
-		case ch <- readResult{data: cp, id: probe.ID}:
+		case m := <-messages:
+			_, err := w.Write(m.data)
+			if m.result != nil {
+				m.result <- err
+			}
 		case <-done:
 			return
 		}
 	}
-	err := sc.Err()
-	if err == nil {
-		err = fmt.Errorf("unexpected EOF")
+}
+
+// writeGrace is how long a canceled call lets its write finish. A line that is
+// written in part makes the pipe unusable for everyone.
+const writeGrace = 250 * time.Millisecond
+
+var errTransportClosed = errors.New("transport closed")
+
+// sendLocked writes one message to the child. If the child does not take it in
+// time it is killed, and the next Call starts it again. timeout <= 0 means no
+// limit besides ctx. Caller MUST hold t.mu.
+func (t *StdioTransport) sendLocked(ctx context.Context, timeout time.Duration, msg any) error {
+	if t.stdin == nil {
+		return fmt.Errorf("not connected")
 	}
-	select {
-	case ch <- readResult{err: err}:
-	case <-done:
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	var timer <-chan time.Time
+	if timeout > 0 {
+		tm := time.NewTimer(timeout)
+		defer tm.Stop()
+		timer = tm.C
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	m := outMessage{data: append(data, '\n'), result: make(chan error, 1)}
+	stdin, result := t.stdin, (<-chan error)(nil)
+	var grace <-chan time.Time
+	var cause error
+	for {
+		select {
+		case stdin <- m:
+			stdin, result = nil, m.result
+			continue
+		case err := <-result:
+			if err != nil {
+				t.breakLocked()
+			}
+			return cmp.Or(cause, err)
+		case <-ctxDone:
+			cause, ctxDone = ctx.Err(), nil
+		case <-t.closing:
+			return errTransportClosed // Close stops the child
+		case <-timer:
+			cause = fmt.Errorf("the server did not read the request within %v", timeout)
+			t.breakLocked()
+			return cause
+		case <-grace:
+			t.breakLocked()
+			return cause
+		}
+		if grace == nil {
+			tm := time.NewTimer(writeGrace)
+			defer tm.Stop()
+			grace = tm.C
+		}
+	}
+}
+
+// breakLocked gives up on the current child. Caller MUST hold t.mu.
+func (t *StdioTransport) breakLocked() {
+	t.broken = true
+	t.status.Store(int32(vfs.MCPStatusError))
+	if t.cmd != nil && t.cmd.Process != nil {
+		_ = sendGroupSIGKILL(t.cmd)
 	}
 }
 
@@ -388,17 +591,23 @@ func (t *StdioTransport) readResponseLocked(ctx context.Context, wantID int64, t
 			if !ok {
 				return nil, fmt.Errorf("reader closed")
 			}
-			if r.err != nil {
+			if r.err != nil && !r.oneMessage {
+				t.breakLocked() // nothing reads the child's output any more
 				return nil, r.err
 			}
-			if wantID != 0 && r.id != wantID {
+			if wantID != 0 && r.id != wantID && (!r.oneMessage || r.id != 0) {
 				continue // stale / out-of-order reply — discard
+			}
+			if r.err != nil {
+				return nil, r.err
 			}
 			return r.data, nil
 		case <-timerC:
 			return nil, fmt.Errorf("timeout after %v", timeout)
 		case <-ctxDone:
 			return nil, ctx.Err()
+		case <-t.closing:
+			return nil, errTransportClosed
 		}
 	}
 }
@@ -477,7 +686,7 @@ func (t *StdioTransport) Call(ctx context.Context, method string, params json.Ra
 
 	// L1 liveness (AC1): a local syscall, ≤1ms. A dead child is restarted; this
 	// request has not been sent yet, so nothing runs twice.
-	if !t.isChildAliveLocked() {
+	if t.broken || !t.isChildAliveLocked() {
 		t.status.Store(int32(vfs.MCPStatusError))
 		deadPID := t.lastChildPID.Load()
 		if rerr := t.reconnectLocked(ctx); rerr != nil {
@@ -534,11 +743,12 @@ func (t *StdioTransport) requestLocked(ctx context.Context, method string, param
 	id := t.nextID.Add(1)
 	req := jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}
 
-	if err := t.stdin.Encode(req); err != nil {
+	timeout, start := t.effectiveRequestTimeout(ctx), time.Now()
+	if err := t.sendLocked(ctx, timeout, req); err != nil {
 		return nil, fmt.Errorf("write request: %w", err)
 	}
 
-	line, err := t.readResponseLocked(ctx, id, t.effectiveRequestTimeout(ctx))
+	line, err := t.readResponseLocked(ctx, id, max(timeout-time.Since(start), time.Millisecond))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
@@ -589,11 +799,14 @@ func (t *StdioTransport) truncateResultLocked(method string, result json.RawMess
 	if limit <= 0 || int64(len(result)) <= limit {
 		return result
 	}
-	orig := len(result)
 	t.stderrBuf.Push(fmt.Sprintf(
 		"[mcp] WARN: %s result truncated from %d to %d bytes (max_output_bytes)",
-		method, orig, limit))
+		method, len(result), limit))
+	return shortenResult(method, result, limit)
+}
 
+// shortenResult returns valid JSON of at most limit bytes for an oversized result.
+func shortenResult(method string, result json.RawMessage, limit int64) json.RawMessage {
 	if out, ok := truncateJSONText(result, limit); ok {
 		return out
 	}
@@ -608,7 +821,7 @@ func (t *StdioTransport) truncateResultLocked(method string, result json.RawMess
 		Note          string `json:"note"`
 	}{
 		Truncated:     true,
-		OriginalBytes: orig,
+		OriginalBytes: len(result),
 		MaxBytes:      limit,
 		Method:        method,
 		Note:          "result exceeded max_output_bytes and was dropped (no shrinkable text payload)",
@@ -714,7 +927,7 @@ func truncateUTF8(s string, over int) string {
 func (t *StdioTransport) pingLocked(ctx context.Context, timeout time.Duration) error {
 	id := t.nextID.Add(1)
 	req := jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: "ping"}
-	if err := t.stdin.Encode(req); err != nil {
+	if err := t.sendLocked(ctx, timeout, req); err != nil {
 		return fmt.Errorf("send ping: %w", err)
 	}
 	if _, err := t.readResponseLocked(ctx, id, timeout); err != nil {
@@ -735,48 +948,31 @@ func (t *StdioTransport) refreshCountsLocked(ctx context.Context) {
 // effort) with a bounded read, caching the counts. Returns the tools/list
 // error so reconnect can treat an unresponsive child as a failed attempt.
 func (t *StdioTransport) refreshToolsLocked(ctx context.Context) error {
-	tid := t.nextID.Add(1)
-	req := jsonRPCRequest{JSONRPC: "2.0", ID: tid, Method: "tools/list"}
-	if err := t.stdin.Encode(req); err != nil {
-		return fmt.Errorf("tools/list send: %w", err)
+	// Oversized results do not matter here, only the number of tools does.
+	call := func(method string, params json.RawMessage) (json.RawMessage, error) {
+		id := t.nextID.Add(1)
+		if err := t.sendLocked(ctx, l2PingTimeout, jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}); err != nil {
+			return nil, err
+		}
+		line, err := t.readResponseLocked(ctx, id, l2PingTimeout)
+		if err != nil {
+			return nil, err
+		}
+		var resp jsonRPCResponse
+		_ = json.Unmarshal(line, &resp) // a bad or an error response counts as none
+		return resp.Result, nil
 	}
-	line, err := t.readResponseLocked(ctx, tid, l2PingTimeout)
+	tools, err := vfs.ListMCPItems(call, "tools/list", "tools")
 	if err != nil {
 		return fmt.Errorf("tools/list: %w", err)
 	}
-	t.toolCount.Store(int64(countResultArray(line, "tools")))
+	t.toolCount.Store(int64(len(tools)))
 
 	// resources/list — best effort; a server without resources still reconnects.
-	rid := t.nextID.Add(1)
-	rreq := jsonRPCRequest{JSONRPC: "2.0", ID: rid, Method: "resources/list"}
-	if err := t.stdin.Encode(rreq); err == nil {
-		if rline, rerr := t.readResponseLocked(ctx, rid, l2PingTimeout); rerr == nil {
-			t.resourceCount.Store(int64(countResultArray(rline, "resources")))
-		}
+	if resources, err := vfs.ListMCPItems(call, "resources/list", "resources"); err == nil {
+		t.resourceCount.Store(int64(len(resources)))
 	}
 	return nil
-}
-
-// countResultArray parses a JSON-RPC response line and returns len(result.<field>).
-// Returns 0 on any parse miss (the field may be absent for minimal servers).
-func countResultArray(line []byte, field string) int {
-	var resp jsonRPCResponse
-	if err := json.Unmarshal(line, &resp); err != nil || len(resp.Result) == 0 {
-		return 0
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(resp.Result, &m); err != nil {
-		return 0
-	}
-	raw, ok := m[field]
-	if !ok {
-		return 0
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
-		return 0
-	}
-	return len(items)
 }
 
 // isChildAliveLocked reports whether the most-recently-Started child is alive.
@@ -796,6 +992,12 @@ func (t *StdioTransport) isChildAliveLocked() bool {
 //   - *types.DriverError{Code: types.ErrForceKilled} when SIGKILL escalation
 //     was required (Story 48.2 AC4)
 func (t *StdioTransport) Close() error {
+	// Before taking the lock: a call that waits for the server holds it.
+	t.closingOnce.Do(func() {
+		if t.closing != nil {
+			close(t.closing)
+		}
+	})
 	t.mu.Lock()
 	// AC3 idempotence: any subsequent Close short-circuits.
 	if t.closed {
@@ -827,7 +1029,6 @@ func (t *StdioTransport) closeProcessLocked() error {
 	cmd := t.cmd
 	t.cmd = nil
 	t.stdin = nil
-	t.stdout = nil
 	t.stopReaderLocked() // release the reader pump goroutine
 
 	// AC8 zero-overhead: nothing to clean up if we never Started a process.
@@ -909,7 +1110,6 @@ func (t *StdioTransport) teardownCurrentProcessLocked() {
 	cmd := t.cmd
 	t.cmd = nil
 	t.stdin = nil
-	t.stdout = nil
 	t.connected = false
 	t.stopReaderLocked() // release the previous reader pump before re-exec
 	if cmd == nil || cmd.Process == nil {
@@ -956,7 +1156,7 @@ func (t *StdioTransport) initialize(ctx context.Context, timeout time.Duration) 
 		Params:  paramsJSON,
 	}
 
-	if err := t.stdin.Encode(req); err != nil {
+	if err := t.sendLocked(ctx, timeout, req); err != nil {
 		return fmt.Errorf("send initialize: %w", err)
 	}
 
@@ -989,7 +1189,7 @@ func (t *StdioTransport) initialize(ctx context.Context, timeout time.Duration) 
 		JSONRPC: "2.0",
 		Method:  "notifications/initialized",
 	}
-	if err := t.stdin.Encode(notif); err != nil {
+	if err := t.sendLocked(ctx, timeout, notif); err != nil {
 		return fmt.Errorf("send initialized notification: %w", err)
 	}
 

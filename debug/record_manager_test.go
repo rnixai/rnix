@@ -14,7 +14,7 @@ func TestRecordManager_StartRecording(t *testing.T) {
 	baseDir := t.TempDir()
 	mgr := NewRecordManager(baseDir)
 
-	recordID, err := mgr.StartRecording(types.PID(42), "test intent")
+	recordID, err := mgr.StartRecording(types.PID(42), "", "test intent")
 	if err != nil {
 		t.Fatalf("StartRecording failed: %v", err)
 	}
@@ -43,12 +43,12 @@ func TestRecordManager_StartRecording_DuplicatePID(t *testing.T) {
 
 	pid := types.PID(42)
 
-	_, err := mgr.StartRecording(pid, "first")
+	_, err := mgr.StartRecording(pid, "", "first")
 	if err != nil {
 		t.Fatalf("first StartRecording failed: %v", err)
 	}
 
-	_, err = mgr.StartRecording(pid, "second")
+	_, err = mgr.StartRecording(pid, "", "second")
 	if err == nil {
 		t.Fatal("expected error for duplicate PID recording, got nil")
 	}
@@ -60,7 +60,7 @@ func TestRecordManager_StopRecording(t *testing.T) {
 	mgr := NewRecordManager(baseDir)
 
 	pid := types.PID(10)
-	_, err := mgr.StartRecording(pid, "stop test")
+	_, err := mgr.StartRecording(pid, "", "stop test")
 	if err != nil {
 		t.Fatalf("StartRecording failed: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestRecordManager_RecordEvent(t *testing.T) {
 	mgr := NewRecordManager(baseDir)
 
 	pid := types.PID(42)
-	_, err := mgr.StartRecording(pid, "event test")
+	_, err := mgr.StartRecording(pid, "", "event test")
 	if err != nil {
 		t.Fatalf("StartRecording failed: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestRecordManager_IsRecording(t *testing.T) {
 	}
 
 	// Start recording
-	mgr.StartRecording(pid, "test")
+	mgr.StartRecording(pid, "", "test")
 	if !mgr.IsRecording(pid) {
 		t.Fatal("expected IsRecording=true after StartRecording")
 	}
@@ -183,7 +183,7 @@ func TestRecordManager_CloseAll(t *testing.T) {
 
 	// Start multiple recordings
 	for i := 1; i <= 3; i++ {
-		_, err := mgr.StartRecording(types.PID(i), "multi test")
+		_, err := mgr.StartRecording(types.PID(i), "", "multi test")
 		if err != nil {
 			t.Fatalf("StartRecording PID %d failed: %v", i, err)
 		}
@@ -233,7 +233,7 @@ func TestRecordManager_FindRecord(t *testing.T) {
 	mgr := NewRecordManager(baseDir)
 
 	pid := types.PID(42)
-	recordID, err := mgr.StartRecording(pid, "find test")
+	recordID, err := mgr.StartRecording(pid, "", "find test")
 	if err != nil {
 		t.Fatalf("StartRecording failed: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestRecordManager_LoadRecord(t *testing.T) {
 	mgr := NewRecordManager(baseDir)
 
 	pid := types.PID(42)
-	recordID, err := mgr.StartRecording(pid, "load test")
+	recordID, err := mgr.StartRecording(pid, "", "load test")
 	if err != nil {
 		t.Fatalf("StartRecording failed: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestRecordManager_ListRecords(t *testing.T) {
 
 	// Create 2 recordings, close them
 	for i := 1; i <= 2; i++ {
-		_, err := mgr.StartRecording(types.PID(i), "list test")
+		_, err := mgr.StartRecording(types.PID(i), "", "list test")
 		if err != nil {
 			t.Fatalf("StartRecording PID %d failed: %v", i, err)
 		}

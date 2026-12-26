@@ -1,7 +1,6 @@
 package kernel
 
 import (
-	"sync"
 	"testing"
 	"time"
 
@@ -289,22 +288,10 @@ func TestHeartbeatMonitor_Level1WarnOnly(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	// Set a step cancel to verify it does NOT get called at Level 1
-	var cancelCalled bool
-	var mu sync.Mutex
-	proc.SetStepCancel(func() {
-		mu.Lock()
-		cancelCalled = true
-		mu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 	hm.scan()
 
-	mu.Lock()
-	called := cancelCalled
-	mu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("expected CancelStep NOT to be called at Level 1 (warn only)")
 	}
 
@@ -337,15 +324,6 @@ func TestHeartbeatMonitor_Level3CancelStep(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	// Set a step cancel to verify it does NOT get called at Level 3 (Story 45.2).
-	var cancelCalled bool
-	var mu sync.Mutex
-	proc.SetStepCancel(func() {
-		mu.Lock()
-		cancelCalled = true
-		mu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 
 	// Pre-seed with ConsecutiveStalls=2 so next scan triggers Level 3
@@ -360,10 +338,7 @@ func TestHeartbeatMonitor_Level3CancelStep(t *testing.T) {
 
 	hm.scan()
 
-	mu.Lock()
-	called := cancelCalled
-	mu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.2: passive mode — CancelStep MUST NOT be called at Level 3")
 	}
 

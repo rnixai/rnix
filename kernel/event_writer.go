@@ -92,25 +92,33 @@ func ReadAllEvents(path string) ([]SyscallEventDisk, error) {
 // ReadAllEventsWithErrors is ReadAllEvents plus a count of lines that failed to
 // unmarshal (Story 72.1 AC4). Blank lines are skipped without counting.
 func ReadAllEventsWithErrors(path string) ([]SyscallEventDisk, int, error) {
-	f, err := jsonl.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
-
 	var events []SyscallEventDisk
-	parseErrors := 0
-	scanErr := jsonl.Scan(f, path, func(line []byte) error {
-		var ev SyscallEventDisk
-		if err := json.Unmarshal(line, &ev); err != nil {
-			parseErrors++
-			return nil
-		}
+	parseErrors, err := ScanEvents(path, func(ev SyscallEventDisk) error {
 		events = append(events, ev)
 		return nil
 	})
-	if scanErr != nil {
-		return nil, parseErrors, scanErr
+	if err != nil {
+		return nil, parseErrors, err
 	}
 	return events, parseErrors, nil
+}
+
+// ScanEvents calls fn for each event of an events.jsonl file, without loading the
+// whole file. It stops at the first error of fn and returns it. Lines that fail to
+// unmarshal are skipped and counted.
+func ScanEvents(path string, fn func(SyscallEventDisk) error) (parseErrors int, err error) {
+	f, err := jsonl.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	err = jsonl.Scan(f, path, func(line []byte) error {
+		var ev SyscallEventDisk
+		if json.Unmarshal(line, &ev) != nil {
+			parseErrors++
+			return nil
+		}
+		return fn(ev)
+	})
+	return parseErrors, err
 }

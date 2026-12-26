@@ -78,6 +78,31 @@ const (
 //   - Tie-break: when dp[i-1][j] >= dp[i][j-1], the diff prefers the
 //     deletion path (matches the cmd/rnix algorithm).
 func ComputeLineDiff(base, current []string) []DiffLine {
+	// Two steps of a process mostly share their beginning and end. Only what is
+	// between has to go through the table below, which is quadratic.
+	head := 0
+	for head < len(base) && head < len(current) && base[head] == current[head] {
+		head++
+	}
+	tail := 0
+	for tail < len(base)-head && tail < len(current)-head && base[len(base)-1-tail] == current[len(current)-1-tail] {
+		tail++
+	}
+	if head+tail == 0 {
+		return lcsDiff(base, current)
+	}
+	out := make([]DiffLine, 0, max(len(base), len(current)))
+	for _, line := range base[:head] {
+		out = append(out, DiffLine{Kind: DiffEqual, Text: line})
+	}
+	out = append(out, lcsDiff(base[head:len(base)-tail], current[head:len(current)-tail])...)
+	for _, line := range base[len(base)-tail:] {
+		out = append(out, DiffLine{Kind: DiffEqual, Text: line})
+	}
+	return out
+}
+
+func lcsDiff(base, current []string) []DiffLine {
 	n, m := len(base), len(current)
 	if n == 0 && m == 0 {
 		return nil
@@ -98,9 +123,10 @@ func ComputeLineDiff(base, current []string) []DiffLine {
 	}
 
 	// LCS DP table
-	dp := make([][]int, n+1)
+	cells := make([]int32, (n+1)*(m+1))
+	dp := make([][]int32, n+1)
 	for i := range dp {
-		dp[i] = make([]int, m+1)
+		dp[i] = cells[i*(m+1) : (i+1)*(m+1)]
 	}
 	for i := 1; i <= n; i++ {
 		for j := 1; j <= m; j++ {

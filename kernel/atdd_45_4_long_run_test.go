@@ -3,7 +3,6 @@ package kernel
 import (
 	"os"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -125,15 +124,6 @@ func TestATDD_45_4_LongRun_001_30ScansNeverAutoSuspend(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	// Defense in depth — cancelCallback 设置但不应被触发
-	var cancelCalled bool
-	var cmu sync.Mutex
-	proc.SetStepCancel(func() {
-		cmu.Lock()
-		cancelCalled = true
-		cmu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 
 	const totalScans = 30
@@ -180,10 +170,7 @@ func TestATDD_45_4_LongRun_001_30ScansNeverAutoSuspend(t *testing.T) {
 	}
 
 	// (4) cancelCallback 从未被触发
-	cmu.Lock()
-	called := cancelCalled
-	cmu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.4 AC4.001: cancelCallback MUST NOT fire during 30-scan long-run (passive mode forbids CancelStep)")
 	}
 
@@ -203,7 +190,7 @@ func TestATDD_45_4_LongRun_001_30ScansNeverAutoSuspend(t *testing.T) {
 	}
 
 	t.Logf("Story 45.4 AC4.001: %d scans completed; ConsecutiveStalls=%d; emit count=%d; final action=%q; cancelCalled=%v; SuspendReason=%q (≈%.1f min simulation at 30s checkInterval)",
-		totalScans, cs, count, action, called, proc.GetSuspendReason(), float64(totalScans)*30.0/60.0)
+		totalScans, cs, count, action, proc.ctx.Err() != nil, proc.GetSuspendReason(), float64(totalScans)*30.0/60.0)
 }
 
 // -----------------------------------------------------------------------------
@@ -242,14 +229,6 @@ func TestATDD_45_4_LongRun_002_ParameterizedLongRunViaEnvVar(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	var cancelCalled bool
-	var cmu sync.Mutex
-	proc.SetStepCancel(func() {
-		cmu.Lock()
-		cancelCalled = true
-		cmu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 
 	for i := range totalScans {
@@ -286,10 +265,7 @@ func TestATDD_45_4_LongRun_002_ParameterizedLongRunViaEnvVar(t *testing.T) {
 		t.Errorf("Story 45.4 AC4.002: ConsecutiveStalls after %d scans = %d, want %d", totalScans, cs, totalScans)
 	}
 
-	cmu.Lock()
-	called := cancelCalled
-	cmu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.4 AC4.002: cancelCallback MUST NOT fire during long-run")
 	}
 
@@ -318,5 +294,5 @@ func TestATDD_45_4_LongRun_002_ParameterizedLongRunViaEnvVar(t *testing.T) {
 	}
 
 	t.Logf("Story 45.4 AC4.002: parameterized run completed — totalScans=%d; ConsecutiveStalls=%d; emit count=%d; final action=%q; cancelCalled=%v; SuspendReason=%q (≈%.1f min simulation at 30s checkInterval; set RNIX_45_4_LONG_RUN_SCANS=120 for full 1-hour coverage)",
-		totalScans, cs, count, action, called, proc.GetSuspendReason(), float64(totalScans)*30.0/60.0)
+		totalScans, cs, count, action, proc.ctx.Err() != nil, proc.GetSuspendReason(), float64(totalScans)*30.0/60.0)
 }

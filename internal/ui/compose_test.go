@@ -56,7 +56,7 @@ func TestRenderComposeSummary_WithFailures(t *testing.T) {
 	results := []compose.ScheduleResult{
 		{Name: "reviewer", PID: 1, ExitCode: 0, Duration: 6 * time.Second},
 		{Name: "writer", PID: 2, ExitCode: 1, Err: fmt.Errorf("LLM timeout"), Duration: 2 * time.Second},
-		{Name: "reporter", PID: 0, Err: fmt.Errorf("upstream dependency failed"), Duration: 0},
+		{Name: "reporter", PID: 0, Err: fmt.Errorf("%w: upstream dependency failed", compose.ErrSkipped), Duration: 0},
 	}
 
 	RenderComposeSummary(r, results, nil)
@@ -84,7 +84,7 @@ func TestRenderComposeSummary_WithSkipped(t *testing.T) {
 
 	results := []compose.ScheduleResult{
 		{Name: "upstream", PID: 1, ExitCode: 1, Err: fmt.Errorf("crashed"), Duration: 1 * time.Second},
-		{Name: "downstream", PID: 0, Err: fmt.Errorf("upstream dependency failed"), Duration: 0},
+		{Name: "downstream", PID: 0, Err: fmt.Errorf("%w: upstream dependency failed", compose.ErrSkipped), Duration: 0},
 	}
 
 	RenderComposeSummary(r, results, nil)
@@ -153,8 +153,8 @@ func TestRenderComposeSummaryJSON_Valid(t *testing.T) {
 		t.Fatalf("invalid JSON: %v\nraw: %s", err, buf.String())
 	}
 
-	if parsed["ok"] != true {
-		t.Error("expected ok=true")
+	if parsed["ok"] != false {
+		t.Error("expected ok=false when an agent failed")
 	}
 	data, ok := parsed["data"].(map[string]any)
 	if !ok {

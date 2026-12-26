@@ -33,7 +33,7 @@ func TestKeyLayer_NameAndContract(t *testing.T) {
 	if len(l.Docs) != 2 {
 		t.Errorf("Docs len = %d, want 2", len(l.Docs))
 	}
-	for _, k := range []string{"1/2/3", "o"} {
+	for _, k := range []string{"!/@/#", "h/l"} {
 		if doc, ok := l.Docs[k]; !ok {
 			t.Errorf(`Docs[%q] missing`, k)
 		} else if doc.Description == "" {
@@ -54,8 +54,8 @@ func TestKeyLayer_FallbackNilSafe(t *testing.T) {
 func TestKeyLayer_DocDescriptions(t *testing.T) {
 	l := KeyLayer(nil)
 	tests := map[string]string{
-		"1/2/3": "Switch sub-view",
-		"o":     "Sort by score",
+		"!/@/#": "Reputation / Topology / Synergy",
+		"h/l":   "Prev / next sub-view",
 	}
 	for k, want := range tests {
 		if got := l.Docs[k].Description; got != want {

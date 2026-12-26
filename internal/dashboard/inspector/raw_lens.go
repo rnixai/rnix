@@ -87,7 +87,7 @@ func RenderRawCLIStepHint() string {
 		"  %s CLI driver process: raw request recorded at step 1\n"+
 			"    This process ran the whole session in a single CLI call;\n"+
 			"    the raw argv / stdin / stdout are recorded only at step 1.\n"+
-			"    Jump to step 1 (g / Home) to view them.",
+			"    Jump to step 1 (H / Home) to view them.",
 		glyph)
 }
 

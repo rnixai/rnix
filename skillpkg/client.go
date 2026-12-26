@@ -150,7 +150,7 @@ func (c *RegistryClient) Verify(pkg *SkillPackage) error {
 		return fmt.Errorf("package %s has no checksum to verify", pkg.Name)
 	}
 
-	expected := strings.TrimPrefix(pkg.Checksum, "sha256:")
+	expected := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(pkg.Checksum)), "sha256:")
 	h := sha256.Sum256(pkg.Data)
 	actual := fmt.Sprintf("%x", h)
 

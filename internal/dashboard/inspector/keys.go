@@ -69,7 +69,7 @@ func KeyLayer(fallback ui.KeyHandler) *ui.KeyLayer {
 			return modes
 		},
 	}
-	l.Docs["1-5"] = ui.KeyDoc{Key: "1-5", Description: "Switch lens"}
+	l.Docs["1-6"] = ui.KeyDoc{Key: "1-6", Description: "Switch lens"}
 	l.Docs["h/l"] = ui.KeyDoc{Key: "h/l", Description: "Prev / next step"}
 	l.Docs["H/L"] = ui.KeyDoc{Key: "H/L", Description: "First / last step"}
 	l.Docs["j/k"] = ui.KeyDoc{Key: "j/k", Description: "Scroll lens content"}

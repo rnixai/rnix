@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -87,6 +88,42 @@ func (m dashboardModel) alertReserve() int {
 		return alertH + 1
 	}
 	return 0
+}
+
+// rightPaneInnerHeight returns the number of content lines of the right pane, or
+// of the expanded pane. Mirrors renderDashboard and renderDefaultLayout.
+func (m dashboardModel) rightPaneInnerHeight() int {
+	h := m.height
+	if h == 0 {
+		h = 40
+	}
+	h = max(h-m.titleBarHeight()-1-m.alertReserve(), 3)
+	if m.viewMode == viewDefault {
+		h = max(h-3, 3) // detail cards
+	}
+	return max(h-2, 1)
+}
+
+// scrollKey applies a navigation key to a scroll offset over total lines of
+// which page are visible. Returns handled=false for any other key.
+func scrollKey(key string, offset, total, page int) (int, bool) {
+	last := max(total-page, 0)
+	offset = min(offset, last)
+	if key == "space" || key == " " {
+		key = "pgdown"
+	}
+	handled := ui.HandleListKey(key, nil, &offset, last+1, ui.ListNavOpts{PageSize: max(page-1, 1)})
+	return offset, handled
+}
+
+// scrollLines returns the page of lines starting at offset, and its 1-based
+// position ("3-12/40"), empty when everything fits.
+func scrollLines(lines []string, offset, page int) ([]string, string) {
+	if len(lines) <= page {
+		return lines, ""
+	}
+	offset = max(0, min(offset, len(lines)-page))
+	return lines[offset : offset+page], fmt.Sprintf("%d-%d/%d", offset+1, offset+page, len(lines))
 }
 
 // clipLines keeps at most n lines of s.

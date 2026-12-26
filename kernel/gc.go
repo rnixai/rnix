@@ -317,10 +317,10 @@ func (k *KernelImpl) StartGcDaemon(ctx context.Context) {
 // scanGcCandidates walks <stepsDir>/<uuid>/proc-info.json and returns the
 // entries hit by the retention rules.
 //
-// Why not reuse LoadProcHistory: gc cares about (UUID, state, dead_at,
-// directory size) at scan time, not full ProcInfo + sort + maxSize truncation.
+// Why not reuse loadAllProcInfos: gc cares about (UUID, state, dead_at,
+// directory size) at scan time, not full ProcInfo + sort.
 // gc also runs periodically and must stream-scan without preloading a million
-// records into RAM. LoadProcHistory's structure has a different memory profile.
+// records into RAM.
 func scanGcCandidates(stepsDir string, cfg GcConfig) ([]GcCandidate, error) {
 	entries, err := os.ReadDir(stepsDir)
 	if err != nil {
@@ -349,7 +349,7 @@ func scanGcCandidates(stepsDir string, cfg GcConfig) ([]GcCandidate, error) {
 		piPath := filepath.Join(stepsDir, uuid, procInfoFilename)
 		data, readErr := os.ReadFile(piPath)
 		if readErr != nil {
-			// Missing proc-info.json → skip (best-effort, mirrors LoadProcHistory).
+			// Missing proc-info.json → skip (best-effort, mirrors loadAllProcInfos).
 			continue
 		}
 		var d procInfoDisk
@@ -358,6 +358,12 @@ func scanGcCandidates(stepsDir string, cfg GcConfig) ([]GcCandidate, error) {
 			continue
 		}
 		if d.UUID == "" {
+			continue
+		}
+		// The UUID names the directory that gets deleted. A copied or edited
+		// file must not point the deletion at another process.
+		if d.UUID != uuid {
+			log.Printf("[gc] warn: %s belongs to process %q, skipping", piPath, d.UUID)
 			continue
 		}
 		// AC#3: Running / Suspended exempt. Defense-in-depth: filter by the raw

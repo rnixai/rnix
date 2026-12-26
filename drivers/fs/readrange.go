@@ -2,6 +2,7 @@ package fs
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,38 +23,39 @@ const (
 
 // execRead returns lines offset..offset+limit-1 (1-based) of a file. Unlike a
 // plain read it can reach any part of a file of any size.
-func (f *HostFSFile) execRead(req writeRequest) error {
+func (f *HostFSFile) execRead(ctx context.Context, req writeRequest) ([]byte, error) {
 	device := "/dev/fs"
 	if req.Offset < 0 || req.Limit < 0 {
-		return types.NewDriverError("Read", device, fmt.Errorf("offset and limit must not be negative"), types.ErrInvalid)
+		return nil, types.NewDriverError("Read", device, fmt.Errorf("offset and limit must not be negative"), types.ErrInvalid)
 	}
 	if err := newProtection(f.workDir).check("Read", f.path); err != nil {
-		return err
+		return nil, err
 	}
-	file, err := os.Open(f.path)
+	file, info, err := openRegular("Read", device, f.path)
 	if err != nil {
-		return mapOSError("Read", device, err)
+		return nil, err
 	}
 	defer file.Close()
-	if info, err := file.Stat(); err != nil {
-		return mapOSError("Read", device, err)
-	} else if info.IsDir() {
-		return types.NewDriverError("Read", device, fmt.Errorf("is a directory; use Glob with pattern \"*\" to enumerate"), types.ErrIsDirectory)
-	}
 
 	first := max(req.Offset, 1)
 	br := bufio.NewReaderSize(file, 64*1024)
+	if head, _ := br.Peek(binarySniffBytes); isBinary(head) {
+		return []byte(binaryNotice(info.Size())), nil
+	}
 	var out strings.Builder
 	line, tokens, more := 0, 0, false
 	for {
 		text, n, err := readLineCapped(br, maxReadLineBytes)
 		if err != nil && !errors.Is(err, io.EOF) {
-			return mapOSError("Read", device, err)
+			return nil, mapOSError("Read", device, err)
 		}
 		if n == 0 {
 			break // end of file
 		}
 		line++
+		if line%256 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if line < first {
 			continue
 		}
@@ -82,8 +84,27 @@ func (f *HostFSFile) execRead(req writeRequest) error {
 		// line is the first one not shown.
 		fmt.Fprintf(&out, "\n[Showing lines %d-%d. Continue with offset=%d]", first, line-1, line)
 	}
-	f.response = []byte(out.String())
-	return nil
+	return []byte(out.String()), nil
+}
+
+// openRegular opens a regular file. Opening a named pipe would block until
+// something writes to it, and devices can be endless.
+func openRegular(op, device, path string) (*os.File, os.FileInfo, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, mapOSError(op, device, err)
+	}
+	if info.IsDir() {
+		return nil, nil, types.NewDriverError(op, device, fmt.Errorf("is a directory; use Glob with pattern \"*\" to enumerate"), types.ErrIsDirectory)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, types.NewDriverError(op, device, fmt.Errorf("%s is not a regular file (%s)", path, info.Mode().Type()), types.ErrInvalid)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, mapOSError(op, device, err)
+	}
+	return file, info, nil
 }
 
 // readLineCapped reads one line including its newline. It keeps at most limit

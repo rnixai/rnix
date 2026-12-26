@@ -1,9 +1,24 @@
 package skills
 
 import (
+	"log"
 	"os"
+	"path/filepath"
 	"strings"
 )
+
+// IsSkillDir reports whether entry of dir may hold a skill: a directory, or a
+// link to one. Hidden names never do.
+func IsSkillDir(dir string, entry os.DirEntry) bool {
+	if strings.HasPrefix(entry.Name(), ".") {
+		return false
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return entry.IsDir()
+	}
+	info, err := os.Stat(filepath.Join(dir, entry.Name()))
+	return err == nil && info.IsDir()
+}
 
 // SkillDiscovery scans available skills and provides metadata for matching.
 type SkillDiscovery struct {
@@ -20,6 +35,7 @@ func NewSkillDiscovery(loader *SkillLoader, searchDirs []string) *SkillDiscovery
 // DiscoverAll scans all search directories for valid skills and returns their metadata.
 // Project-level skills shadow global skills with the same name (first directory wins).
 // Invalid skills (missing or malformed SKILL.md) are silently skipped.
+// A search directory that cannot be read is logged and skipped.
 // Returns an empty list (not an error) if no directories exist or all are empty.
 func (d *SkillDiscovery) DiscoverAll() ([]SkillInfo, error) {
 	seen := make(map[string]bool)
@@ -28,14 +44,14 @@ func (d *SkillDiscovery) DiscoverAll() ([]SkillInfo, error) {
 	for _, dir := range d.searchDirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
+			if !os.IsNotExist(err) {
+				log.Printf("[skills] skipping %s: %v", dir, err)
 			}
-			return nil, err
+			continue
 		}
 
 		for _, entry := range entries {
-			if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			if !IsSkillDir(dir, entry) {
 				continue
 			}
 

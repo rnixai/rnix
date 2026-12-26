@@ -106,11 +106,5 @@ func (m dashboardModel) renderSecurityPane(width, height int) string {
 // securityAdjustScroll ensures securityCursor is visible within the viewport.
 // Kept in cmd/rnix because it depends on m.height (App Model dimension state).
 func securityAdjustScroll(m *dashboardModel) {
-	visibleLines := max(m.height/2-3, 1)
-	if m.security.Cursor < m.security.ScrollOffset {
-		m.security.ScrollOffset = m.security.Cursor
-	}
-	if m.security.Cursor >= m.security.ScrollOffset+visibleLines {
-		m.security.ScrollOffset = m.security.Cursor - visibleLines + 1
-	}
+	m.security.ScrollOffset, _ = security.AlertWindow(m.security, m.rightPaneInnerHeight())
 }

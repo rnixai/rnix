@@ -41,7 +41,7 @@ func TestATDD_42_2_009_Suspended_PreservesOriginalPath(t *testing.T) {
 
 	// Note: Suspend keeps the state machine in Running (suspend is a flag,
 	// not a separate state). The real regression check is the SaveProcInfo +
-	// LoadProcHistory roundtrip below — if the 30-x persistence path were
+	// loadProcHistory roundtrip below — if the 30-x persistence path were
 	// broken by Story 42.2, history.Len() would be 0.
 
 	// The new periodic-checkpoint path MUST NOT interfere with the existing
@@ -55,10 +55,10 @@ func TestATDD_42_2_009_Suspended_PreservesOriginalPath(t *testing.T) {
 		t.Fatalf("SaveProcInfo (30-x path): %v", err)
 	}
 
-	// Verify the snapshot is readable via LoadProcHistory (existing scan path).
-	hist, err := LoadProcHistory(baseDir, 100)
+	// Verify the snapshot is readable via loadProcHistory (existing scan path).
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("LoadProcHistory: %v", err)
+		t.Fatalf("loadProcHistory: %v", err)
 	}
 	if hist.Len() != 1 {
 		t.Errorf("history entries = %d, want 1 (30-x suspend path broken)", hist.Len())

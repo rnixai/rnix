@@ -14,6 +14,8 @@ import (
 
 	"github.com/rnixai/rnix/drivers/llm"
 	"github.com/rnixai/rnix/internal/config"
+	"github.com/rnixai/rnix/ipc"
+	"github.com/rnixai/rnix/internal/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -93,7 +95,7 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	// process environment (ipc/server_spawn.go → config.LoadDotenvDir +
 	// NewEnvLookup). Without this a key that lives only in .env made doctor
 	// report "not set" although spawns could use it.
-	lookup, envCheck := loadDoctorEnv()
+	lookup, dotenv, envCheck := loadDoctorEnv()
 	if envCheck != nil {
 		report.Global = append(report.Global, *envCheck)
 	}
@@ -101,9 +103,13 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	defer func() { doctorGetenv = os.Getenv }()
 
 	// Load providers (mirror main.go path)
-	providersCfg, cfgCheck := loadProvidersForDoctor()
+	globalProviders, cfgCheck := loadProvidersForDoctor()
 	if cfgCheck != nil {
 		report.Global = append(report.Global, *cfgCheck)
+	}
+	providersCfg, projCheck := addProjectProviders(globalProviders)
+	if projCheck != nil {
+		report.Global = append(report.Global, *projCheck)
 	}
 
 	// ----- per-provider checks -----
@@ -112,7 +118,30 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 			if doctorProvider != "" && p.Name != doctorProvider {
 				continue
 			}
-			report.Providers = append(report.Providers, checkProvider(cmd.Context(), p, doctorProbe))
+			keyErr := llm.CheckKeyScope(p, globalProviders, dotenv)
+			result := checkProvider(cmd.Context(), p, doctorProbe && keyErr == nil)
+			if keyErr != nil {
+				result.Checks = append(result.Checks, doctorCheck{
+					Code:    "key_scope",
+					Level:   checkError,
+					Message: "the project may not use this API key here",
+					Detail:  keyErr.Error(),
+				})
+				result.Status = providerStatus(result.Checks)
+			}
+			report.Providers = append(report.Providers, result)
+		}
+		if doctorProvider != "" && len(report.Providers) == 0 {
+			names := make([]string, len(providersCfg.Providers))
+			for i, p := range providersCfg.Providers {
+				names[i] = p.Name
+			}
+			report.Global = append(report.Global, doctorCheck{
+				Code:    "provider_not_found",
+				Level:   checkError,
+				Message: fmt.Sprintf("no provider named %q is configured", doctorProvider),
+				Hint:    "Configured providers: " + strings.Join(names, ", "),
+			})
 		}
 	}
 
@@ -144,19 +173,20 @@ var doctorGetenv = os.Getenv
 
 // loadDoctorEnv loads the project's .env files (.env → .env.local →
 // .env.{RNIX_ENV} → .env.{RNIX_ENV}.local), exactly as a spawn does, and
-// returns the lookup plus an informational check. Values are never reported.
-func loadDoctorEnv() (func(string) string, *doctorCheck) {
+// returns the lookup, the variables of those files and an informational check.
+// Values are never reported.
+func loadDoctorEnv() (func(string) string, map[string]string, *doctorCheck) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return os.Getenv, nil
+		return os.Getenv, nil, nil
 	}
 	proj, _ := config.ProjectDir(cwd)
 	if proj == "" {
-		return os.Getenv, nil
+		return os.Getenv, nil, nil
 	}
 	vars, err := config.LoadDotenvDir(proj, os.Getenv("RNIX_ENV"))
 	if err != nil {
-		return os.Getenv, &doctorCheck{
+		return os.Getenv, nil, &doctorCheck{
 			Code:    "dotenv_load_failed",
 			Level:   checkWarn,
 			Message: "cannot load project .env files (spawns will fail the same way)",
@@ -164,9 +194,9 @@ func loadDoctorEnv() (func(string) string, *doctorCheck) {
 		}
 	}
 	if len(vars) == 0 {
-		return os.Getenv, nil
+		return os.Getenv, nil, nil
 	}
-	return config.NewEnvLookup(vars), &doctorCheck{
+	return config.NewEnvLookup(vars), vars, &doctorCheck{
 		Code:    "dotenv_loaded",
 		Level:   checkInfo,
 		Message: fmt.Sprintf("project .env files loaded (%d variable(s))", len(vars)),
@@ -278,6 +308,43 @@ func loadProvidersForDoctor() (*llm.ProvidersConfig, *doctorCheck) {
 		Level:   checkInfo,
 		Message: fmt.Sprintf("providers.yaml loaded (%d provider(s))", len(cfg.Providers)),
 		Detail:  providersPath,
+	}
+}
+
+// addProjectProviders returns the providers a spawn from the current directory
+// works with: those of the project's providers.yaml merged into the global ones.
+func addProjectProviders(global *llm.ProvidersConfig) (*llm.ProvidersConfig, *doctorCheck) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return global, nil
+	}
+	proj, _ := config.ProjectDir(cwd)
+	if proj == "" {
+		return global, nil
+	}
+	path := filepath.Join(proj, ".rnix", "providers.yaml")
+	if _, err := os.Stat(path); err != nil {
+		return global, nil
+	}
+	var globalRaw []byte
+	if globalDir, err := config.GlobalDir(); err == nil {
+		globalRaw, _ = os.ReadFile(filepath.Join(globalDir, "providers.yaml")) // checked by loadProvidersForDoctor
+	}
+	merged, err := ipc.MergeProjectProviders(globalRaw, path)
+	if err != nil {
+		return global, &doctorCheck{
+			Code:    "project_providers_invalid",
+			Level:   checkError,
+			Message: "the project's providers.yaml cannot be used (spawns will fail the same way)",
+			Detail:  err.Error(),
+			Hint:    "Fix the YAML syntax / fields and re-run `rnix doctor`.",
+		}
+	}
+	return merged, &doctorCheck{
+		Code:    "project_providers_loaded",
+		Level:   checkInfo,
+		Message: fmt.Sprintf("project providers.yaml merged (%d provider(s) in total)", len(merged.Providers)),
+		Detail:  path,
 	}
 }
 
@@ -490,10 +557,7 @@ func runHelloProbe(ctx context.Context, p llm.ProviderConfig) doctorCheck {
 	}
 
 	summary := strings.TrimSpace(resp.Content)
-	detail := summary
-	if len(detail) > 240 {
-		detail = detail[:239] + "…"
-	}
+	detail := truncateRuneWidth(summary, 240)
 	if strings.Contains(strings.ToLower(summary), "hello") {
 		return doctorCheck{
 			Code:    "probe_passed",
@@ -558,7 +622,15 @@ func summarizeStatus(r doctorReport) string {
 }
 
 // renderDoctorHuman prints a human-readable doctor report.
-func renderDoctorHuman(w io.Writer, r doctorReport) {
+func renderDoctorHuman(out io.Writer, r doctorReport) {
+	w := &strings.Builder{}
+	defer func() {
+		text := w.String()
+		if ui.IsASCIIMode() {
+			text = ui.ASCIIGlyphs(text)
+		}
+		fmt.Fprint(out, text)
+	}()
 	fmt.Fprintf(w, "rnix doctor — tested at %s\n\n", r.TestedAt)
 	fmt.Fprintln(w, "[global]")
 	for _, c := range r.Global {

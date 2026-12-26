@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/rnixai/rnix/internal/atomicfile"
 	"github.com/rnixai/rnix/internal/jsonl"
@@ -49,8 +51,9 @@ type idxHeader struct {
 //   - idx missing → ErrIdxUnavailable
 //   - header unmarshal failure → ErrIdxUnavailable
 //   - header jsonl_size > actual jsonl size → ErrIdxUnavailable (corrupt)
-//   - header jsonl_size < actual + process DEAD → ErrIdxUnavailable (stale: no
-//     live writer will complete the idx, so a full scan is required) — AC5 row 3
+//   - header + entries do not cover the jsonl + process DEAD → ErrIdxUnavailable
+//     (stale: no live writer will complete the idx, so a full scan is required)
+//     — AC5 row 3
 //   - header jsonl_size <= actual + process ALIVE → valid (lag is normal, F11)
 //
 // procAlive reports whether the owning process can still append to the jsonl
@@ -72,6 +75,7 @@ func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) 
 	// Read header (first line).
 	var header idxHeader
 	headerRead := false
+	var covered int64 // the jsonl up to here is described by the idx
 	parseErrors := 0
 	total := 0
 
@@ -92,22 +96,20 @@ func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) 
 			if header.JSONLSize > jsonlSize {
 				return ErrIdxUnavailable
 			}
-			// AC5 row 3: header < actual + process dead → stale. A dead process
-			// will never complete its idx, so the lag is permanent — a full scan
-			// is the only way to see the tail. Live processes lag normally (F11).
-			if header.JSONLSize < jsonlSize && !procAlive {
-				return ErrIdxUnavailable
-			}
+			covered = header.JSONLSize
 			return nil
 		}
 
-		var raw idxEntry
+		var raw idxLine
 		if err := json.Unmarshal(line, &raw); err != nil {
 			parseErrors++
 			return nil
 		}
+		if raw.Offset == covered {
+			covered += raw.Length
+		}
 		total++
-		entry := StepIdxEntry(raw)
+		entry := StepIdxEntry(raw.idxEntry)
 		if _, seen := last[entry.Step]; !seen {
 			order = append(order, entry.Step)
 		}
@@ -120,6 +122,12 @@ func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) 
 	if !headerRead {
 		return nil, 0, 0, ErrIdxUnavailable // empty idx file
 	}
+	// AC5 row 3: entries missing + process dead → stale. A dead process will
+	// never complete its idx, so the lag is permanent — a full scan is the only
+	// way to see the rest. Live processes lag normally (F11).
+	if covered < jsonlSize && !procAlive {
+		return nil, 0, 0, ErrIdxUnavailable
+	}
 
 	// Build result with afterStep filter (same as ReadAllStepsWithErrors).
 	var result []StepIdxEntry
@@ -130,6 +138,35 @@ func ReadStepsFromIdx(idxPath, jsonlPath string, afterStep int, procAlive bool) 
 		result = append(result, last[stepNum])
 	}
 	return result, total, parseErrors, nil
+}
+
+// CountSteps returns the number of records in a steps.jsonl file. It counts the
+// lines of the sidecar index where there is an up-to-date one: the records carry
+// whole conversations, so reading them only to count them is slow.
+func CountSteps(stepsPath string) (int, error) {
+	_, modTime, err := jsonl.Stat(stepsPath)
+	if err != nil {
+		return 0, err
+	}
+	idxPath := filepath.Join(filepath.Dir(stepsPath), "steps.idx")
+	// The writer appends to the index right after the record.
+	if info, err := os.Stat(idxPath); err == nil && info.ModTime().Add(time.Second).After(modTime) {
+		if _, total, parseErrors, err := ReadStepsFromIdx(idxPath, stepsPath, 0, true); err == nil && parseErrors == 0 {
+			return total, nil
+		}
+	}
+
+	f, err := jsonl.Open(stepsPath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	count := 0
+	err = jsonl.Scan(f, stepsPath, func([]byte) error {
+		count++
+		return nil
+	})
+	return count, err
 }
 
 // ReadStepOffsetFromIdx finds the jsonl byte offset of the LAST record for the
@@ -220,6 +257,43 @@ func ParseIdxEntryFromJSONL(line []byte, offset int64) (StepIdxEntry, error) {
 		TokenCount:  lite.TokenCount,
 		TimestampMs: lite.Timestamp / 1e6, // ns → ms
 	}, nil
+}
+
+// ReadStepIdxFromJSONL builds the step list from the jsonl itself, for when the
+// idx is unavailable. Unlike ReadAllStepsWithErrors it does not hold the
+// conversation of every step in memory.
+func ReadStepIdxFromJSONL(jsonlPath string) ([]StepIdxEntry, int, int, error) {
+	f, err := jsonl.Open(jsonlPath)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer f.Close()
+
+	last := make(map[int]StepIdxEntry)
+	var order []int
+	total, parseErrors := 0, 0
+	var offset int64
+	if err := jsonl.Scan(f, jsonlPath, func(line []byte) error {
+		entry, err := ParseIdxEntryFromJSONL(line, offset)
+		offset += int64(len(line))
+		if err != nil {
+			parseErrors++
+			return nil
+		}
+		total++
+		if _, seen := last[entry.Step]; !seen {
+			order = append(order, entry.Step)
+		}
+		last[entry.Step] = entry
+		return nil
+	}); err != nil {
+		return nil, 0, parseErrors, err
+	}
+	entries := make([]StepIdxEntry, len(order))
+	for i, step := range order {
+		entries[i] = last[step]
+	}
+	return entries, total, parseErrors, nil
 }
 
 // ReadStepAtOffset reads a single StepRecord from jsonl at the given byte

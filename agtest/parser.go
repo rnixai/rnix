@@ -33,7 +33,7 @@ func ParseFile(path string) (*TestSuiteSpec, error) {
 	return suite, nil
 }
 
-// ParseDir scans a directory for *.yaml files and merges them into a single TestSuiteSpec.
+// ParseDir scans a directory for *.yaml and *.yml files and merges them into a single TestSuiteSpec.
 func ParseDir(dir string) (*TestSuiteSpec, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -104,5 +104,6 @@ func isSuiteFormat(data []byte) bool {
 }
 
 func isYAMLFile(name string) bool {
-	return strings.HasSuffix(strings.ToLower(name), ".yaml")
+	ext := strings.ToLower(filepath.Ext(name))
+	return ext == ".yaml" || ext == ".yml"
 }

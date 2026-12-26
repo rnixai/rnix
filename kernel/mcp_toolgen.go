@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
@@ -38,11 +39,13 @@ const (
 // mcpToolListResult is the JSON-RPC result shape of an MCP `tools/list` call.
 // inputSchema is optional (some servers / mocks omit it) and tolerated as nil.
 type mcpToolListResult struct {
-	Tools []struct {
-		Name        string         `json:"name"`
-		Description string         `json:"description"`
-		InputSchema map[string]any `json:"inputSchema"`
-	} `json:"tools"`
+	Tools []mcpTool `json:"tools"`
+}
+
+type mcpTool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
 }
 
 // buildMCPToolDefs discovers the tools of every MCP server mounted on proc and
@@ -81,8 +84,7 @@ func (k *KernelImpl) buildMCPToolDefs(proc *Process) ([]vfs.ToolDef, map[string]
 
 		result, err := mcpListTools(transport)
 		if err != nil {
-			log.Printf("[mcp-toolgen] pid=%d server=%s: tools/list failed: %v — skipping (process keeps base devices)", pid, server, err)
-			continue
+			log.Printf("[mcp-toolgen] pid=%d server=%s: tools/list failed after %d tools: %v (process keeps base devices)", pid, server, len(result.Tools), err)
 		}
 
 		for _, tool := range result.Tools {
@@ -143,20 +145,25 @@ func (k *KernelImpl) attachMCPToolDefs(proc *Process) {
 	proc.mu.Unlock()
 }
 
-// mcpListTools issues a single tools/list call against the transport and parses
-// the result. Timeout-bounded so a hung server cannot stall the caller.
+// mcpListTools reads the transport's tool list, page by page. If a page fails it
+// returns the tools found before. Timeout-bounded so a hung server cannot stall
+// the caller.
 func mcpListTools(transport vfs.MCPTransport) (mcpToolListResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), mcpToolListTimeout)
 	defer cancel()
-	resp, err := transport.Call(ctx, "tools/list", nil)
-	if err != nil {
-		return mcpToolListResult{}, err
+	items, err := vfs.ListMCPItems(func(method string, params json.RawMessage) (json.RawMessage, error) {
+		return transport.Call(ctx, method, params)
+	}, "tools/list", "tools")
+	var list mcpToolListResult
+	for _, item := range items {
+		var tool mcpTool
+		if uerr := json.Unmarshal(item, &tool); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("parse tool: %w", uerr))
+			continue
+		}
+		list.Tools = append(list.Tools, tool)
 	}
-	var parsed mcpToolListResult
-	if err := json.Unmarshal(resp, &parsed); err != nil {
-		return mcpToolListResult{}, fmt.Errorf("parse tools/list response: %w", err)
-	}
-	return parsed, nil
+	return list, err
 }
 
 // sanitizeMCPToolName maps a raw `mcp__server__tool` candidate to a unique,

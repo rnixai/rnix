@@ -22,6 +22,7 @@ These persistent flags work across most commands:
 | `--provider <p>` | LLM provider override |
 | `--fallback-model <m>` | Override the agent's fallback model |
 | `--fallback-provider <p>` | Override the agent's fallback provider |
+| `--reasoning-effort <e>` | Reasoning effort, passed to the provider as written |
 
 ## Spawning agents
 
@@ -39,7 +40,7 @@ Root-command flags (in addition to the global ones):
 | `-i`, `--intent <s>` | The intent to spawn an agent on (required to spawn) |
 | `--agent <name>` | Use a named agent definition (e.g. `code-analyst`) |
 | `--tools <a,b>` | The only tools the agent may use (e.g. `Read,Grep`); not enforced for CLI providers |
-| `--max-steps <n>` | Max reasoning steps; `0` = unlimited (default `0`) |
+| `--max-steps <n>` | Max reasoning steps; `0` = unlimited (default `0`); not enforced for codex-cli and cursor-cli |
 | `--dashboard` | Open the dashboard after spawning |
 
 ```bash
@@ -56,6 +57,7 @@ rnix -i "review this PR" --agent code-analyst -m opus
 | `rnix ps -a` / `--all` | Include finished (Dead/Zombie) processes |
 | `rnix ps --uuid` | Show the UUID column |
 | `rnix kill <pid>` | Terminate a process |
+| `rnix wait <pid>` | Block until the process ends and exit with its exit code (`--timeout <d>`: give up with exit code 124, the process keeps running) |
 | `rnix strace <pid>` | Stream a process's syscalls live (`--verbose`, `--json`) |
 | `rnix suspend <pid>` | Suspend a running process |
 | `rnix resume <uuid>` | Resume a suspended/exited process, keeping its UUID |
@@ -66,11 +68,6 @@ rnix -i "review this PR" --agent code-analyst -m opus
 `ps` shows PID, state, skills, tokens, and elapsed time. `strace` is the fastest
 way to understand what an agent actually did.
 
-There is no separate public wait subcommand in the current CLI. Waiting and
-reaping are kernel/compose internals: watch completion with `rnix ps -a` or
-`rnix strace <pid>`, and let `compose` dependency conditions wait between DAG
-nodes.
-
 ## Multi-agent orchestration
 
 Driven by a compose file (default `.rnix/compose.yaml`). See
@@ -78,10 +75,10 @@ Driven by a compose file (default `.rnix/compose.yaml`). See
 
 | Command | Purpose |
 |---------|---------|
-| `rnix compose up` | Parse the compose file, resolve the DAG, spawn all agents in order |
+| `rnix compose up` | Parse the compose file, resolve the DAG, spawn all agents in order; reports why nodes failed or were skipped (`--json` also has every output) |
 | `rnix compose up -f <file>` | Use a specific compose file |
 | `rnix compose down` | Stop all agents from the compose orchestration |
-| `rnix compose resume` | Resume a compose DAG (see `--help` for node selection) |
+| `rnix compose resume --node <name>` | Continue a node that failed or was suspended, then run what depends on it |
 
 ## Declarative intent
 

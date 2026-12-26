@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 
 	"github.com/goccy/go-yaml"
+
+	"github.com/rnixai/rnix/internal/atomicfile"
 )
 
 const registryFileName = ".registry.yaml"
@@ -58,7 +60,7 @@ func (r *LocalRegistry) save(reg *registryData) error {
 		return fmt.Errorf("create registry directory: %w", err)
 	}
 
-	if err := os.WriteFile(r.registryPath(), data, 0o644); err != nil {
+	if err := atomicfile.Rewrite(r.registryPath(), data); err != nil {
 		return fmt.Errorf("write registry: %w", err)
 	}
 	return nil

@@ -23,8 +23,8 @@ import (
 // 56.1–56.4 的 raw capture 链路只在成功路径工作（hook 位于 Write-成功分支）。
 // 本文件验证裁决 2/3：
 //   - AC1: primary Write 失败（非 transient、无 fallback）→ outcome=error 记录
-//   - AC2: fallback 场景同 step 双记录 + ReadRawForStep last-match
-//   - AC3: transient retry 失败记录（step N）与重试成功记录（step N+1）共存
+//   - AC2: fallback 场景同 step 双记录 + ReadRawForStepWithErrors last-match
+//   - AC3: transient retry 失败记录（step N）与重试成功记录（同为 step N）共存
 //   - AC6: ReadRawForStepWithErrors last-match 语义锚定
 //   - AC7: 成功记录 JSON 无 outcome/error 键；suspend 早退不产生记录；
 //          fbFD Open 失败不产生记录
@@ -158,9 +158,9 @@ func waitDone(t *testing.T, proc *Process) ExitStatus {
 
 func rawRecordsFor(t *testing.T, baseDir, uuid string) []vfs.RawCapture {
 	t.Helper()
-	records, err := ReadAllRaw(filepath.Join(baseDir, "steps", uuid, "raw.jsonl"))
+	records, _, err := ReadAllRawWithErrors(filepath.Join(baseDir, "steps", uuid, "raw.jsonl"))
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	return records
 }
@@ -267,17 +267,17 @@ func TestATDD_56_7_AC2_FallbackSuccess_TwoRecordsSameStep(t *testing.T) {
 		t.Errorf("both records must share the step (same reason-loop iteration): primary=%d fallback=%d", prim.Step, fb.Step)
 	}
 
-	// AC2/AC6: ReadRawForStep 返回 fallback 记录（last-match，终态优先）
+	// AC2/AC6: ReadRawForStepWithErrors 返回 fallback 记录（last-match，终态优先）
 	rawPath := filepath.Join(baseDir, "steps", proc.UUID, "raw.jsonl")
-	rec, err := ReadRawForStep(rawPath, prim.Step)
+	rec, _, err := ReadRawForStepWithErrors(rawPath, prim.Step)
 	if err != nil {
-		t.Fatalf("ReadRawForStep: %v", err)
+		t.Fatalf("ReadRawForStepWithErrors: %v", err)
 	}
 	if rec == nil {
-		t.Fatal("ReadRawForStep returned nil")
+		t.Fatal("ReadRawForStepWithErrors returned nil")
 	}
 	if url, _ := rec.Request["url"].(string); url != "https://fallback.example/v1" {
-		t.Errorf("ReadRawForStep must return the fallback record (last-match), got url=%v outcome=%q", rec.Request["url"], rec.Outcome)
+		t.Errorf("ReadRawForStepWithErrors must return the fallback record (last-match), got url=%v outcome=%q", rec.Request["url"], rec.Outcome)
 	}
 }
 
@@ -357,9 +357,9 @@ func TestATDD_56_7_AC3_TransientRetry_FailureAndSuccessRecordsCoexist(t *testing
 	if ok.Outcome != "" {
 		t.Errorf("retry-success record must have empty Outcome, got %q", ok.Outcome)
 	}
-	// 关键时序事实：continue 会执行 step++，retry 实际落在下一个 step
-	if ok.Step != fail.Step+1 {
-		t.Errorf("retry success lands on the NEXT step (continue does step++): fail=%d success=%d", fail.Step, ok.Step)
+	// A retry repeats the step; it does not use one up.
+	if ok.Step != fail.Step {
+		t.Errorf("retry must keep the step number: fail=%d success=%d", fail.Step, ok.Step)
 	}
 }
 
@@ -444,9 +444,9 @@ func TestATDD_56_7_AC7_OldFormatRecords_ParseWithZeroValues(t *testing.T) {
 	if err := os.WriteFile(path, []byte(old+"\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	records, err := ReadAllRaw(path)
+	records, _, err := ReadAllRawWithErrors(path)
 	if err != nil {
-		t.Fatalf("ReadAllRaw: %v", err)
+		t.Fatalf("ReadAllRawWithErrors: %v", err)
 	}
 	if len(records) != 1 {
 		t.Fatalf("len = %d, want 1", len(records))

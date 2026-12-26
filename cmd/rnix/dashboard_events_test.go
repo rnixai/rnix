@@ -328,14 +328,24 @@ func TestDetectSpawnExitEvents(t *testing.T) {
 		}
 	})
 
-	t.Run("empty previous returns nil (first tick)", func(t *testing.T) {
-		prev := map[types.PID]vfs.ProcInfo{}
+	t.Run("no previous list returns nil (first tick)", func(t *testing.T) {
+		var prev map[types.PID]vfs.ProcInfo
 		curr := []vfs.ProcInfo{
 			{PID: 1, State: types.StateRunning, Intent: "init", CreatedAt: now},
 		}
 		events := detectSpawnExitEvents(prev, curr)
 		if events != nil {
-			t.Errorf("expected nil on first tick (empty prev), got %d events", len(events))
+			t.Errorf("expected nil on first tick, got %d events", len(events))
+		}
+	})
+
+	t.Run("first process after an empty list is a spawn", func(t *testing.T) {
+		curr := []vfs.ProcInfo{
+			{PID: 1, State: types.StateRunning, Intent: "init", CreatedAt: now},
+		}
+		events := detectSpawnExitEvents(map[types.PID]vfs.ProcInfo{}, curr)
+		if len(events) != 1 || events[0].Type != EventSpawn {
+			t.Errorf("got %+v, want one SPAWN", events)
 		}
 	})
 }
@@ -685,8 +695,8 @@ func TestMergeUnifiedEvents_PIDFallbackWhenNoUUID(t *testing.T) {
 func TestUnifiedEvents_BackwardCompat(t *testing.T) {
 	// Verify newDashboardModel initializes unified event fields
 	m := newDashboardModel(nil)
-	if m.prevProcessPIDs == nil {
-		t.Error("prevProcessPIDs should be initialized")
+	if m.prevProcessPIDs != nil {
+		t.Error("prevProcessPIDs should be nil until the first process list arrives")
 	}
 	if m.budgetAlertSeen == nil {
 		t.Error("budgetAlertSeen should be initialized")

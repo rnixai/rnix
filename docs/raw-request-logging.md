@@ -59,8 +59,9 @@ raw_capture:
 失败恰恰是最需要「取回真实请求」的场景。56.7 把 raw capture 链路补到失败路径：
 
 - **primary Write 失败**（transient 与终态都算；suspend 早退除外——挂起非失败，进程将 resume）→ 该次调用照常落盘，带 `outcome`/`error` 标记。
+- **压缩上下文的请求** → 成败均落盘，带 `purpose: "compact"`，`step` 是压缩发生时所在的步。按 step 查询时优先返回该步自己的请求。
 - **fallback 调用**（`attemptFallback` 的 fbFD）→ 成败均落盘。primary 失败 + fallback 成功时同一 `step` 会有**两条**记录（前者带 outcome=error，后者无 outcome 键）。
-- **同 step 多条记录的查询语义**：`ReadRawForStep` / `get_raw_capture --step` 取 **last-match**（终态优先——fallback 记录晚于 primary 失败记录）。旧数据（每 step 单条）行为不变。transient retry 因 reason 循环的 `continue` 会 `step++`，失败记录与重试成功记录分属相邻 step，不叠加。
+- **同 step 多条记录的查询语义**：`ReadRawForStepWithErrors` / `get_raw_capture --step` 取 **last-match**（终态优先——fallback 记录晚于 primary 失败记录）。旧数据（每 step 单条）行为不变。瞬时错误和限流重试不推进步号，失败记录与重试后的记录属于同一 step。
 - **Stream 失败归集**（`LLMFile.writeStream`）：error 事件不再提前 return——drain 到 channel close 再归集 sink（56.3 时序铁律：`sink.set` 先于 `close(ch)`），失败调用的 `LastRawCapture()` 是含已累积 stdout/stderr/exit_code 的终态。`ErrStreamIncomplete` 泛化错误在 capture 有 stderr 时追加 `(exit N; stderr: <尾部≤2KB>)` 诊断。
 - **codex/cursor stderr 透传**：Stream 无 result 退出时 error 事件消息追加 `(exit N): <stderr 尾部≤2KB>`（`stderrTail`，UTF-8 边界安全）；全量 stderr 仍在 raw capture 的 `response.stderr`。claude/qwen 的 no-result 路径原本就先 `cmd.Wait()` 再读 stderr，行为不变。
 - **渲染**：`RenderRawLens` 对 `outcome=="error"` 记录在 Response 段之前渲染一行 `⚠ outcome: error — <error>`，`rnix strace --raw` 与 dashboard Raw lens 双路自动生效。
@@ -90,7 +91,7 @@ raw_capture:
 - 整行 ≤ `max_output_bytes` → 不动
 - 整行 > `max_output_bytes` → 按 `Response` 优先、`Request` 次之的顺序，**逐次驱逐当前 map 内最大的 string 字段**，把字段值替换成 `<truncated: <N> bytes, max=<M>>` 标记并累加 `original_bytes`，置 `truncated: true`，直到整行落入预算
 
-进程不会因截断中断；语义对齐 `drivers/mcp/transport.go::truncateResultLocked`。`max_output_bytes` 与 `ReadAllRaw` 内 `bufio.Scanner` 上限是一致语义（per-record 行长度），不会出现「截断后仍读不回来」的内部矛盾。
+进程不会因截断中断；语义对齐 `drivers/mcp/transport.go::truncateResultLocked`。读取时对单条长度没有上限，旧版本写下的超过 4 MB 的记录也能读出。
 
 ## 留存
 
@@ -125,7 +126,7 @@ gc:
 - `vfs.RawCapture` — 中立信封 struct（`vfs/raw_capture.go`）
 - `vfs.RedactHeaders` / `vfs.RedactCredential` / `vfs.RedactArgv` — 脱敏 helper（`vfs/redact.go`）
 - `kernel.RawCaptureConfig` + `SetRawCaptureConfig` / `RawCaptureCfg` — kernel 级开关（`kernel/raw_capture_config.go`）
-- `kernel.RawWriter` + `NewRawWriter` / `WriteRaw` / `ReadAllRaw` / `ReadRawForStep` — NDJSON writer（`kernel/raw_writer.go`）
+- `kernel.RawWriter` + `NewRawWriter` / `WriteRaw` / `ReadAllRawWithErrors` / `ReadRawForStepWithErrors` — NDJSON writer（`kernel/raw_writer.go`）
 - `kernel.captureRawLLMCall` — reasonStep 钩子（`kernel/raw_writer.go`，落点 LLM Read 事件之后；review patch P6 自 Write 事件后挪到 Read 事件后，以便未来 Stream-style driver 在 Read 期间累积响应）
 - `LLMFile.LastRawCapture()` — field-first / fallback-委托（`drivers/llm/vfsfile.go`）：优先返回 per-Open `f.lastRawCapture`，nil 时 fallback 委托 `rawCaptureDriver`
 - `drivers/llm/raw_capture.go` — driver 层共享设施：
@@ -195,10 +196,10 @@ streaming 路径下捕获原始 SSE 字节流要点：
 | 项 | 内容 |
 |----|------|
 | 方法常量 | `MethodGetRawCapture = "get_raw_capture"`（`ipc/protocol.go`） |
-| Request | `GetRawCaptureRequest{ PID, UUID string, Step int }`——`Step==0` 取全部记录，`Step>0` 取该 step 单条 |
+| Request | `GetRawCaptureRequest{ PID, UUID string, Step int, Stream bool }`——`Step==0` 取全部记录，`Step>0` 取该 step 单条；`Stream` 时逐条发送 `raw_capture` 事件，总量不受单条 IPC 消息上限（64 MB）约束，`strace --raw` 用的就是它 |
 | Response | `GetRawCaptureResponse{ Records []vfs.RawCapture, ParseErrors int }`——直接复用 `vfs.RawCapture`，不另造 wire 类型 |
 | UUID 解析 | `UUID==""` 时由 PID 经 `GetProcess`（live）→ `FindHistoryByPID`（reaped 历史）解析 |
-| 读盘 | `resolveRawPath(uuid)` → `<baseDir>/steps/<uuid>/raw.jsonl`；`kernel.ReadAllRawWithErrors` / `kernel.ReadRawForStep` |
+| 读盘 | `resolveRawPath(uuid)` → `<baseDir>/steps/<uuid>/raw.jsonl`；`kernel.ReadAllRawWithErrors` / `kernel.ReadRawForStepWithErrors` |
 | 无文件 / 空 uuid | 返回 `{Records: []}`（`OK=true` 空列表，**不报错**，与 `list_events` 一致） |
 
 ### 路① `rnix strace <pid> --raw`

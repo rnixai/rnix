@@ -3,12 +3,8 @@ package ipc
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log"
 	"net"
 
-	rnixctx "github.com/rnixai/rnix/context"
-	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/kernel"
 )
 
@@ -141,94 +137,4 @@ func (s *Server) handleReplayLoad(conn net.Conn, rawPayload json.RawMessage) {
 
 	payload, _ := json.Marshal(resp)
 	writeResponse(conn, Response{OK: true, Payload: payload})
-}
-
-// handleForkContinue creates a new process from a fork context (fork-continue).
-// Context is pre-allocated and populated with replayed messages, then passed to
-// kernel.Spawn via PreallocatedCtxID + SkipReasonLoop to use the standard path.
-func (s *Server) handleForkContinue(conn net.Conn, rawPayload json.RawMessage) {
-	var req ForkContinueRequest
-	if err := json.Unmarshal(rawPayload, &req); err != nil {
-		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INVALID", Message: "invalid fork_continue request"}})
-		return
-	}
-
-	if req.Intent == "" {
-		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INVALID", Message: "intent is required"}})
-		return
-	}
-
-	// Determine parent PID and validity
-	parentPID := types.PID(req.OriginalPID)
-	ppidValid := false
-	if parentPID > 0 {
-		if _, ok := s.kern.GetProcess(parentPID); ok {
-			ppidValid = true
-		} else {
-			parentPID = 0
-		}
-	}
-
-	// Allocate context and replay messages BEFORE creating the process,
-	// so failures here don't leave orphaned process resources.
-	var cid types.CtxID
-	if s.ctxMgr != nil {
-		var err error
-		// 0 = no slot ceiling (Story 71.1). A replayed recording gets the same
-		// unlimited context a fresh spawn does.
-		cid, err = s.ctxMgr.CtxAlloc(0)
-		if err != nil {
-			writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INTERNAL", Message: fmt.Sprintf("CtxAlloc failed: %v", err)}})
-			return
-		}
-
-		if req.SystemPrompt != "" {
-			if err := s.ctxMgr.SetSystemPrompt(cid, req.SystemPrompt); err != nil {
-				_ = s.ctxMgr.CtxFree(cid)
-				writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INTERNAL", Message: fmt.Sprintf("SetSystemPrompt failed: %v", err)}})
-				return
-			}
-		}
-
-		for i, msg := range req.Messages {
-			if msg.Role == "system" {
-				continue
-			}
-			if msg.ToolCallID != "" {
-				if err := s.ctxMgr.AppendToolResult(cid, msg.ToolCallID, msg.Content); err != nil {
-					log.Printf("[fork_continue] warning: AppendToolResult failed at message %d: %v", i, err)
-				}
-			} else {
-				if err := s.ctxMgr.AppendMessage(cid, rnixctx.Role(msg.Role), msg.Content); err != nil {
-					log.Printf("[fork_continue] warning: AppendMessage failed at message %d: %v", i, err)
-				}
-			}
-		}
-	}
-
-	// Use standard Spawn path with pre-allocated context and no reason loop
-	pid, err := s.kern.Spawn(req.Intent, nil, kernel.SpawnOpts{
-		ParentPID:         parentPID,
-		PreallocatedCtxID: cid,
-		SkipReasonLoop:    true,
-	})
-	if err != nil {
-		if cid != 0 {
-			_ = s.ctxMgr.CtxFree(cid)
-		}
-		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "INTERNAL", Message: err.Error()}})
-		return
-	}
-
-	actualPPID := parentPID
-	if !ppidValid {
-		actualPPID = 0
-	}
-
-	respPayload, _ := json.Marshal(ForkContinueResponse{
-		PID:       pid,
-		PPID:      actualPPID,
-		PPIDValid: ppidValid,
-	})
-	writeResponse(conn, Response{OK: true, Payload: respPayload})
 }

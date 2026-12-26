@@ -25,6 +25,36 @@ import (
 	"github.com/rnixai/rnix/ipc"
 )
 
+// DetailRetry records when a failed step detail fetch may be tried again.
+type DetailRetry struct {
+	Failures int
+	AtTick   int
+}
+
+// maxDetailRetryTicks caps the wait between two fetches of the same step detail.
+const maxDetailRetryTicks = 60
+
+// DetailFetchFailed schedules the next try for step, waiting twice as long after
+// every failure. Returns how many times in a row the fetch has failed.
+func (s *TimelineState) DetailFetchFailed(step, tick int) int {
+	if s.DetailRetries == nil {
+		s.DetailRetries = make(map[int]DetailRetry)
+	}
+	n := s.DetailRetries[step].Failures + 1
+	wait := maxDetailRetryTicks
+	if n < 6 {
+		wait = 1 << n
+	}
+	s.DetailRetries[step] = DetailRetry{Failures: n, AtTick: tick + wait}
+	return n
+}
+
+// needsDetail reports whether the detail of step is missing and may be fetched now.
+func (s TimelineState) needsDetail(step int) bool {
+	retry, failed := s.DetailRetries[step]
+	return s.StepDetailCache[step] == nil && (!failed || s.DetailTick >= retry.AtTick)
+}
+
 // TimelineState 是 TimelineModel 的状态容器，包含 spec § AC4 列出的 16 字段。
 //
 // 字段分组：
@@ -49,6 +79,8 @@ type TimelineState struct {
 	StepDetailCache map[int]*ipc.GetStepDetailResponse
 	LastFetchedStep int
 	FetchingDetail  bool
+	DetailRetries   map[int]DetailRetry // failed detail fetches by step number
+	DetailTick      int                 // current tick, compared with DetailRetry.AtTick
 	StepFilters     map[string]bool
 	StepFilterMode  bool
 	StepExpandedIdx int

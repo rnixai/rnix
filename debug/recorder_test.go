@@ -17,7 +17,7 @@ func TestNewRecorder_CreatesDirectoryAndFile(t *testing.T) {
 	baseDir := t.TempDir()
 	pid := types.PID(42)
 
-	rec, err := NewRecorder(baseDir, pid, "test intent")
+	rec, err := NewRecorder(baseDir, pid, "", "test intent")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestNewRecorder_CreatesDirectoryAndFile(t *testing.T) {
 // 14.1-REC-002: Recorder.WriteEvent 写入 JSONL 格式
 func TestRecorder_WriteEvent_JSONL(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(1), "test")
+	rec, err := NewRecorder(baseDir, types.PID(1), "", "test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestRecorder_WriteEvent_JSONL(t *testing.T) {
 // 14.1-REC-003: Recorder.WriteEvent 递增 SeqNum
 func TestRecorder_WriteEvent_IncrementsSeqNum(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(1), "test")
+	rec, err := NewRecorder(baseDir, types.PID(1), "", "test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestRecorder_WriteEvent_IncrementsSeqNum(t *testing.T) {
 // 14.1-REC-004: Recorder.Close 更新 metadata.json status 为 "completed"
 func TestRecorder_Close_UpdatesMetadata(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(10), "close test")
+	rec, err := NewRecorder(baseDir, types.PID(10), "", "close test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestRecorder_Close_UpdatesMetadata(t *testing.T) {
 // 14.1-REC-005: Recorder.Stop 更新 metadata.json status 为 "stopped"
 func TestRecorder_Stop_UpdatesMetadata(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(20), "stop test")
+	rec, err := NewRecorder(baseDir, types.PID(20), "", "stop test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestRecorder_Stop_UpdatesMetadata(t *testing.T) {
 // 14.1-REC-006: NewRecorder 写入 metadata.json status 为 "recording"
 func TestNewRecorder_InitialMetadata(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(5), "init test")
+	rec, err := NewRecorder(baseDir, types.PID(5), "", "init test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestNewRecorder_InitialMetadata(t *testing.T) {
 // 14.1-REC-007: Recorder 并发 WriteEvent 安全性
 func TestRecorder_ConcurrentWriteEvent(t *testing.T) {
 	baseDir := t.TempDir()
-	rec, err := NewRecorder(baseDir, types.PID(99), "concurrency test")
+	rec, err := NewRecorder(baseDir, types.PID(99), "", "concurrency test")
 	if err != nil {
 		t.Fatalf("NewRecorder failed: %v", err)
 	}

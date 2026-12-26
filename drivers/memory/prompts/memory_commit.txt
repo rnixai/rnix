@@ -28,11 +28,12 @@ Do not save:
 
 ## Target scopes
 
-- `memory` (default): Project-level memory, stored in `.rnix/memory/MEMORY.md`. Use for project-specific knowledge.
-- `global_memory`: Global memory, stored in `~/.config/rnix/memory/MEMORY.md`. Use for cross-project knowledge (user preferences, general patterns).
+- `memory` (default): Project-level memory. Use for project-specific knowledge.
+- `global_memory`: Global memory. Use for cross-project knowledge (user preferences, general patterns).
 
 ## Notes
 
 - All writes are security-scanned before persistence. Prompt injection attempts, hidden Unicode, and exfiltration commands are rejected.
+- The files live outside the project directory. Use the `snapshot` action to read them, not a file tool.
 - Each scope has an independent character capacity limit. Check with `capacity` action before large writes.
 - Entries persist immediately to disk. Future agents receive a frozen snapshot at spawn time.

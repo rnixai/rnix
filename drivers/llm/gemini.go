@@ -1,12 +1,14 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	mathrand "math/rand/v2"
 	"net/http"
 	"regexp"
@@ -35,6 +37,7 @@ type GeminiDriver struct {
 	thinkingLevel  string
 	httpClient     *http.Client
 	baseURL        string
+	maxTokens      int
 	missingKey     missingKeyEnv
 }
 
@@ -49,6 +52,7 @@ type geminiDriverConfig struct {
 	thinkingLevel  string
 	httpClient     *http.Client
 	baseURL        string
+	maxTokens      int
 	missingKey     missingKeyEnv
 }
 
@@ -94,17 +98,29 @@ func WithGeminiHTTPClient(client *http.Client) GeminiOption {
 	return func(c *geminiDriverConfig) { c.httpClient = client }
 }
 
-// WithGeminiBaseURL overrides the default Gemini base URL via
-// HTTPOptions.BaseURL — primarily for testing with httptest.NewServer.
+// WithGeminiBaseURL overrides the default Gemini base URL (scheme and host,
+// without the API version, which the SDK appends).
 func WithGeminiBaseURL(baseURL string) GeminiOption {
 	return func(c *geminiDriverConfig) { c.baseURL = baseURL }
 }
+
+// WithGeminiMaxTokens sets the default maxOutputTokens for requests without one.
+func WithGeminiMaxTokens(n int) GeminiOption {
+	return func(c *geminiDriverConfig) { c.maxTokens = n }
+}
+
+// geminiNoKey is sent to a third-party base_url configured without api_key_env.
+// An empty key would make the SDK pick up GEMINI_API_KEY / GOOGLE_API_KEY.
+const geminiNoKey = "no-api-key"
 
 // NewGeminiDriver creates a new driver backed by the official genai SDK.
 func NewGeminiDriver(name string, opts ...GeminiOption) *GeminiDriver {
 	cfg := geminiDriverConfig{timeout: DefaultTimeout}
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.apiKey == "" && thirdPartyBaseURL(cfg.baseURL, "generativelanguage.googleapis.com") {
+		cfg.apiKey = geminiNoKey
 	}
 	return &GeminiDriver{
 		name:           name,
@@ -115,6 +131,7 @@ func NewGeminiDriver(name string, opts ...GeminiOption) *GeminiDriver {
 		thinkingLevel:  cfg.thinkingLevel,
 		httpClient:     cfg.httpClient,
 		baseURL:        cfg.baseURL,
+		maxTokens:      cfg.maxTokens,
 		missingKey:     cfg.missingKey,
 	}
 }
@@ -147,7 +164,7 @@ func (d *GeminiDriver) Info() DriverInfo {
 	}
 }
 
-// HealthCheck performs a lightweight model lookup.
+// HealthCheck performs a lightweight model listing.
 func (d *GeminiDriver) HealthCheck(ctx context.Context) error {
 	if err := d.missingKey.err(d.name); err != nil {
 		return fmt.Errorf("health check: %w", err)
@@ -156,7 +173,7 @@ func (d *GeminiDriver) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("health check: create client: %w", err)
 	}
-	_, err = client.Models.Get(ctx, "models/gemini-2.0-flash", nil)
+	_, err = client.Models.List(ctx, &genai.ListModelsConfig{PageSize: 1})
 	if err != nil {
 		return fmt.Errorf("health check: %w", err)
 	}
@@ -191,8 +208,8 @@ func (d *GeminiDriver) buildConfig(req LLMRequest, tools []ToolDef) *genai.Gener
 			Parts: []*genai.Part{{Text: req.SystemPrompt}},
 		}
 	}
-	if req.MaxTokens > 0 {
-		cfg.MaxOutputTokens = int32(req.MaxTokens)
+	if n := cmp.Or(max(req.MaxTokens, 0), d.maxTokens); n > 0 {
+		cfg.MaxOutputTokens = int32(min(n, math.MaxInt32))
 	}
 	if req.Temperature != nil {
 		t := float32(*req.Temperature)
@@ -743,17 +760,27 @@ func (d *GeminiDriver) classifyError(err error) error {
 		if msg == "" {
 			msg = err.Error()
 		}
-		// Story 73.2 / AC2: genai.APIError exposes only Code/Message — the
-		// response headers are UNREACHABLE through this SDK. No fabrication:
-		// pass nil headers and rely on body parsing alone (nil degrades to
-		// parseWaitFromBody inside resolveRateLimitWait).
+		// The SDK drops the response headers, so the wait comes from the
+		// structured details or else from the message text.
+		info := parseGeminiErrorDetails(apiErr.Details)
 		retryAfter, resetAt, source, _ := resolveRateLimitWait(nil, msg, time.Now())
+		if info.retryDelay > 0 {
+			retryAfter, resetAt, source = info.retryDelay, time.Time{}, "body"
+		}
+		if info.invalidKey { // reported as 400
+			return NewLLMError(d.name, apiErr.Code, fmt.Errorf("%s: %w", msg, ErrAuth))
+		}
 		switch apiErr.Code {
-		case 401:
-			return NewLLMError(d.name, 401, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 401, 403:
+			return NewLLMError(d.name, apiErr.Code, fmt.Errorf("%s: %w", msg, ErrAuth))
+		case 413:
+			return NewLLMError(d.name, 413, fmt.Errorf("%s: %w", msg, ErrContextLength))
 		case 429:
-			// Story 73.1 / AC4: body-evidence split (genai.APIError carries no
-			// structured error.type; the message is the only evidence).
+			if info.dailyQuota {
+				// retryDelay, if any, is for the per-minute limit.
+				return NewLLMError(d.name, 429, NewRateLimitErrorWithWait(KindQuota, msg, 0, nextGeminiQuotaReset(time.Now()), "body"))
+			}
+			// Story 73.1 / AC4: body-evidence split on the message.
 			return NewLLMError(d.name, 429, NewRateLimitErrorWithWait(classifyRateLimitBody(msg, ""), msg, retryAfter, resetAt, source))
 		case 529, 503:
 			// Story 73.1 / AC3.
@@ -761,8 +788,7 @@ func (d *GeminiDriver) classifyError(err error) error {
 		case 404:
 			return NewLLMError(d.name, 404, fmt.Errorf("%s: %w", msg, ErrModelNotFound))
 		case 400:
-			lower := strings.ToLower(msg)
-			if strings.Contains(lower, "context") || strings.Contains(lower, "token") {
+			if isContextLengthMessage(msg) {
 				return NewLLMError(d.name, 400, fmt.Errorf("%s: %w", msg, ErrContextLength))
 			}
 			return NewLLMError(d.name, 400, fmt.Errorf("%s", msg))
@@ -775,4 +801,48 @@ func (d *GeminiDriver) classifyError(err error) error {
 	// Log unexpected error shapes to aid debugging.
 	log.Printf("[llm] gemini [%s]: unclassified error type %T: %v", d.name, err, err)
 	return fmt.Errorf("gemini [%s]: %w", d.name, err)
+}
+
+// geminiErrorInfo is what the driver uses of the google.rpc error details.
+type geminiErrorInfo struct {
+	dailyQuota bool
+	invalidKey bool
+	retryDelay time.Duration
+}
+
+func parseGeminiErrorDetails(details []map[string]any) geminiErrorInfo {
+	var info geminiErrorInfo
+	for _, d := range details {
+		kind, _ := d["@type"].(string)
+		switch strings.TrimPrefix(kind, "type.googleapis.com/google.rpc.") {
+		case "QuotaFailure":
+			violations, _ := d["violations"].([]any)
+			for _, v := range violations {
+				m, _ := v.(map[string]any)
+				id, _ := m["quotaId"].(string)
+				if strings.Contains(id, "PerDay") || strings.Contains(id, "Daily") {
+					info.dailyQuota = true
+				}
+			}
+		case "RetryInfo":
+			delay, _ := d["retryDelay"].(string)
+			if wait, err := time.ParseDuration(delay); err == nil {
+				info.retryDelay = wait
+			}
+		case "ErrorInfo":
+			info.invalidKey = d["reason"] == "API_KEY_INVALID"
+		}
+	}
+	return info
+}
+
+// nextGeminiQuotaReset returns the next midnight Pacific time, when daily quotas
+// reset (ai.google.dev/gemini-api/docs/rate-limits), or zero without zone data.
+func nextGeminiQuotaReset(now time.Time) time.Time {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		return time.Time{}
+	}
+	y, m, day := now.In(loc).Date()
+	return time.Date(y, m, day+1, 0, 0, 0, 0, loc)
 }

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/rnixai/rnix/agtest"
 	"github.com/rnixai/rnix/ipc"
 	"github.com/rnixai/rnix/internal/types"
+	"github.com/rnixai/rnix/kernel"
 	"github.com/spf13/cobra"
 )
 
@@ -26,7 +28,7 @@ var agtestCmd = &cobra.Command{
 	Long: `Run declarative agent behavior tests defined in YAML files.
 
 Use --dry-run to parse and validate test files without executing them.
-Accepts a single YAML file or a directory containing *.yaml files.`,
+Accepts a single YAML file or a directory containing *.yaml or *.yml files.`,
 	Example: `  rnix agtest test.yaml                Parse and run a single test file
   rnix agtest tests/                   Run all tests in a directory
   rnix agtest test.yaml --dry-run      Validate without executing
@@ -108,7 +110,10 @@ func runAgtestSuite(w interface{ Write([]byte) (int, error) }, suite *agtest.Tes
 		fmt.Fprintf(w, "[agtest] running %d test case(s)...\n\n", len(suite.Tests))
 	}
 
-	result := runner.RunSuite(context.Background(), suite)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer watchInterrupts(cancel, nil)()
+	result := runner.RunSuite(ctx, suite)
 
 	if flagJSON {
 		return agtestJSONReport(w, result)
@@ -215,6 +220,75 @@ func agtestJSONReport(w interface{ Write([]byte) (int, error) }, sr *agtest.Suit
 	return nil
 }
 
+// spawnForTest runs one process and waits for its end. A process that has not
+// ended by itself is stopped: when ctx expires first, or when it suspended itself
+// and would stay around waiting for a resume nobody will ask for.
+func spawnForTest(ctx context.Context, dial func() (*ipc.Client, error), req ipc.SpawnRequest) (string, *ipc.ProgressPayload, error) {
+	client, err := dial()
+	if err != nil {
+		return "", nil, fmt.Errorf("daemon not available: %w", err)
+	}
+	defer client.Close()
+
+	type ended struct {
+		pid   types.PID
+		final *ipc.ProgressPayload
+		err   error
+	}
+	started := make(chan ipc.ProgressPayload, 1)
+	endedCh := make(chan ended, 1)
+	go func() {
+		pid, final, err := client.SpawnAndWatch(req, func(ev ipc.StreamEvent) {
+			var pp ipc.ProgressPayload
+			if ev.Type != ipc.StreamProgress || json.Unmarshal(ev.Payload, &pp) != nil || pp.Event != "spawn" || pp.UUID == "" {
+				return
+			}
+			// First-wins: the FIRST "spawn" progress is the top-level process. A
+			// child would emit its own "spawn" progress later; taking that would
+			// point ListEvents at the child's events.jsonl instead of the process
+			// under test.
+			select {
+			case started <- pp:
+			default:
+			}
+		})
+		endedCh <- ended{pid, final, err}
+	}()
+
+	select {
+	case e := <-endedCh:
+		if e.final != nil && e.final.ExitCode == kernel.ExitSuspended && strings.HasPrefix(e.final.ExitReason, "suspended") {
+			stopTestProcess(dial, e.pid)
+		}
+		select {
+		case pp := <-started:
+			return pp.UUID, e.final, e.err
+		default:
+			return "", e.final, e.err
+		}
+	case <-ctx.Done():
+		// The daemon may still be starting it.
+		select {
+		case pp := <-started:
+			stopTestProcess(dial, pp.PID)
+		case <-endedCh:
+		case <-time.After(5 * time.Second):
+		}
+		return "", nil, ctx.Err()
+	}
+}
+
+func stopTestProcess(dial func() (*ipc.Client, error), pid types.PID) {
+	client, err := dial()
+	if err == nil {
+		defer client.Close()
+		err = client.Kill(pid, types.SIGTERM, types.KillOriginCLI)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[agtest] warning: could not stop PID %d: %v\n", pid, err)
+	}
+}
+
 // --- IPC TestExecutor ---
 
 type ipcExecutor struct {
@@ -226,18 +300,14 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 		return nil, err
 	}
 
-	client, err := e.dialFunc()
-	if err != nil {
-		return nil, fmt.Errorf("daemon not available: %w", err)
-	}
-	defer client.Close()
-
 	req := ipc.SpawnRequest{
 		Intent:        tc.Intent,
 		Agent:         tc.Agent.Name,
 		Provider:      tc.Agent.Provider,
 		Model:         resolveScriptModel(tc),
 		ContextBudget: tc.Agent.ContextBudget,
+		Skills:        tc.Agent.Skills,
+		RnixEnv:       os.Getenv("RNIX_ENV"),
 	}
 	// Project-level providers.yaml (e.g. a replay provider) is only merged when
 	// req.ProjectDir is set (ipc/server_spawn.go per-spawn merge). The spawn CLI
@@ -252,56 +322,24 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 
 	hasSyscallAssert := tc.Assert != nil && tc.Assert.Syscalls != nil
 
-	type spawnResult struct {
-		pid  types.PID
-		pp   *ipc.ProgressPayload
-		err  error
-		uuid string
-	}
-	resultCh := make(chan spawnResult, 1)
-
-	go func() {
-		var uuid string
-		pid, final, spawnErr := client.SpawnAndWatch(req, func(ev ipc.StreamEvent) {
-			if ev.Type != ipc.StreamProgress {
-				return
-			}
-			// First-wins: capture the FIRST "spawn" progress UUID (the top-level
-			// process). A later spawn-action child would emit its own "spawn"
-			// progress; a last-wins overwrite would then point ListEvents at the
-			// child's events.jsonl instead of the process under test.
-			if uuid != "" {
-				return
-			}
-			var pp ipc.ProgressPayload
-			if err := json.Unmarshal(ev.Payload, &pp); err == nil && pp.Event == "spawn" && pp.UUID != "" {
-				uuid = pp.UUID
-			}
-		})
-		resultCh <- spawnResult{pid, final, spawnErr, uuid}
-	}()
-
-	var sr spawnResult
-	select {
-	case sr = <-resultCh:
-	case <-ctx.Done():
-		client.Close()
-		return nil, ctx.Err()
+	uuid, final, spawnErr := spawnForTest(ctx, e.dialFunc, req)
+	if ctxErr := ctx.Err(); ctxErr != nil && final == nil {
+		return nil, ctxErr
 	}
 
 	result := &agtest.ExecutionResult{}
 
-	if sr.err != nil {
-		result.Error = sr.err.Error()
+	if spawnErr != nil {
+		result.Error = spawnErr.Error()
 		return result, nil
 	}
 
-	if sr.pp != nil {
-		result.Output = sr.pp.Result
-		result.ExitCode = sr.pp.ExitCode
-		result.TokensUsed = sr.pp.TokensUsed
-		if sr.pp.ErrorMessage != "" && result.Error == "" {
-			result.Error = sr.pp.ErrorMessage
+	if final != nil {
+		result.Output = final.Result
+		result.ExitCode = final.ExitCode
+		result.TokensUsed = final.TokensUsed
+		if final.ErrorMessage != "" && result.Error == "" {
+			result.Error = final.ErrorMessage
 		}
 	}
 
@@ -325,7 +363,7 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 		// OK+empty), so listErr catches I/O failures; the empty-length check
 		// below remains as a belt-and-suspenders guard for the absent-file
 		// path (which legitimately returns OK=true + empty list).
-		if sr.uuid == "" {
+		if uuid == "" {
 			if result.Error == "" {
 				result.Error = "syscall collection failed: no process UUID captured from spawn progress"
 			}
@@ -350,10 +388,10 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 			if attempt > 0 {
 				time.Sleep(100 * time.Millisecond)
 			}
-			events, listErr := evClient.ListEvents(0, sr.uuid)
+			events, listErr := evClient.ListEvents(0, uuid)
 			if listErr != nil {
 				if result.Error == "" {
-					result.Error = fmt.Sprintf("list_events(%s) failed: %v", sr.uuid, listErr)
+					result.Error = fmt.Sprintf("list_events(%s) failed: %v", uuid, listErr)
 				}
 				return result, nil
 			}
@@ -367,7 +405,7 @@ func (e *ipcExecutor) Execute(ctx context.Context, tc *agtest.TestCaseSpec) (*ag
 		}
 		if len(syscalls) == 0 {
 			if result.Error == "" {
-				result.Error = fmt.Sprintf("list_events(%s) returned no events after retries — collection/flush failure (every process emits at least ReasonStep+Spawn)", sr.uuid)
+				result.Error = fmt.Sprintf("list_events(%s) returned no events after retries — collection/flush failure (every process emits at least ReasonStep+Spawn)", uuid)
 			}
 			return result, nil
 		}
@@ -401,34 +439,24 @@ func resolveScriptModel(tc *agtest.TestCaseSpec) string {
 
 type ipcQualityJudge struct {
 	dialFunc func() (*ipc.Client, error)
-	model    string
 }
 
 func (j *ipcQualityJudge) Judge(ctx context.Context, output, criteria string) (*agtest.QualityResult, error) {
-	client, err := j.dialFunc()
-	if err != nil {
-		return nil, fmt.Errorf("daemon not available for quality judge: %w", err)
-	}
-	defer client.Close()
-
 	intent := fmt.Sprintf(
 		"Evaluate whether the following output meets the criteria.\n\nOutput:\n%s\n\nCriteria:\n%s\n\nRespond in JSON: {\"passed\": bool, \"score\": 0.0-1.0, \"reason\": \"...\"}",
 		truncateForJudge(output, 4000),
 		criteria,
 	)
 
-	model := j.model
-	if model == "" {
-		model = "haiku"
-	}
-
+	// No model: which ones exist depends on the default provider.
 	req := ipc.SpawnRequest{
-		Intent:    intent,
-		Model:     model,
-		TimeoutMs: 30000,
+		Intent:     intent,
+		TimeoutMs:  30000,
+		ProjectDir: spawnDir(),
+		RnixEnv:    os.Getenv("RNIX_ENV"),
 	}
 
-	_, final, spawnErr := client.SpawnAndWatch(req, func(_ ipc.StreamEvent) {})
+	_, final, spawnErr := spawnForTest(ctx, j.dialFunc, req)
 	if spawnErr != nil {
 		return nil, fmt.Errorf("quality judge spawn failed: %w", spawnErr)
 	}

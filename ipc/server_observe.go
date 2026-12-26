@@ -1,14 +1,18 @@
 package ipc
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	rnixctx "github.com/rnixai/rnix/context"
@@ -241,9 +245,13 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 	var stepsPath string
 	var providerName string
 	var contextWindow int
+	var driverType string
 
 	proc, procFound := s.resolveProcess(req.PID, req.UUID)
 	if procFound {
+		if info, err := s.kern.GetProcInfo(proc.PID); err == nil {
+			driverType = info.DriverType
+		}
 		systemPrompt = proc.GetFinalSystemPrompt()
 		toolDefs = proc.GetNativeToolDefs()
 		stepsPath = s.resolveStepsPathFromProc(proc)
@@ -256,11 +264,13 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 			if hist := s.kern.FindHistoryByPID(req.PID); hist != nil {
 				uuid = hist.UUID
 				providerName = hist.Provider
+				driverType = hist.DriverType
 				contextWindow = hist.ContextWindow
 			}
 		} else if uuid != "" {
 			if hist := s.kern.FindHistoryByUUID(uuid); hist != nil {
 				providerName = hist.Provider
+				driverType = hist.DriverType
 				contextWindow = hist.ContextWindow
 			}
 		}
@@ -327,6 +337,12 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 		toolDefs = []vfs.ToolDef{{Name: rec.Action, Description: rec.Summary}}
 	}
 
+	// The process knows the driver it ran on. The global config does not know
+	// providers defined by a project, so it only covers older records.
+	if driverType == "" {
+		driverType = s.driverTypeForProvider(providerName)
+	}
+
 	// Phase C: assemble response
 	resp := GetStepDetailResponse{
 		SystemPrompt:             systemPrompt,
@@ -352,7 +368,7 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 		ReasoningTokens:          rec.ReasoningTokens,
 		ToolCalls:                toolCallRecordsToWire(rec.ToolCalls),
 		Provider:                 providerName,
-		DriverType:               s.driverTypeForProvider(providerName),
+		DriverType:               driverType,
 		ContextWindow:            contextWindow,
 	}
 
@@ -360,17 +376,58 @@ func (s *Server) handleGetStepDetail(conn net.Conn, rawPayload json.RawMessage) 
 	writeResponse(conn, Response{OK: true, Payload: payload})
 }
 
-// hasToolCallError reports whether any tool call in a step record carries an error.
-// Used to compute StepSummaryWire.HasError so a step whose last tool call succeeded
-// but earlier calls failed is still surfaced in the Timeline. (Without this, a step
-// that parallel-invokes Agent(failed) + Read(ok) would render as a clean step.)
-func hasToolCallError(calls []types.ToolCallRecord) bool {
-	for _, c := range calls {
-		if c.Error != "" {
-			return true
-		}
+// readEventsSince reads the events logged after byte offset since, keeping only
+// the given syscalls (nil = all). next is the end of the last complete line: a
+// line still being written is left for the next read.
+func readEventsSince(path string, since int64, syscalls []string) (events []kernel.SyscallEventDisk, next int64, parseErrors int, err error) {
+	size, _, err := jsonl.Stat(path)
+	if err != nil {
+		return nil, 0, 0, err
 	}
-	return false
+	if since < 0 || since > size {
+		since = 0 // not an offset of this file: start over
+	}
+	if since == size {
+		return nil, since, 0, nil
+	}
+	f, err := jsonl.OpenAt(path, since)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer f.Close()
+
+	next = since
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if errors.Is(err, io.EOF) {
+			return events, next, parseErrors, nil
+		}
+		if err != nil {
+			return nil, 0, parseErrors, err
+		}
+		next += int64(len(line))
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		// Most lines are filtered out, so read the name before the rest.
+		var head struct {
+			Syscall string `json:"syscall"`
+		}
+		var ev kernel.SyscallEventDisk
+		if json.Unmarshal(line, &head) != nil {
+			parseErrors++
+			continue
+		}
+		if len(syscalls) > 0 && !slices.Contains(syscalls, head.Syscall) {
+			continue
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			parseErrors++
+			continue
+		}
+		events = append(events, ev)
+	}
 }
 
 // handleListSteps returns step summaries for a process (Story 27.3).
@@ -416,8 +473,9 @@ func (s *Server) handleListSteps(conn net.Conn, rawPayload json.RawMessage) {
 	entries, total, parseErrors, cached := s.listStepsViaCache(stepsPath, procAlive)
 	if !cached {
 		// Fallback: full scan (existing path, verbatim preserved).
-		// Scan with afterStep=0 so the backfilled cache holds the full view.
-		records, t, pe, err := kernel.ReadAllStepsWithErrors(stepsPath, 0)
+		// No afterStep here so the backfilled cache holds the full view.
+		sizeBefore, _, _ := jsonl.Stat(stepsPath)
+		all, t, pe, err := kernel.ReadStepIdxFromJSONL(stepsPath)
 		if err != nil {
 			// Story 72.1 AC3: the path was already resolved above, so a failure here
 			// is a genuine read/parse problem — not "process not found".
@@ -426,24 +484,13 @@ func (s *Server) handleListSteps(conn net.Conn, rawPayload json.RawMessage) {
 		}
 		total = t
 		parseErrors = pe
-		entries = make([]kernel.StepIdxEntry, len(records))
-		for i, r := range records {
-			entries[i] = kernel.StepIdxEntry{
-				Step:        r.Step,
-				Action:      r.Action,
-				Summary:     r.Summary,
-				ToolPath:    r.ToolPath,
-				HasError:    r.ToolError != "" || hasToolCallError(r.ToolCalls),
-				DurationMs:  float64(r.ToolDuration.Microseconds()) / 1000.0,
-				TokenCount:  r.TokenCount,
-				TimestampMs: r.Timestamp.Milliseconds(),
-			}
-		}
+		entries = all
 		// F3: backfill memory cache so the next tick is O(1).
-		s.backfillIdxCache(stepsPath, entries, total, parseErrors)
+		s.backfillIdxCache(stepsPath, entries, total, parseErrors, sizeBefore)
 		// Background disk idx rebuild (AC4). Skipped for live processes (P4):
 		// rename would orphan the StepWriter's append fd.
-		go kernel.RebuildIdx(stepsPath, procAlive)
+		// Counted in wg, so that a stopping daemon does not leave it half done.
+		s.wg.Go(func() { kernel.RebuildIdx(stepsPath, procAlive) })
 	}
 
 	// Apply afterStep filter on the dedup view.
@@ -565,12 +612,14 @@ func (s *Server) listStepsViaCache(stepsPath string, procAlive bool) ([]kernel.S
 	}
 
 	// Cache miss (or invalidated above) — try reading the disk idx.
+	sizeBefore := completeSize(idxPath)
 	idxEntries, total, parseErrors, err := kernel.ReadStepsFromIdx(idxPath, stepsPath, 0, procAlive)
 	if err == nil {
-		fi, _ := os.Stat(idxPath)
-		idxSize := int64(0)
-		if fi != nil {
-			idxSize = fi.Size()
+		// Written to meanwhile: these entries match no size, so the next request
+		// must read the file again.
+		idxSize := completeSize(idxPath)
+		if idxSize < 0 || idxSize != sizeBefore {
+			return idxEntries, total, parseErrors, true
 		}
 		cs = &idxCacheState{
 			last:        make(map[int]kernel.StepIdxEntry, len(idxEntries)),
@@ -592,6 +641,25 @@ func (s *Server) listStepsViaCache(stepsPath string, procAlive bool) ([]kernel.S
 	}
 
 	return nil, 0, 0, false
+}
+
+// completeSize returns the size of a file that ends with a complete line, and -1
+// for any other.
+func completeSize(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return -1
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return -1
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, info.Size()-1); err != nil || last[0] != '\n' {
+		return -1
+	}
+	return info.Size()
 }
 
 // cacheToEntries builds the ordered dedup entry slice from cache state.
@@ -622,10 +690,12 @@ func (s *Server) mergeIdxAppend(cs *idxCacheState, idxPath string, fromSize int6
 	}
 	consumed := int64(0)
 	scanErr := jsonl.Scan(f, idxPath, func(line []byte) error {
-		// jsonl.Scan only delivers COMPLETE lines (terminated by '\n', or the
-		// final EOF fragment). A complete line's bytes are consumed regardless
+		// jsonl.Scan also delivers a final fragment without '\n'. A complete line's bytes are consumed regardless
 		// of whether it parses — a malformed complete line is skipped (counted
 		// as a parse error) but its bytes must not be re-read forever.
+		if line[len(line)-1] != '\n' {
+			return nil // still being written: read again next time
+		}
 		consumed += int64(len(line))
 		var raw struct {
 			O  int64   `json:"o"`
@@ -676,6 +746,9 @@ func (s *Server) mergeJSONLAppend(cs *idxCacheState, jsonlPath string, fromSize 
 	offset := fromSize
 	consumed := int64(0)
 	scanErr := jsonl.Scan(f, jsonlPath, func(line []byte) error {
+		if line[len(line)-1] != '\n' {
+			return nil // still being written: read again next time
+		}
 		consumed += int64(len(line))
 		entry, err := kernel.ParseIdxEntryFromJSONL(line, offset)
 		offset += int64(len(line)) // line includes trailing '\n'
@@ -700,18 +773,10 @@ func (s *Server) mergeJSONLAppend(cs *idxCacheState, jsonlPath string, fromSize 
 // backfillIdxCache populates the cache from a full-scan result (F3).
 // idxSize = -1 marks this as a fallback backfill with no disk idx.
 //
-// Story 72.2 P5: jsonlSize is set from a stat taken AFTER the full scan, so it
-// can be ahead of the scanned data if the writer appended mid-scan. This is a
-// deliberate, bounded trade-off:
-//   - DEAD process (the case this story optimizes): the jsonl is immutable, so
-//     the stat and the scan agree exactly — no window exists.
-//   - LIVE process: a mid-scan append lands in the (scanEnd, statSize] gap and
-//     is skipped by the incremental merge. The gap is bounded by one scan's
-//     duration and self-heals — the next RebuildIdx (after the process dies)
-//     regenerates the idx, and P11 adopts it. Chasing the alternative (stat
-//     before scan) instead double-counts the same window into `total`, breaking
-//     the F6 invariant that Total equals the file's record count.
-func (s *Server) backfillIdxCache(stepsPath string, entries []kernel.StepIdxEntry, total, parseErrors int) {
+// sizeBefore is the size of the jsonl before the scan. If the file has grown since,
+// the scan matches neither size: nothing is cached, and the next request scans
+// again. Caching it would skip or double-count the steps written meanwhile.
+func (s *Server) backfillIdxCache(stepsPath string, entries []kernel.StepIdxEntry, total, parseErrors int, sizeBefore int64) {
 	s.idxMu.Lock()
 	defer s.idxMu.Unlock()
 
@@ -719,7 +784,10 @@ func (s *Server) backfillIdxCache(stepsPath string, entries []kernel.StepIdxEntr
 		return // already cached (race between concurrent requests)
 	}
 
-	jsonlSize, _, _ := jsonl.Stat(stepsPath)
+	jsonlSize, _, err := jsonl.Stat(stepsPath)
+	if err != nil || jsonlSize != sizeBefore {
+		return
+	}
 
 	cs := &idxCacheState{
 		last:        make(map[int]kernel.StepIdxEntry, len(entries)),
@@ -795,7 +863,18 @@ func (s *Server) handleListEvents(conn net.Conn, rawPayload json.RawMessage) {
 		return
 	}
 
-	diskEvents, parseErrors, err := kernel.ReadAllEventsWithErrors(eventsPath)
+	var (
+		diskEvents  []kernel.SyscallEventDisk
+		parseErrors int
+		nextOffset  int64
+		err         error
+	)
+	if req.Incremental {
+		diskEvents, nextOffset, parseErrors, err = readEventsSince(eventsPath, req.SinceOffset, req.Syscalls)
+		req.Limit = 0
+	} else {
+		diskEvents, parseErrors, err = kernel.ReadAllEventsWithErrors(eventsPath)
+	}
 	if err != nil {
 		// Story 72.1 AC3/F3: the former behavior swallowed the error into an
 		// OK=true empty list, so a read failure looked like "no syscall events".
@@ -807,21 +886,14 @@ func (s *Server) handleListEvents(conn net.Conn, rawPayload json.RawMessage) {
 
 	wires := make([]SyscallEventWire, len(diskEvents))
 	for i, d := range diskEvents {
-		wires[i] = SyscallEventWire{
-			TimestampMs: int64(d.TimestampMs),
-			PID:         types.PID(d.PID),
-			Syscall:     d.Syscall,
-			Args:        d.Args,
-			Result:      d.Result,
-			Error:       d.Error,
-			DurationMs:  d.DurationMs,
-			TraceID:     d.TraceID,
-			SpanID:      d.SpanID,
-		}
+		wires[i] = eventFromDisk(d)
 	}
 
 	// Story 72.2 F5: events pagination = full-scan + slice (not idx).
 	total := len(wires)
+	if req.Incremental {
+		total = 0 // only part of the file was read
+	}
 	if req.Limit > 0 {
 		if req.Offset > 0 {
 			if req.Offset < len(wires) {
@@ -835,8 +907,22 @@ func (s *Server) handleListEvents(conn net.Conn, rawPayload json.RawMessage) {
 		}
 	}
 
-	respPayload, _ := json.Marshal(ListEventsResponse{Events: wires, ParseErrors: parseErrors, Total: total})
+	respPayload, _ := json.Marshal(ListEventsResponse{Events: wires, ParseErrors: parseErrors, Total: total, NextOffset: nextOffset})
 	writeResponse(conn, Response{OK: true, Payload: respPayload})
+}
+
+func eventFromDisk(d kernel.SyscallEventDisk) SyscallEventWire {
+	return SyscallEventWire{
+		TimestampMs: int64(d.TimestampMs),
+		PID:         types.PID(d.PID),
+		Syscall:     d.Syscall,
+		Args:        d.Args,
+		Result:      d.Result,
+		Error:       d.Error,
+		DurationMs:  d.DurationMs,
+		TraceID:     d.TraceID,
+		SpanID:      d.SpanID,
+	}
 }
 
 // resolveEventsPath returns the path to events.jsonl for a UUID.
@@ -887,9 +973,17 @@ func (s *Server) handleGetRawCapture(conn net.Conn, rawPayload json.RawMessage) 
 		return
 	}
 
+	readFailed := func(err error) {
+		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: string(types.ErrInternal), Message: fmt.Sprintf("read raw captures: %v", err)}})
+	}
+
 	if req.Step > 0 {
 		rec, parseErrors, err := kernel.ReadRawForStepWithErrors(rawPath, req.Step)
-		if err != nil || rec == nil {
+		if err != nil {
+			readFailed(err)
+			return
+		}
+		if rec == nil {
 			writeResponse(conn, Response{OK: true, Payload: mustMarshal(GetRawCaptureResponse{Records: []vfs.RawCapture{}, ParseErrors: parseErrors})})
 			return
 		}
@@ -897,9 +991,14 @@ func (s *Server) handleGetRawCapture(conn net.Conn, rawPayload json.RawMessage) 
 		return
 	}
 
+	if req.Stream {
+		s.streamRawCaptures(conn, rawPath)
+		return
+	}
+
 	records, parseErrors, err := kernel.ReadAllRawWithErrors(rawPath)
 	if err != nil {
-		writeResponse(conn, Response{OK: true, Payload: mustMarshal(GetRawCaptureResponse{Records: []vfs.RawCapture{}})})
+		readFailed(err)
 		return
 	}
 	if records == nil {
@@ -923,6 +1022,28 @@ func (s *Server) handleGetRawCapture(conn net.Conn, rawPayload json.RawMessage) 
 	}
 
 	writeResponse(conn, Response{OK: true, Payload: mustMarshal(GetRawCaptureResponse{Records: records, ParseErrors: parseErrors, Total: total})})
+}
+
+// streamRawCaptures sends the records one by one: together they often exceed what
+// a client accepts as a single message.
+func (s *Server) streamRawCaptures(conn net.Conn, path string) {
+	writeResponse(conn, Response{OK: true})
+	ctx, stop := s.connContext(conn)
+	defer stop()
+
+	enc := json.NewEncoder(conn)
+	parseErrors, err := kernel.ScanRaw(path, func(rec vfs.RawCapture) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return enc.Encode(StreamEvent{Type: StreamRawCapture, Payload: marshalJSON(rec)})
+	})
+	if err != nil {
+		_ = enc.Encode(StreamEvent{Type: StreamError, Payload: marshalJSON(ErrorPayload{
+			Code: string(types.ErrInternal), Message: fmt.Sprintf("read raw captures: %v", err)})})
+		return
+	}
+	_ = enc.Encode(StreamEvent{Type: StreamEOF, Payload: marshalJSON(GetRawCaptureResponse{ParseErrors: parseErrors})})
 }
 
 // resolveRawPath returns the path to raw.jsonl for a UUID (Story 56.4), mirroring

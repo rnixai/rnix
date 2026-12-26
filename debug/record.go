@@ -75,6 +75,7 @@ const (
 type RecordMetadata struct {
 	RecordID   string       `json:"record_id"`
 	PID        types.PID    `json:"pid"`
+	UUID       string       `json:"uuid,omitempty"`
 	Intent     string       `json:"intent"`
 	StartTime  time.Time    `json:"start_time"`
 	EndTime    time.Time    `json:"end_time"`

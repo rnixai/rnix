@@ -1,7 +1,6 @@
 package kernel
 
 import (
-	"sync"
 	"testing"
 	"time"
 
@@ -92,16 +91,6 @@ func TestATDD_45_2_001_LevelSuspend_NoStateChange(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	// SetStepCancel ensures we'd also notice an unwanted CancelStep call,
-	// though AC1 nominally only forbids Suspend; defense in depth.
-	var cancelCalled bool
-	var cmu sync.Mutex
-	proc.SetStepCancel(func() {
-		cmu.Lock()
-		cancelCalled = true
-		cmu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 
 	// Pre-seed ConsecutiveStalls=3 so the next scan() crosses the >=4 threshold
@@ -167,10 +156,7 @@ func TestATDD_45_2_001_LevelSuspend_NoStateChange(t *testing.T) {
 	}
 
 	// Defense in depth: CancelStep MUST NOT have run either at Level 4.
-	cmu.Lock()
-	called := cancelCalled
-	cmu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.2 AC1: CancelStep MUST NOT be called at Level 4 (passive mode)")
 	}
 }
@@ -182,7 +168,7 @@ func TestATDD_45_2_001_LevelSuspend_NoStateChange(t *testing.T) {
 // TestATDD_45_2_002_LevelCancelStep_NoCancelCall
 //
 // 预置 ConsecutiveStalls=2 让本次 scan 触发 Level 3 (`>=3 && <4`)，断言：
-//  1. proc.SetStepCancel 注入的 cancel 回调**不被调用** (proc.CancelStep() 未 invoke)
+//  1. 进程的 context **不被取消**
 //  2. hm.stalledProcs[pid].ConsecutiveStalls == 3
 //  3. record.LastActionAt 非零 (保留更新便于 dashboard "上次告警时间")
 //  4. emit 一次 ProcessStalled event，action == "cancel_step"
@@ -198,15 +184,6 @@ func TestATDD_45_2_002_LevelCancelStep_NoCancelCall(t *testing.T) {
 	proc.PrimaryDevice = "/dev/llm/claude" // simulate reasonStep-driven proc (Story 44.5 v2 review附 heartbeat fix)
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
-
-	// Inject step-cancel callback; AC2 asserts it must NOT fire at Level 3.
-	var cancelCalled bool
-	var cmu sync.Mutex
-	proc.SetStepCancel(func() {
-		cmu.Lock()
-		cancelCalled = true
-		cmu.Unlock()
-	})
 
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 
@@ -224,10 +201,7 @@ func TestATDD_45_2_002_LevelCancelStep_NoCancelCall(t *testing.T) {
 
 	// (1) CancelStep callback MUST NOT be invoked — driver / skill / user-K
 	// owns the decision to abort the LLM call, not the daemon.
-	cmu.Lock()
-	called := cancelCalled
-	cmu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.2 AC2: passive mode — CancelStep MUST NOT be called at Level 3 (proc.CancelStep() removed from case \"cancel_step\")")
 	}
 
@@ -289,14 +263,6 @@ func TestATDD_45_2_003_DefaultLevelWarn(t *testing.T) {
 	proc.mu.Unlock()
 	k.procTable.Store(proc.PID, proc)
 
-	var cancelCalled bool
-	var cmu sync.Mutex
-	proc.SetStepCancel(func() {
-		cmu.Lock()
-		cancelCalled = true
-		cmu.Unlock()
-	})
-
 	hm := NewHeartbeatMonitor(k, 50*time.Millisecond)
 	hm.scan()
 
@@ -312,10 +278,7 @@ func TestATDD_45_2_003_DefaultLevelWarn(t *testing.T) {
 	}
 
 	// (2) Default branch is warn-only — no CancelStep invocation.
-	cmu.Lock()
-	called := cancelCalled
-	cmu.Unlock()
-	if called {
+	if proc.ctx.Err() != nil {
 		t.Error("Story 45.2 AC3: CancelStep MUST NOT be called at default (warn) level")
 	}
 

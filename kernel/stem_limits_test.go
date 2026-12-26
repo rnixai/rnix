@@ -87,7 +87,7 @@ func spawnStemWithSkills(t *testing.T, n, bodySize int, tools string, remembered
 	})
 	if remembered != nil {
 		dm := NewDiffMemory(8)
-		dm.Record("code review", remembered, n)
+		dm.Record("code review", remembered, len(list))
 		k.SetDiffMemory(dm)
 	}
 

@@ -30,10 +30,10 @@ func TestKeyLayer_NameAndContract(t *testing.T) {
 	if len(layer.Bindings) != 0 {
 		t.Errorf("Bindings should be empty")
 	}
-	if len(layer.Docs) != 3 {
-		t.Errorf("Docs len = %d, want 3 (enter/c/f)", len(layer.Docs))
+	if len(layer.Docs) != 1 {
+		t.Errorf("Docs len = %d, want 1 (enter)", len(layer.Docs))
 	}
-	for _, k := range []string{"enter", "c", "f"} {
+	for _, k := range []string{"enter"} {
 		if doc, ok := layer.Docs[k]; !ok {
 			t.Errorf(`Docs[%q] missing`, k)
 		} else if doc.Description == "" {
@@ -55,8 +55,6 @@ func TestKeyLayer_DocDescriptions(t *testing.T) {
 	layer := KeyLayer(nil)
 	tests := map[string]string{
 		"enter": "Drill in to span tree",
-		"c":     "Collapse",
-		"f":     "Filter by status",
 	}
 	for k, want := range tests {
 		if got := layer.Docs[k].Description; got != want {

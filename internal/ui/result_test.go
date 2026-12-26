@@ -40,7 +40,7 @@ func TestRenderResult_WidthAdapt(t *testing.T) {
 
 	t.Run("narrow_terminal", func(t *testing.T) {
 		var buf bytes.Buffer
-		r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 40, ColorLevel: 0}}
+		r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 40, ColorLevel: 0, IsUnicode: true}}
 
 		RenderResult(r, "Result", "content")
 
@@ -52,7 +52,7 @@ func TestRenderResult_WidthAdapt(t *testing.T) {
 
 	t.Run("wide_terminal_capped_120", func(t *testing.T) {
 		var buf bytes.Buffer
-		r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 200, ColorLevel: 0}}
+		r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 200, ColorLevel: 0, IsUnicode: true}}
 
 		RenderResult(r, "Result", "content")
 
@@ -71,7 +71,7 @@ func TestRenderResult_WidthAdapt(t *testing.T) {
 func TestRenderResult_NoColor(t *testing.T) {
 	InitStyles(TerminalProfile{ColorLevel: 0})
 	var buf bytes.Buffer
-	r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 80, ColorLevel: 0}}
+	r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 80, ColorLevel: 0, IsUnicode: true}}
 
 	RenderResult(r, "Title", "content")
 
@@ -89,7 +89,7 @@ func TestRenderResult_NoColor(t *testing.T) {
 func TestRenderResult_QuietMode(t *testing.T) {
 	InitStyles(TerminalProfile{ColorLevel: 0})
 	var buf bytes.Buffer
-	r := &Renderer{Writer: &buf, OutputMode: ModeQuiet, Profile: TerminalProfile{Width: 80, ColorLevel: 0}}
+	r := &Renderer{Writer: &buf, OutputMode: ModeQuiet, Profile: TerminalProfile{Width: 80, ColorLevel: 0, IsUnicode: true}}
 
 	RenderResult(r, "Title", "content")
 
@@ -101,7 +101,7 @@ func TestRenderResult_QuietMode(t *testing.T) {
 func TestRenderResult_JSONMode(t *testing.T) {
 	InitStyles(TerminalProfile{ColorLevel: 0})
 	var buf bytes.Buffer
-	r := &Renderer{Writer: &buf, OutputMode: ModeJSON, Profile: TerminalProfile{Width: 80, ColorLevel: 0}}
+	r := &Renderer{Writer: &buf, OutputMode: ModeJSON, Profile: TerminalProfile{Width: 80, ColorLevel: 0, IsUnicode: true}}
 
 	RenderResult(r, "Title", "content")
 
@@ -113,7 +113,7 @@ func TestRenderResult_JSONMode(t *testing.T) {
 func TestRenderResult_MultilineContent(t *testing.T) {
 	InitStyles(TerminalProfile{ColorLevel: 0})
 	var buf bytes.Buffer
-	r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 80, ColorLevel: 0}}
+	r := &Renderer{Writer: &buf, OutputMode: ModeDefault, Profile: TerminalProfile{Width: 80, ColorLevel: 0, IsUnicode: true}}
 
 	RenderResult(r, "Results", "line1\nline2\nline3")
 

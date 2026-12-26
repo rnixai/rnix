@@ -378,8 +378,6 @@ func (s *Server) handleConn(conn net.Conn) {
 			s.handleRecordList(conn)
 		case MethodReplayLoad:
 			s.handleReplayLoad(conn, req.Payload)
-		case MethodForkContinue:
-			s.handleForkContinue(conn, req.Payload)
 		case MethodSpawnPipeline:
 			s.handleSpawnPipeline(conn, req.Payload)
 			return // streaming method

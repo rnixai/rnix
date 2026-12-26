@@ -55,12 +55,7 @@ func (f *MemoryRecallFile) Write(_ context.Context, data []byte) error {
 		return nil
 	}
 
-	maxResults := req.MaxResults
-	if maxResults <= 0 {
-		maxResults = 20
-	}
-
-	results := f.driver.searcher.Search(req.Query, maxResults)
+	results := f.driver.searcher.Search(req.Query, req.MaxResults) // <= 0: the configured default
 
 	resp := recallResponse{
 		OK:      true,

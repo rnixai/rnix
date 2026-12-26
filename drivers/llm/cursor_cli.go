@@ -14,7 +14,7 @@ import (
 
 const (
 	// CursorDefaultTimeout is the default timeout for a single Cursor CLI invocation.
-	CursorDefaultTimeout = 5 * time.Minute
+	CursorDefaultTimeout = CLIDefaultTimeout
 )
 
 // CursorCliDriver implements LLMDriver by invoking the Cursor CLI (agent --print).
@@ -115,17 +115,21 @@ func (d *CursorCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 	configureCommandGrace(cmd, d.graceSec)
 	configureCommandDir(cmd, req.ProjectDir)
 	configureCommandRnixParentEnv(cmd, req)
+	stdin := d.stdinPrompt(req)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	// 56.3 raw capture：cursor-cli prompt 走 argv（buildArgs 末尾），故 stdin="" 。
+	// 56.3 raw capture：cursor-cli prompt 走 argv（buildArgs 末尾），超长时走 stdin。
 	sink := rawSinkFromContext(ctx)
 	var rawCap *vfs.RawCapture
 	if sink != nil {
 		rawCap = newCLIRawCapture()
-		fillCLIRequest(rawCap, d.cliCommand, args, "", nil)
+		fillCLIRequest(rawCap, d.cliCommand, args, stdin, nil)
 		sink.set(rawCap)
 	}
 
@@ -148,14 +152,7 @@ func (d *CursorCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 			if errMsg == "" {
 				errMsg = "unknown error (empty result)"
 			}
-			code, sentinel := classifyCliError(errMsg)
-			if sentinel != nil {
-				return nil, NewLLMError("cursor", code, sentinel)
-			}
-			if err != nil {
-				return nil, NewLLMError("cursor", 0, fmt.Errorf("cli error (exit %d): %s", cmd.ProcessState.ExitCode(), errMsg))
-			}
-			return nil, NewLLMError("cursor", 0, fmt.Errorf("%s", errMsg))
+			return nil, cliReportedError("cursor", errMsg)
 		}
 		if cliResp.Result == "" {
 			return nil, NewLLMError("cursor", 0, fmt.Errorf("response truncated: no result"))
@@ -169,7 +166,7 @@ func (d *CursorCliDriver) Call(ctx context.Context, req LLMRequest) (*LLMRespons
 	}
 
 	if err != nil {
-		return nil, NewLLMError("cursor", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), stderr.String()))
+		return nil, NewLLMError("cursor", 0, fmt.Errorf("cli failed (exit %d): %s", cmd.ProcessState.ExitCode(), cliErrorText(stderr.String())))
 	}
 
 	return nil, NewLLMError("cursor", 0, fmt.Errorf("invalid json in stdout"))
@@ -214,6 +211,10 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 	configureCommandGrace(cmd, d.graceSec)
 	configureCommandDir(cmd, req.ProjectDir)
 	configureCommandRnixParentEnv(cmd, req)
+	stdin := d.stdinPrompt(req)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 
 	// 56.3 raw capture: capture stderr on the Stream path. MUST be set before
 	// cmd.Start() — os/exec wires the child's stderr fd at Start time, so a
@@ -241,7 +242,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 	scannerSrc := io.Reader(stdoutPipe)
 	if sink != nil {
 		rawCap = newCLIRawCapture()
-		fillCLIRequest(rawCap, d.cliCommand, args, "", nil)
+		fillCLIRequest(rawCap, d.cliCommand, args, stdin, nil)
 		sink.set(rawCap)
 		scannerSrc = io.TeeReader(stdoutPipe, &rawStdoutBuf)
 	}
@@ -281,11 +282,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 
 			switch evt.Type {
 			case "system":
-				data := map[string]any{"subtype": evt.Subtype}
-				if evt.Subtype == "init" && evt.SessionID != "" {
-					data["session_id"] = evt.SessionID
-				}
-				se := StreamEvent{Type: "system", Content: evt.Subtype, Data: data}
+				se := StreamEvent{Type: "system", Content: evt.Subtype, Data: systemFrameData(line, evt.Subtype, evt.SessionID, nil)}
 				select {
 				case ch <- se:
 				case <-ctx.Done():
@@ -314,10 +311,18 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					return
 				}
 			case "tool_call":
+				info := extractToolCallInfo(evt.ToolCall)
+				if evt.CallID != "" {
+					// Calls run in parallel, so a result has to name its call.
+					if info == nil {
+						info = make(map[string]any)
+					}
+					info["call_id"] = evt.CallID
+				}
 				se := StreamEvent{
 					Type:    "tool_call",
 					Content: evt.Subtype,
-					Data:    extractToolCallInfo(evt.ToolCall),
+					Data:    info,
 				}
 				select {
 				case ch <- se:
@@ -359,12 +364,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 					if errMsg == "" {
 						errMsg = "unknown error (empty result)"
 					}
-					code, sentinel := classifyCliError(errMsg)
-					if sentinel != nil {
-						se.Err = NewLLMError("cursor", code, sentinel)
-					} else {
-						se.Err = NewLLMError("cursor", 0, fmt.Errorf("%s", errMsg))
-					}
+					se.Err = cliReportedError("cursor", errMsg)
 				} else if evt.Result == "" {
 					// 56.7 (G6): Wait BEFORE composing the error so stderrBuf /
 					// exit code are final (mirrors codex G5; the IsError branch
@@ -377,7 +377,7 @@ func (d *CursorCliDriver) Stream(ctx context.Context, req LLMRequest) (<-chan St
 						cliFailureDetail(stderrBuf.String(), processExitCode(cmd))))
 				}
 				sendFinal(parent, ch, se)
-				_ = cmd.Wait()
+				waitAfterResult(cmd, scannerSrc, cancel)
 				if sink != nil && rawCap != nil {
 					fillCLIResponse(rawCap, rawStdoutBuf.String(), stderrBuf.String(), processExitCode(cmd))
 					sink.set(rawCap)
@@ -435,9 +435,19 @@ func (d *CursorCliDriver) buildArgs(req LLMRequest, outputFormat string) []strin
 		args = append(args, "--resume", req.Session.ID)
 	}
 
-	prompt := d.buildPrompt(req)
-	args = append(args, prompt)
+	if prompt := d.buildPrompt(req); len(prompt) <= maxCLIArgBytes {
+		args = append(args, prompt)
+	}
 	return args
+}
+
+// stdinPrompt returns the prompt if it is too long for an argument, else "".
+// Without a prompt argument cursor-agent reads it from stdin.
+func (d *CursorCliDriver) stdinPrompt(req LLMRequest) string {
+	if prompt := d.buildPrompt(req); len(prompt) > maxCLIArgBytes {
+		return prompt
+	}
+	return ""
 }
 
 // extractToolCallInfo extracts tool name and description from Cursor CLI tool_call JSON.

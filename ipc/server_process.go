@@ -623,19 +623,9 @@ func (s *Server) handleGetProcDetail(conn net.Conn, rawPayload json.RawMessage) 
 		resp.ContextStats.UsagePct = float64(snap.LastInputTokens) * 100.0 / float64(snap.ContextBudget)
 	}
 	if s.ctxMgr != nil && snap.CtxID > 0 {
-		info, err := s.ctxMgr.GetContextInfo(snap.CtxID)
-		if err == nil {
-			switch mc := info["message_count"].(type) {
-			case int:
-				resp.ContextStats.MessageCount = mc
-			case int64:
-				resp.ContextStats.MessageCount = int(mc)
-			case float64:
-				resp.ContextStats.MessageCount = int(mc)
-			}
-		}
 		slotUsed, slotMax, slotErr := s.ctxMgr.SlotUsage(snap.CtxID)
 		if slotErr == nil {
+			resp.ContextStats.MessageCount = slotUsed
 			resp.ContextStats.SlotUsed = slotUsed
 			resp.ContextStats.SlotMax = slotMax
 			if slotMax > 0 {

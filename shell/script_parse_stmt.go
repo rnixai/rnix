@@ -173,42 +173,39 @@ func isFnCallExpr(s string) (name string, args []string, ok bool) {
 	return name, args, true
 }
 
-func parseFnCallArgs(s string) []string {
-	var args []string
-	var current strings.Builder
-	inQuote := false
-	var quoteChar byte
+func parseFnCallArgs(s string) []string { return splitValues(s) }
 
+// splitValues splits a comma-separated list. Quotes protect commas and are
+// dropped. An item that is empty without quotes is left out; "" is kept.
+func splitValues(s string) []string {
+	var items []string
+	var current strings.Builder
+	quoted := false
+	var quoteChar byte // 0 outside of quotes
+	flush := func() {
+		if item := strings.TrimSpace(current.String()); item != "" || quoted {
+			items = append(items, item)
+		}
+		current.Reset()
+		quoted = false
+	}
 	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inQuote {
-			if ch == quoteChar {
-				inQuote = false
-			} else {
-				current.WriteByte(ch)
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = true
+		switch ch := s[i]; {
+		case quoteChar != 0 && ch == quoteChar:
+			quoteChar = 0
+		case quoteChar != 0:
+			current.WriteByte(ch)
+		case ch == '"' || ch == '\'':
+			quoted = true
 			quoteChar = ch
-			continue
+		case ch == ',':
+			flush()
+		default:
+			current.WriteByte(ch)
 		}
-		if ch == ',' {
-			arg := strings.TrimSpace(current.String())
-			if arg != "" {
-				args = append(args, arg)
-			}
-			current.Reset()
-			continue
-		}
-		current.WriteByte(ch)
 	}
-	arg := strings.TrimSpace(current.String())
-	if arg != "" {
-		args = append(args, arg)
-	}
-	return args
+	flush()
+	return items
 }
 
 func isAssignment(line string) (varName, rest string, ok bool) {
@@ -349,41 +346,7 @@ func parseArrayLiteral(s string) ([]string, error) {
 		return []string{}, nil
 	}
 
-	var items []string
-	var current strings.Builder
-	inQuote := false
-	var quoteChar byte
-
-	for i := 0; i < len(inner); i++ {
-		ch := inner[i]
-		if inQuote {
-			if ch == quoteChar {
-				inQuote = false
-			} else {
-				current.WriteByte(ch)
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = true
-			quoteChar = ch
-			continue
-		}
-		if ch == ',' {
-			item := strings.TrimSpace(current.String())
-			if item != "" {
-				items = append(items, item)
-			}
-			current.Reset()
-			continue
-		}
-		current.WriteByte(ch)
-	}
-	item := strings.TrimSpace(current.String())
-	if item != "" {
-		items = append(items, item)
-	}
-	return items, nil
+	return splitValues(inner), nil
 }
 
 func isMapAssignment(line string) (varName, rest string, ok bool) {

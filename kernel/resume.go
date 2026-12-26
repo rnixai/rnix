@@ -607,6 +607,12 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 	}
 
 	proc := NewProcess(0, info.Intent, info.Skills)
+	added := false
+	defer func() {
+		if !added {
+			_ = k.vfs.CloseAll(proc.PID) // also drops its working directory
+		}
+	}()
 	proc.ProjectConfig = effPC
 	if effPC != nil && effPC.ProjectDir != "" {
 		k.vfs.SetWorkDir(proc.PID, effPC.ProjectDir)
@@ -645,7 +651,8 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 	if replayTo > 0 {
 		startStep = replayTo + 1
 	}
-	if src.fromCheckpoint && proc.MaxSteps > 0 && startStep > proc.MaxSteps {
+	// A CLI session counts its own turns (see reasonStep).
+	if src.fromCheckpoint && proc.cliSession == nil && proc.MaxSteps > 0 && startStep > proc.MaxSteps {
 		abort()
 		return fail(0, "", types.ErrInvalid,
 			fmt.Errorf("checkpoint at max step %d/%d — nothing to resume", src.lastStep, proc.MaxSteps))
@@ -717,8 +724,14 @@ func (k *KernelImpl) resumeFromDisk(uuid string, opts ResumeOpts, start time.Tim
 	proc.cancel = cancel
 	proc.ctx = gctx
 
+	added = true
 	k.AddProcess(proc)
 	k.msgQueues.Store(proc.PID, newMessageQueue())
+	replacedPID := types.PID(0)
+	if oldProc != nil && !opts.Fork {
+		replacedPID = oldProc.PID
+	}
+	k.immuneDaemon.OnProcessResume(replacedPID, proc.PID, proc.AgentTemplate, projectIDFor(proc.ProjectConfig, "global"))
 	if oldProc != nil && !opts.Fork {
 		oldProc.replaceWith(proc) // anyone waiting on the old instance follows
 	}

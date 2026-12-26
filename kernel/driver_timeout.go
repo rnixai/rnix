@@ -89,11 +89,12 @@ func (k *KernelImpl) resolveDriverTimeout(proc *Process) time.Duration {
 			return d
 		}
 	}
-	// ③ Driver family default. llm.DefaultTimeout is the shared 5-minute
-	//    default reused by all 7 drivers (claude-cli / cursor-cli / codex-cli /
-	//    qwen-cli / openai / anthropic / gemini); referencing
-	//    it directly (rather than mirroring a second constant) lets kernel
-	// track driver-side drift automatically.
+	// ③ llm.DefaultTimeout is the 5-minute default of the HTTP drivers;
+	//    referencing it directly (rather than mirroring a second constant)
+	//    lets the kernel track driver-side drift automatically. The CLI
+	//    drivers wait longer for output (llm.CLIDefaultTimeout), because a
+	//    foreground command can be silent for minutes; a compact call runs
+	//    no commands and does not need that.
 	return llm.DefaultTimeout
 }
 

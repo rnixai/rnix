@@ -10,6 +10,7 @@ package kernel
 // - Task 4: End-to-end scenarios (full lifecycle)
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -163,10 +164,8 @@ func TestSpawn_StemAgentDifferentiationMemory_EventFromMemory(t *testing.T) {
 		}, nil
 	})
 
-	// Also set stem matcher (should NOT be called if memory hits)
-	matcherCalled := false
+	// The matcher has no skill to offer, so a selected one comes from memory
 	matcher := NewStemMatcherFromFunc(func() ([]skills.SkillInfo, error) {
-		matcherCalled = true
 		return nil, nil
 	})
 	k.SetStemMatcher(matcher)
@@ -195,9 +194,8 @@ func TestSpawn_StemAgentDifferentiationMemory_EventFromMemory(t *testing.T) {
 
 	_ = capturedEvents
 
-	// Verify that stem matcher was NOT called (memory was used instead)
-	if matcherCalled {
-		t.Error("expected stem matcher NOT to be called when memory hit occurs")
+	if !slices.Equal(proc.StemSelected, []string{"code-analysis"}) {
+		t.Errorf("StemSelected = %v, want the remembered skill", proc.StemSelected)
 	}
 }
 

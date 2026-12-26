@@ -22,6 +22,7 @@ _bmad/
 # Output
 *.out
 /release-notes.md
+/dist/
 
 # Go workspace
 go.work

@@ -105,7 +105,9 @@ func (s *Server) handleMCPTest(conn net.Conn, payload json.RawMessage) {
 	}
 
 	// Story §AC2 — total probe budget ≤ 10s + small handling slack.
-	probeCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, stop := s.connContext(conn)
+	defer stop()
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	result := s.kern.RunMCPProbe(probeCtx, cfg)

@@ -190,6 +190,19 @@ func (k *KernelImpl) ChildLimits(proc *Process) ChildLimits {
 	return ChildLimits{AllowedDevices: childDevices, AllowedTools: childTools, DeniedDevices: denied}
 }
 
+// splitMCPMounts separates the MCP mounts in a device whitelist from the
+// devices that actually limit the process, see baseDeviceWhitelistActive.
+func splitMCPMounts(allowed []string) (devices, mounts []string) {
+	for _, dev := range allowed {
+		if strings.HasPrefix(dev, mcpPathPrefix) {
+			mounts = append(mounts, dev)
+		} else {
+			devices = append(devices, dev)
+		}
+	}
+	return devices, mounts
+}
+
 // applyToolLimit narrows the limits in opts to opts.Tools.
 func (k *KernelImpl) applyToolLimit(opts *SpawnOpts) error {
 	if opts.Tools == nil {
@@ -217,8 +230,8 @@ func (k *KernelImpl) applyToolLimit(opts *SpawnOpts) error {
 			return fmt.Errorf("spawn: tools %v have no overlap with parent constraint %v", opts.Tools, opts.AllowedTools)
 		}
 	}
-	if len(opts.AllowedDevices) > 0 && len(devices) > 0 {
-		if devices = intersectDevices(opts.AllowedDevices, devices); len(devices) == 0 {
+	if parentDevices, _ := splitMCPMounts(opts.AllowedDevices); len(parentDevices) > 0 && len(devices) > 0 {
+		if devices = intersectDevices(parentDevices, devices); len(devices) == 0 {
 			return fmt.Errorf("spawn: tools %v have no overlap with parent constraint %v", opts.Tools, opts.AllowedDevices)
 		}
 	}

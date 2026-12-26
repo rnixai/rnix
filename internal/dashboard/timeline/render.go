@@ -189,7 +189,7 @@ func RenderDebugDetail(b *strings.Builder, detail *ipc.GetStepDetailResponse, ma
 
 	// Separator
 	if lines < maxLines {
-		sep := strings.Repeat("─", min(maxW-6, 60))
+		sep := strings.Repeat("─", max(min(maxW-6, 60), 0))
 		fmt.Fprintf(b, "   %s\n", dimStyle.Render("┊"+sep))
 		lines++
 	}
@@ -203,7 +203,7 @@ func RenderDebugDetail(b *strings.Builder, detail *ipc.GetStepDetailResponse, ma
 			lines++
 		}
 		if lines < maxLines {
-			fmt.Fprintf(b, "   %s %s\n", dimStyle.Render("┊"), dimStyle.Render("                                      ↳ press p to view system prompt"))
+			fmt.Fprintf(b, "   %s %s\n", dimStyle.Render("┊"), dimStyle.Render("                                      ↳ press P to view system prompt"))
 			lines++
 		}
 		return lines
@@ -228,7 +228,7 @@ func RenderDebugDetail(b *strings.Builder, detail *ipc.GetStepDetailResponse, ma
 	for i := startMsg; i < msgCount && lines < maxLines; i++ {
 		msg := detail.Messages[i]
 		rs := roleStyle(msg.Role)
-		content := msg.Content
+		content := ui.SingleLine(msg.Content)
 		if runewidth.StringWidth(content) > 60 {
 			content = runewidth.Truncate(content, 57, "…")
 		}
@@ -238,7 +238,7 @@ func RenderDebugDetail(b *strings.Builder, detail *ipc.GetStepDetailResponse, ma
 
 	// Hint
 	if lines < maxLines {
-		fmt.Fprintf(b, "   %s %s\n", dimStyle.Render("┊"), dimStyle.Render("                                      ↳ press p to view full prompt"))
+		fmt.Fprintf(b, "   %s %s\n", dimStyle.Render("┊"), dimStyle.Render("                                      ↳ press P to view full prompt"))
 		lines++
 	}
 
@@ -771,15 +771,16 @@ func EnsureStepCursorVisible(state TimelineState, filteredLen, viewportLines int
 //     - g.errCount / g.totalTokens 累计 HasError / TokenCount
 //   - Cursor group 计算：cursorFilterIdx = min(cursorStepOrd, len(filtered)-1)
 //     · cursorGroupIdx = cursorFilterIdx / AggGroupSize · 越界 clamp 到 len(groups)-1
-//   - 滚动起点 startGi：从 0 开始递增 · 直到 [startGi..cursorGroupIdx] 总高度 ≤ listLines
-//     · 保证 cursor group 始终在视野内（与 cmd/rnix 等价）
+//   - 滚动起点：以行为单位，从能同时放下 cursor 所在行（含其展开详情）的最早一行开始，
+//     展开组内 cursor 也始终在视野内
 //   - 折叠态行（!ExpandedChunkGroups[gi]）：1 行
 //     · cursorMark "▸ " 或 "  " · marker "▸"（cursor 在该 group 时退避为空格避免双 ▸）
 //     · "Steps {first}-{last}: <action-summary>[, {N} error(s)]<token>"
 //     · action-summary 按固定顺序 [tool_call/plan/text/spawn/specialize/replan/complete]
 //       渲染（每个 type 用 ActionColor 上色 · 跳过 count==0）
 //     · cursor 在 group 内 → 整行 #2D2D3D 背景 + #FFFFFF 前景高亮
-//   - 展开态（ExpandedChunkGroups[gi]==true）：1 行 header + N 行 entries
+//   - 展开态（ExpandedChunkGroups[gi]==true）：1 行 header + N 行 entries · entry 的
+//     Level ≥ Expanded / Debug 时其后跟详情（未加载时显示 Loading…）
 //     · header "  ▾ Steps {first}-{last}"（Muted 灰色）
 //     · entry 行同 RenderStepTimeline 的 collapsed entry 格式（步号 + abbrev +
 //       optional token + optional duration + optional ✗ + summary）
@@ -844,182 +845,198 @@ func RenderAggregatedTimeline(b *strings.Builder, state TimelineState, filtered 
 		groups = append(groups, g)
 	}
 
-	linesUsed := 0
 	cursorFilterIdx := min(cursorStepOrd, len(filtered)-1)
 
-	// F3: Calculate group heights and find start group for viewport scrolling
-	cursorGroupIdx := 0
-	if cursorFilterIdx >= 0 && AggGroupSize > 0 {
-		cursorGroupIdx = cursorFilterIdx / AggGroupSize
-	}
-	if cursorGroupIdx >= len(groups) {
-		cursorGroupIdx = max(len(groups)-1, 0)
-	}
-
-	groupHeights := make([]int, len(groups))
-	for gi, g := range groups {
-		if state.ExpandedChunkGroups[gi] {
-			groupHeights[gi] = 1 + (g.endIdx - g.startIdx) // header + entries
-		} else {
-			groupHeights[gi] = 1
-		}
-	}
-
-	// Find start group: scroll forward until cursor group fits in view
-	startGi := 0
-	for startGi < cursorGroupIdx {
-		linesFromStart := 0
-		for gi := startGi; gi <= cursorGroupIdx; gi++ {
-			linesFromStart += groupHeights[gi]
-		}
-		if linesFromStart <= listLines {
-			break
-		}
-		startGi++
-	}
-
-	for gi := startGi; gi < len(groups) && linesUsed < listLines; gi++ {
-		g := groups[gi]
-		if linesUsed >= listLines {
-			break
-		}
-
-		isExpanded := state.ExpandedChunkGroups[gi]
-		// Check if cursor is in this group
+	// renderGroup renders the summary line of a collapsed group.
+	renderGroup := func(g aggGroup) string {
 		cursorInGroup := cursorFilterIdx >= g.startIdx && cursorFilterIdx < g.endIdx
-
-		if !isExpanded {
-			// Render aggregation summary line
 			marker := "▸"
-			cursorMark := "  "
-			if cursorInGroup {
-				cursorMark = "▸ "
-				marker = " " // cursor mark replaces fold marker to avoid double ▸
+		cursorMark := "  "
+		if cursorInGroup {
+			cursorMark = "▸ "
+			marker = " " // cursor mark replaces fold marker to avoid double ▸
+		}
+
+		// Build action summary
+		var actionParts []string
+		for _, action := range []string{"tool_call", "plan", "text", "spawn", "specialize", "replan", "complete"} {
+			if c, ok := g.actionCounts[action]; ok && c > 0 {
+				color := ActionColor(action)
+				label := ActionAbbrev(action)
+				actionParts = append(actionParts, lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("%d %s", c, label)))
 			}
+		}
+		actionSummary := strings.Join(actionParts, ", ")
 
-			// Build action summary
-			var actionParts []string
-			for _, action := range []string{"tool_call", "plan", "text", "spawn", "specialize", "replan", "complete"} {
-				if c, ok := g.actionCounts[action]; ok && c > 0 {
-					color := ActionColor(action)
-					label := ActionAbbrev(action)
-					actionParts = append(actionParts, lipgloss.NewStyle().Foreground(color).Render(fmt.Sprintf("%d %s", c, label)))
-				}
+		errPart := ""
+		if g.errCount > 0 {
+			noun := "error"
+			if g.errCount > 1 {
+				noun = "errors"
 			}
-			actionSummary := strings.Join(actionParts, ", ")
+			errPart = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError)).Render(fmt.Sprintf(", %d %s", g.errCount, noun))
+		}
 
-			errPart := ""
-			if g.errCount > 0 {
-				noun := "error"
-				if g.errCount > 1 {
-					noun = "errors"
-				}
-				errPart = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError)).Render(fmt.Sprintf(", %d %s", g.errCount, noun))
+		line := fmt.Sprintf("%s%s Steps %d-%d: %s%s",
+			cursorMark, marker, g.firstStep, g.lastStep, actionSummary, errPart)
+
+		if showToken && g.totalTokens > 0 {
+			line += dimStyle.Render(fmt.Sprintf("  %s", FormatTokenCount(g.totalTokens)))
+		}
+
+		if cursorInGroup {
+			line = lipgloss.NewStyle().
+				Background(lipgloss.Color("#2D2D3D")).
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Render(line)
+		}
+
+		return TruncateAnsi(line, truncW) + "\n"
+	}
+
+	// renderStep renders a step of an expanded group, followed by its details.
+	renderStep := func(fi int) string {
+		entry := state.StepEntries[filtered[fi]]
+		s := entry.Summary
+
+		cursorMark := "  "
+		if fi == cursorFilterIdx {
+			cursorMark = "▸ "
+		}
+
+		stepAction := dimStyle.Render(fmt.Sprintf("%d %s", s.Step, ActionAbbrev(s.Action)))
+
+		var tokenLabel string
+		if showToken {
+			if s.TokenCount == 0 {
+				tokenLabel = dimStyle.Render("    —")
+			} else {
+				tokenLabel = dimStyle.Render(fmt.Sprintf("%5s", FormatTokenCount(s.TokenCount)))
 			}
+		}
 
-			line := fmt.Sprintf("%s%s Steps %d-%d: %s%s",
-				cursorMark, marker, g.firstStep, g.lastStep, actionSummary, errPart)
-
-			if showToken && g.totalTokens > 0 {
-				line += dimStyle.Render(fmt.Sprintf("  %s", FormatTokenCount(g.totalTokens)))
+		var durLabel string
+		if showDuration {
+			dur := FormatDurationMs(s.DurationMs)
+			durStyle := dimStyle
+			if s.DurationMs > SlowStepThresholdMs {
+				durStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#E5C07B"))
 			}
+			durLabel = durStyle.Render(fmt.Sprintf("%6s", dur))
+		}
 
-			if cursorInGroup {
-				line = lipgloss.NewStyle().
-					Background(lipgloss.Color("#2D2D3D")).
-					Foreground(lipgloss.Color("#FFFFFF")).
-					Render(line)
-			}
+		errMark := ""
+		if s.HasError {
+			errMark = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError)).Render(" ✗")
+		}
 
-			b.WriteString(TruncateAnsi(line, truncW))
-			b.WriteString("\n")
-			linesUsed++
+		displaySummary := s.Summary
+		if s.ToolPath != "" && len(s.Summary) < 8 {
+			displaySummary = s.ToolPath
+		}
+		fixedWidth := 2 + 1 + 1 + 5
+		if showToken {
+			fixedWidth += 6
+		}
+		if showDuration {
+			fixedWidth += 7
+		}
+		if s.HasError {
+			fixedWidth += 2
+		}
+		summaryW := max(truncW-fixedWidth, 10)
+		summaryText := TruncateRuneWidth(displaySummary, summaryW)
+
+		var parts []string
+		parts = append(parts, cursorMark, " ", summaryText)
+		if showDuration {
+			parts = append(parts, tokenLabel, durLabel, stepAction, errMark)
+		} else if showToken {
+			parts = append(parts, tokenLabel, stepAction, errMark)
 		} else {
-			// Render expanded: group header + individual steps
-			header := fmt.Sprintf("  ▾ Steps %d-%d", g.firstStep, g.lastStep)
-			b.WriteString(dimStyle.Render(header))
-			b.WriteString("\n")
-			linesUsed++
+			parts = append(parts, stepAction, errMark)
+		}
+		line := strings.Join(parts, " ")
 
-			for fi := g.startIdx; fi < g.endIdx && linesUsed < listLines; fi++ {
-				idx := filtered[fi]
-				entry := state.StepEntries[idx]
-				s := entry.Summary
+		if s.HasError {
+			line = lipgloss.NewStyle().Background(lipgloss.Color("#3D1F1F")).Render(line)
+		} else if fi == cursorFilterIdx {
+			line = lipgloss.NewStyle().
+				Background(lipgloss.Color("#2D2D3D")).
+				Foreground(lipgloss.Color("#FFFFFF")).
+				Render(line)
+		}
 
-				cursorMark := "  "
-				if fi == cursorStepOrd {
-					cursorMark = "▸ "
+		var sb strings.Builder
+		sb.WriteString(TruncateAnsi(line, truncW))
+		sb.WriteString("\n")
+		if entry.Level >= LevelExpanded {
+			detail := state.StepDetailCache[s.Step]
+			if detail == nil {
+				sb.WriteString(dimStyle.Render("   ┊ Loading…") + "\n")
+			} else {
+				RenderExpandedDetail(&sb, detail, s, truncW, listLines)
+				if entry.Level >= LevelDebug {
+					RenderDebugDetail(&sb, detail, truncW, listLines, PromptRoleForRole)
 				}
-
-				stepAction := dimStyle.Render(fmt.Sprintf("%d %s", s.Step, ActionAbbrev(s.Action)))
-
-				var tokenLabel string
-				if showToken {
-					if s.TokenCount == 0 {
-						tokenLabel = dimStyle.Render("    —")
-					} else {
-						tokenLabel = dimStyle.Render(fmt.Sprintf("%5s", FormatTokenCount(s.TokenCount)))
-					}
-				}
-
-				var durLabel string
-				if showDuration {
-					dur := FormatDurationMs(s.DurationMs)
-					durStyle := dimStyle
-					if s.DurationMs > SlowStepThresholdMs {
-						durStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#E5C07B"))
-					}
-					durLabel = durStyle.Render(fmt.Sprintf("%6s", dur))
-				}
-
-				errMark := ""
-				if s.HasError {
-					errMark = lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorError)).Render(" ✗")
-				}
-
-				displaySummary := s.Summary
-				if s.ToolPath != "" && len(s.Summary) < 8 {
-					displaySummary = s.ToolPath
-				}
-				fixedWidth := 2 + 1 + 1 + 5
-				if showToken {
-					fixedWidth += 6
-				}
-				if showDuration {
-					fixedWidth += 7
-				}
-				if s.HasError {
-					fixedWidth += 2
-				}
-				summaryW := max(truncW-fixedWidth, 10)
-				summaryText := TruncateRuneWidth(displaySummary, summaryW)
-
-				var parts []string
-				parts = append(parts, cursorMark, " ", summaryText)
-				if showDuration {
-					parts = append(parts, tokenLabel, durLabel, stepAction, errMark)
-				} else if showToken {
-					parts = append(parts, tokenLabel, stepAction, errMark)
-				} else {
-					parts = append(parts, stepAction, errMark)
-				}
-				line := strings.Join(parts, " ")
-
-				if s.HasError {
-					line = lipgloss.NewStyle().Background(lipgloss.Color("#3D1F1F")).Render(line)
-				} else if fi == cursorStepOrd {
-					line = lipgloss.NewStyle().
-						Background(lipgloss.Color("#2D2D3D")).
-						Foreground(lipgloss.Color("#FFFFFF")).
-						Render(line)
-				}
-
-				b.WriteString(TruncateAnsi(line, truncW))
-				b.WriteString("\n")
-				linesUsed++
 			}
+		}
+		return sb.String()
+	}
+
+	// Lay out one item per group line and per visible step, then scroll by item
+	// so that the cursor, with its details, is always on screen.
+	type item struct{ gi, fi int } // fi is -1 for the group line
+	var items []item
+	cursorItem := 0
+	for gi, g := range groups {
+		inGroup := cursorFilterIdx >= g.startIdx && cursorFilterIdx < g.endIdx
+		if inGroup {
+			cursorItem = len(items)
+		}
+		items = append(items, item{gi, -1})
+		if !state.ExpandedChunkGroups[gi] {
+			continue
+		}
+		if inGroup {
+			cursorItem += 1 + cursorFilterIdx - g.startIdx
+		}
+		for fi := g.startIdx; fi < g.endIdx; fi++ {
+			items = append(items, item{gi, fi})
+		}
+	}
+	render := func(it item) string {
+		g := groups[it.gi]
+		switch {
+		case it.fi >= 0:
+			return renderStep(it.fi)
+		case state.ExpandedChunkGroups[it.gi]:
+			return dimStyle.Render(fmt.Sprintf("  ▾ Steps %d-%d", g.firstStep, g.lastStep)) + "\n"
+		default:
+			return renderGroup(g)
 		}
 	}
 
+	if len(items) == 0 {
+		return 0
+	}
+	start := cursorItem
+	for used := strings.Count(render(items[start]), "\n"); start > 0; start-- {
+		used += strings.Count(render(items[start-1]), "\n")
+		if used > listLines {
+			break
+		}
+	}
+
+	linesUsed := 0
+	for _, it := range items[start:] {
+		for line := range strings.Lines(render(it)) {
+			if linesUsed >= listLines {
+				return linesUsed
+			}
+			b.WriteString(line)
+			linesUsed++
+		}
+	}
 	return linesUsed
 }

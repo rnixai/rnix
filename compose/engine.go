@@ -1,11 +1,12 @@
 package compose
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rnixai/rnix/agents"
@@ -60,7 +61,8 @@ func NewEngineWithReputation(spec *ComposeSpec, ks KernelSpawner, al AgentLoader
 	return e, nil
 }
 
-// Execute runs all agents in topological order, parallelizing within layers.
+// Execute runs all agents, each as soon as those it depends on have succeeded.
+// The results are in topological order.
 func (e *Engine) Execute(ctx context.Context) ([]ScheduleResult, error) {
 	// Check context before starting
 	if ctx.Err() != nil {
@@ -166,7 +168,7 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 		Provider:        provider,
 		ReasoningEffort: effort,
 		MaxTokens:       agentSpec.MaxTokens,
-		TimeoutMs:       agentSpec.TimeoutMs,
+		Skills:          agentSpec.Skills,
 		Tools:           agentSpec.Tools,
 		TraceID:         traceID,
 		ComposeNode:     name,
@@ -232,59 +234,111 @@ func (e *Engine) executeNode(ctx context.Context, name string, traceID types.Tra
 		waitCh <- waitResult{status: status, err: werr}
 	}()
 
+	var timeout <-chan time.Time
+	limit := time.Duration(agentSpec.TimeoutMs) * time.Millisecond
+	if limit > 0 {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+
+	cancelled := func() *ScheduleResult {
+		return &ScheduleResult{Name: name, PID: pid, Err: ctx.Err(), Duration: time.Since(start)}
+	}
+	var wr waitResult
+	var timeoutErr error
 	select {
 	case <-ctx.Done():
-		return &ScheduleResult{
-			Name:     name,
-			PID:      pid,
-			Err:      ctx.Err(),
-			Duration: time.Since(start),
-		}
-	case wr := <-waitCh:
-		result := &ScheduleResult{
-			Name:     name,
-			PID:      pid,
-			ExitCode: wr.status.Code,
-			Duration: time.Since(start),
-		}
-		if wr.err != nil {
-			result.Err = wr.err
-		} else if wr.status.Code != 0 {
-			result.Err = fmt.Errorf("agent %q exited with code %d: %s", name, wr.status.Code, wr.status.Reason)
-		}
-		// Retrieve process output
-		if output, ok := e.kernel.GetProcessResult(pid); ok {
-			result.Output = output
-		}
-		// Retrieve token usage (Story 21.1)
-		if tokensUsed, ok := e.kernel.GetTokensUsed(pid); ok {
-			result.TokensUsed = tokensUsed
-		}
-		// SLA evaluation (Story 21.2)
-		if agentSpec.SLA != nil && !agentSpec.SLA.IsEmpty() {
-			durationMs := result.Duration.Milliseconds()
-			slaResult := agentSpec.SLA.Evaluate(name, result.TokensUsed, durationMs, result.Output)
-			result.SLAResult = slaResult
-			if e.reputationStore != nil {
-				_ = e.reputationStore.RecordResult(name, slaResult)
-			}
-			// Record synergy matrix data (Story 21.5)
-			if e.synergyMatrix != nil && agentInfo != nil && len(agentInfo.Skills) > 0 {
-				skillNames := make([]string, len(agentInfo.Skills))
-				for i, s := range agentInfo.Skills {
-					skillNames[i] = s.Manifest.Name
-				}
-				_ = e.synergyMatrix.RecordCombo(kernel.SynergyRecord{
-					ComboKey:   kernel.NewComboKey(skillNames),
-					Skills:     skillNames,
-					Passed:     slaResult.Passed,
-					TokensUsed: result.TokensUsed,
-					DurationMs: durationMs,
-					Timestamp:  time.Now(),
-				})
+		return cancelled()
+	case wr = <-waitCh:
+	case <-timeout:
+		timeoutErr = fmt.Errorf("agent %q %w after %s (timeout_ms)", name, ErrTimeout, limit)
+		if killer, ok := e.kernel.(ProcessKiller); ok {
+			if err := killer.Kill(pid); err != nil {
+				timeoutErr = fmt.Errorf("%w; stopping PID %d failed: %w", timeoutErr, pid, err)
 			}
 		}
-		return result
+		// What it has used and written so far arrives with its end.
+		grace := time.NewTimer(timeoutKillGrace)
+		defer grace.Stop()
+		select {
+		case <-ctx.Done():
+			return cancelled()
+		case wr = <-waitCh:
+			if wr.err == nil && wr.status.Code == 0 {
+				timeoutErr = nil // it finished just in time
+			}
+		case <-grace.C:
+		}
+	}
+
+	result := &ScheduleResult{
+		Name:     name,
+		PID:      pid,
+		ExitCode: wr.status.Code,
+		Duration: time.Since(start),
+	}
+	switch {
+	case timeoutErr != nil:
+		result.Err = timeoutErr
+		result.ExitCode = cmp.Or(result.ExitCode, 1)
+	case wr.err != nil:
+		result.Err = wr.err
+	case wr.status.Code != 0:
+		result.Err = fmt.Errorf("agent %q exited with code %d: %s", name, wr.status.Code, wr.status.Reason)
+		result.Suspended = wr.status.Code == kernel.ExitSuspended && strings.HasPrefix(wr.status.Reason, "suspended")
+	}
+	// Retrieve process output
+	if output, ok := e.kernel.GetProcessResult(pid); ok {
+		result.Output = output
+	}
+	// Retrieve token usage (Story 21.1)
+	if tokensUsed, ok := e.kernel.GetTokensUsed(pid); ok {
+		result.TokensUsed = tokensUsed
+	}
+	// SLA evaluation (Story 21.2)
+	if agentSpec.SLA != nil && !agentSpec.SLA.IsEmpty() {
+		e.evaluateSLA(agentSpec.SLA, result, cmp.Or(selectedAgent, name), agentInfo)
+	}
+	return result
+}
+
+// timeoutKillGrace is how long a node stopped by its timeout has to end.
+const timeoutKillGrace = 10 * time.Second
+
+// evaluateSLA scores a finished run and records it for the agent that did the
+// work, which is what a later choice between candidates goes by.
+func (e *Engine) evaluateSLA(sla *kernel.SLASpec, result *ScheduleResult, agentName string, agentInfo *agents.AgentInfo) {
+	durationMs := result.Duration.Milliseconds()
+	slaResult := sla.Evaluate(agentName, result.TokensUsed, durationMs, result.Output)
+	if result.Err != nil {
+		// An agent that fails early uses few tokens and little time.
+		slaResult.Passed = false
+		slaResult.Checks = append(slaResult.Checks, kernel.SLACheckResult{
+			Name: "completed", Actual: fmt.Sprintf("exit code %d", result.ExitCode), Limit: "exit code 0",
+		})
+	}
+	result.SLAResult = slaResult
+	// The name becomes a file name.
+	if e.reputationStore != nil && !strings.ContainsAny(agentName, `/\`) {
+		if err := e.reputationStore.RecordResult(agentName, slaResult); err != nil {
+			log.Printf("[compose] recording the result of %q: %v", agentName, err)
+		}
+	}
+	// Record synergy matrix data (Story 21.5)
+	if e.synergyMatrix != nil && agentInfo != nil && len(agentInfo.Skills) > 0 {
+		skillNames := make([]string, len(agentInfo.Skills))
+		for i, s := range agentInfo.Skills {
+			skillNames[i] = s.Manifest.Name
+		}
+		_ = e.synergyMatrix.RecordCombo(kernel.SynergyRecord{
+			ComboKey:   kernel.NewComboKey(skillNames),
+			Skills:     skillNames,
+			Passed:     slaResult.Passed,
+			TokensUsed: result.TokensUsed,
+			DurationMs: durationMs,
+			Timestamp:  time.Now(),
+		})
 	}
 }
 
@@ -464,11 +518,11 @@ func transitiveUpstream(dag *DAG, target string) map[string]bool {
 	return TransitiveUpstream(dag, target)
 }
 
-// runLayers walks the DAG layers starting from startLayerIdx, using the
-// supplied resultMap / pids as pre-seeded state. Both Execute (startLayerIdx=0)
-// and ExecuteFromNode (startLayerIdx > 0) call this helper so layer ordering,
-// dependency propagation, budget exhaustion, and SLA recording stay consistent
-// between the two entry points (Story 42.4).
+// runLayers runs the nodes of layers[startLayerIdx:], using the supplied
+// resultMap / pids as pre-seeded state. A node starts as soon as everything it
+// depends on has succeeded, not when the whole layer before it is done. Both
+// Execute (startLayerIdx=0) and ExecuteFromNode (startLayerIdx > 0) use it
+// (Story 42.4).
 func (e *Engine) runLayers(
 	ctx context.Context,
 	layers [][]string,
@@ -478,10 +532,11 @@ func (e *Engine) runLayers(
 	pids *xsync.SyncMap[string, types.PID],
 	agentQuotas map[string]int,
 ) ([]ScheduleResult, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if resultMap == nil {
 		resultMap = make(map[string]*ScheduleResult)
@@ -505,90 +560,85 @@ func (e *Engine) runLayers(
 		}
 	}
 
-	for layerIdx := startLayerIdx; layerIdx < len(layers); layerIdx++ {
-		layer := layers[layerIdx]
+	var order []string
+	if startLayerIdx < len(layers) {
+		order = slices.Concat(layers[startLayerIdx:]...)
+	}
+	// Nodes already in resultMap were pre-seeded by ExecuteFromNode.
+	waiting := slices.DeleteFunc(slices.Clone(order), func(name string) bool {
+		return resultMap[name] != nil
+	})
+	fresh := slices.Clone(waiting)
 
-		// Check context cancellation between layers
-		if ctx != nil {
+	finished := make(chan *ScheduleResult)
+	running := 0
+	var stopErr error // set once no further node may start
+	for {
+		if stopErr == nil {
 			if err := ctx.Err(); err != nil {
-				return allResults, err
+				stopErr = err
+			} else if len(waiting) > 0 && e.budgetPool != nil && e.budgetPool.IsExhausted() {
+				stopErr = fmt.Errorf("budget_exhausted: token budget pool depleted")
 			}
 		}
-
-		// Check budget pool exhaustion between layers (Story 21.1)
-		if e.budgetPool != nil && e.budgetPool.IsExhausted() {
-			for j := layerIdx; j < len(layers); j++ {
-				for _, name := range layers[j] {
-					if _, exists := resultMap[name]; !exists {
-						allResults = append(allResults, ScheduleResult{
-							Name: name,
-							Err:  fmt.Errorf("budget_exhausted: token budget pool depleted"),
-						})
-						resultMap[name] = &allResults[len(allResults)-1]
-					}
+		if stopErr == nil {
+			// waiting is in topological order, so one pass also reaches everything
+			// that depends on a node skipped here.
+			waiting = slices.DeleteFunc(waiting, func(name string) bool {
+				ready, err := e.dependenciesMet(name, order, resultMap)
+				if err != nil {
+					resultMap[name] = &ScheduleResult{Name: name, Err: err}
+					return true
 				}
-			}
-			return allResults, fmt.Errorf("budget_exhausted: token budget pool depleted")
-		}
-
-		var wg sync.WaitGroup
-		layerResults := make([]*ScheduleResult, len(layer))
-
-		for i, name := range layer {
-			// Skip nodes already in resultMap (pre-seeded by ExecuteFromNode).
-			if _, alreadyDone := resultMap[name]; alreadyDone {
-				continue
-			}
-
-			// Check if upstream dependencies all succeeded
-			node := e.dag.Nodes[name]
-			var depErr error
-			for _, dep := range node.DependsOn {
-				if r, ok := resultMap[dep]; !ok {
-					// Another branch that never succeeded, see ExecuteFromNode.
-					depErr = fmt.Errorf("upstream node %q has no successful run, resume it as well", dep)
-				} else if r.Err != nil {
-					depErr = fmt.Errorf("upstream dependency failed")
+				if !ready || (e.spec.MaxParallel > 0 && running >= e.spec.MaxParallel) {
+					return false
 				}
-				if depErr != nil {
-					break
-				}
-			}
-
-			if depErr != nil {
-				layerResults[i] = &ScheduleResult{Name: name, Err: depErr}
-				continue
-			}
-
-			wg.Add(1)
-			go func(idx int, agentName string) {
-				defer wg.Done()
-				result := e.executeNode(ctx, agentName, traceID, pids, agentQuotas)
-				layerResults[idx] = result
-			}(i, name)
+				running++
+				go func() {
+					started := time.Now()
+					result := e.executeNode(ctx, name, traceID, pids, agentQuotas)
+					result.StartedAt = started
+					finished <- result
+				}()
+				return true
+			})
 		}
-
-		wg.Wait()
-
-		// Collect results and track budget consumption
-		for _, r := range layerResults {
-			if r != nil {
-				// Record token usage to BudgetPool (Story 21.1)
-				if r.PID != 0 && r.TokensUsed > 0 && e.budgetPool != nil {
-					_ = e.budgetPool.RecordUsage(r.PID, r.TokensUsed)
-				}
-				allResults = append(allResults, *r)
-				resultMap[r.Name] = r
-			}
+		if running == 0 {
+			break
 		}
-
-		// Check context cancellation after layer completes
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return allResults, err
-			}
+		r := <-finished
+		running--
+		// Record token usage to BudgetPool (Story 21.1)
+		if r.PID != 0 && r.TokensUsed > 0 && e.budgetPool != nil {
+			_ = e.budgetPool.RecordUsage(r.PID, r.TokensUsed)
 		}
+		resultMap[r.Name] = r
 	}
 
-	return allResults, nil
+	for _, name := range waiting {
+		resultMap[name] = &ScheduleResult{Name: name, Err: fmt.Errorf("%w: %w", ErrSkipped, stopErr)}
+	}
+	for _, name := range fresh {
+		allResults = append(allResults, *resultMap[name])
+	}
+	return allResults, stopErr
+}
+
+// dependenciesMet reports whether a node may start. The error says why it never
+// will. order holds the nodes of this run.
+func (e *Engine) dependenciesMet(name string, order []string, results map[string]*ScheduleResult) (bool, error) {
+	ready := true
+	for _, dep := range e.dag.Nodes[name].DependsOn {
+		switch r := results[dep]; {
+		case r != nil && r.Err != nil:
+			return false, fmt.Errorf("%w: upstream dependency failed: %s", ErrSkipped, dep)
+		case r != nil:
+		case slices.Contains(order, dep):
+			ready = false
+		default:
+			// Another branch that never succeeded, see ExecuteFromNode.
+			return false, fmt.Errorf("%w: upstream node %q has no successful run, resume it as well", ErrSkipped, dep)
+		}
+	}
+	return ready, nil
 }

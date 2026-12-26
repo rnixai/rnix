@@ -25,6 +25,8 @@ type LLMFile struct {
 	// writeCall/writeStream 调用栈内经 ctx-scoped sink 注入、driver 出口填充、
 	// 调用返回后归集到本字段。56.2 dev 接线后填充；56.1/未开通的 driver 留 nil。
 	lastRawCapture *vfs.RawCapture
+	// onResult receives the outcome of every request (nil = none).
+	onResult func(error)
 }
 
 // SetStreamHandler sets a callback for intermediate stream events (e.g., tool_call).
@@ -115,10 +117,16 @@ func (f *LLMFile) Write(ctx context.Context, data []byte) error {
 
 	f.maybeMergeSkillsIntoPrompt(&req)
 
+	var err error
 	if f.mode == ModeCall {
-		return f.writeCall(ctx, req)
+		err = f.writeCall(ctx, req)
+	} else {
+		err = f.writeStream(ctx, req)
 	}
-	return f.writeStream(ctx, req)
+	if f.onResult != nil {
+		f.onResult(err)
+	}
+	return err
 }
 
 // maybeMergeSkillsIntoPrompt lets non-bundle drivers still receive skill
@@ -347,6 +355,16 @@ func (f *LLMFile) writeStream(ctx context.Context, req LLMRequest) error {
 				streamErr = fmt.Errorf("stream error: %s", evt.Content)
 			}
 		}
+	}
+
+	// The stream is over, whatever ended it: let the handler finish what it was
+	// still collecting (running tool calls, a thinking block, subagents).
+	if f.onEvent != nil {
+		end := "error"
+		if receivedDone && streamErr == nil {
+			end = "done"
+		}
+		f.onEvent(map[string]any{"type": end})
 	}
 
 	// 56.7 裁决 1（G1/G2）：sink 归集前移——失败路径（error 事件 /

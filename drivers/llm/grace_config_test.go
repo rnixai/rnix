@@ -148,8 +148,8 @@ func TestCreateDriver_DefaultsWhenUnconfigured(t *testing.T) {
 		t.Fatalf("CreateDriver: %v", err)
 	}
 	cli := drv.(*ClaudeCliDriver)
-	if cli.defaultTimeout != DefaultTimeout {
-		t.Errorf("defaultTimeout = %v, want default %v", cli.defaultTimeout, DefaultTimeout)
+	if cli.defaultTimeout != 15*time.Minute {
+		t.Errorf("defaultTimeout = %v, want 15m", cli.defaultTimeout)
 	}
 	if cli.graceSec != 0 {
 		t.Errorf("graceSec = %d, want 0 (driver falls back to DefaultGracePeriod)", cli.graceSec)

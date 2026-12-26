@@ -54,7 +54,7 @@ func RenderIntentTree(r *Renderer, tree *ipc.IntentTreeWire, mode OutputMode) {
 		if len(node.DependsOn) > 0 {
 			deps = fmt.Sprintf("%v", node.DependsOn)
 		}
-		stateIcon := intentStateIcon(node.State)
+		stateIcon := r.Sym(intentStateIcon(node.State))
 		pidInfo := ""
 		if node.PID > 0 {
 			pidInfo = fmt.Sprintf(" PID:%d", node.PID)
@@ -94,19 +94,19 @@ func RenderIntentNodeEvent(r *Renderer, eventType, nodeID, detail string, pid ui
 
 	switch eventType {
 	case "start":
-		fmt.Fprintf(r.Writer, "[intent] ▶ %s: spawned (PID %d) — %s\n", nodeID, pid, detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ▶ %s: spawned (PID %d) — %s\n"), nodeID, pid, detail)
 	case "done":
-		fmt.Fprintf(r.Writer, "[intent] ✓ %s: completed — %s\n", nodeID, detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ✓ %s: completed — %s\n"), nodeID, detail)
 	case "failed":
-		fmt.Fprintf(r.Writer, "[intent] ✗ %s: failed — %s\n", nodeID, detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ✗ %s: failed — %s\n"), nodeID, detail)
 	case "drift":
-		fmt.Fprintf(r.Writer, "[intent] ⚠ %s: drift detected — %s\n", nodeID, detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ⚠ %s: drift detected — %s\n"), nodeID, detail)
 	case "drift_resolved":
-		fmt.Fprintf(r.Writer, "[intent] ✓ %s: %s\n", nodeID, detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ✓ %s: %s\n"), nodeID, detail)
 	case "error":
-		fmt.Fprintf(r.Writer, "[intent] ✗ error: %s\n", detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ✗ error: %s\n"), detail)
 	case "complete":
-		fmt.Fprintf(r.Writer, "[intent] ✓ %s\n", detail)
+		fmt.Fprintf(r.Writer, r.Sym("[intent] ✓ %s\n"), detail)
 	}
 }
 
@@ -125,7 +125,7 @@ func RenderIntentNodeRetry(r *Renderer, nodeID string, attempt, maxRetries int, 
 	if mode == ModeQuiet {
 		return
 	}
-	fmt.Fprintf(r.Writer, "[intent] ↻ %s: retrying (attempt %d/%d)\n", nodeID, attempt, maxRetries)
+	fmt.Fprintf(r.Writer, r.Sym("[intent] ↻ %s: retrying (attempt %d/%d)\n"), nodeID, attempt, maxRetries)
 }
 
 // RenderIntentNodeTimeout renders a timeout event.
@@ -141,7 +141,7 @@ func RenderIntentNodeTimeout(r *Renderer, nodeID string, mode OutputMode) {
 	if mode == ModeQuiet {
 		return
 	}
-	fmt.Fprintf(r.Writer, "[intent] ⏱ %s: timed out\n", nodeID)
+	fmt.Fprintf(r.Writer, r.Sym("[intent] ⏱ %s: timed out\n"), nodeID)
 }
 
 // RenderDriftList renders the list of active drifts.
@@ -242,7 +242,7 @@ func RenderIntentStatusDetail(r *Renderer, tree *ipc.IntentTreeWire, mode Output
 			return nodes[i].ID < nodes[j].ID
 		})
 		for _, node := range nodes {
-			icon := intentStateIcon(node.State)
+			icon := r.Sym(intentStateIcon(node.State))
 			pidInfo := ""
 			if node.PID > 0 {
 				pidInfo = fmt.Sprintf("  PID: %d", node.PID)
@@ -305,7 +305,7 @@ func RenderIntentList(r *Renderer, trees []*ipc.IntentTreeWire, mode OutputMode)
 		}
 		progress := fmt.Sprintf("%d/%d", completed, total)
 		created := time.UnixMilli(tree.CreatedAtMs).Format("2006-01-02 15:04")
-		icon := intentStateIcon(tree.State)
+		icon := r.Sym(intentStateIcon(tree.State))
 		fmt.Fprintf(r.Writer, "%-12s %-40s %s %-10s %-12s %s\n", tree.ID, truncate(tree.RootIntent, 40), icon, tree.State, progress, created)
 	}
 	for _, tree := range trees {

@@ -7,11 +7,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	rnixctx "github.com/rnixai/rnix/context"
 	"github.com/rnixai/rnix/internal/types"
 	"github.com/rnixai/rnix/kernel"
 )
+
+// eventsDropped is the pseudo-syscall that marks a gap in a live event stream. Its
+// "count" argument is the number of missing events.
+const eventsDropped = "EventsDropped"
 
 func (s *Server) handleAttachDebug(conn net.Conn, rawPayload json.RawMessage) {
 	var req AttachDebugRequest
@@ -20,28 +25,85 @@ func (s *Server) handleAttachDebug(conn net.Conn, rawPayload json.RawMessage) {
 		return
 	}
 
-	pid, pidOK := s.resolvePID(req.PID, req.UUID)
-	if !pidOK {
-		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "NOT_FOUND", Message: "process not found"}})
-		return
+	uuid := req.UUID
+	if pid, ok := s.resolvePID(req.PID, req.UUID); ok {
+		if proc, ok := s.kern.GetProcess(pid); ok {
+			if debugCh, ok := s.kern.GetDebugChan(pid); ok {
+				s.streamLiveEvents(conn, proc, debugCh)
+				return
+			}
+			uuid = proc.UUID
+		} else if hist := s.kern.FindHistoryByPID(pid); hist != nil {
+			uuid = hist.UUID
+		}
 	}
+	s.streamRecordedEvents(conn, uuid)
+}
 
-	debugCh, ok := s.kern.GetDebugChan(pid)
-	if !ok || debugCh == nil {
-		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "NOT_FOUND", Message: "process not found or no debug channel"}})
-		return
-	}
-
+// streamLiveEvents sends the events of a process until it ends or the client
+// leaves. A resumed process is followed to its new instance.
+func (s *Server) streamLiveEvents(conn net.Conn, proc *kernel.Process, debugCh <-chan types.SyscallEvent) {
 	writeResponse(conn, Response{OK: true})
+	ctx, stop := s.connContext(conn)
+	defer stop()
 
 	enc := json.NewEncoder(conn)
-	for event := range debugCh {
-		sew := SyscallEventToWire(event)
-		payload, _ := json.Marshal(sew)
-		se := StreamEvent{Type: StreamSyscallEvent, Payload: payload}
-		if err := enc.Encode(se); err != nil {
+	var dropped int64
+	for {
+		select {
+		case event, ok := <-debugCh:
+			if !ok {
+				_ = enc.Encode(StreamEvent{Type: StreamEOF})
+				return
+			}
+			wire := SyscallEventToWire(event)
+			if n := proc.DebugDropped(); n > dropped {
+				gap := SyscallEventWire{TimestampMs: wire.TimestampMs, PID: wire.PID, Syscall: eventsDropped,
+					Args: map[string]any{"count": n - dropped}}
+				dropped = n
+				if enc.Encode(StreamEvent{Type: StreamSyscallEvent, Payload: marshalJSON(gap)}) != nil {
+					return
+				}
+			}
+			if enc.Encode(StreamEvent{Type: StreamSyscallEvent, Payload: marshalJSON(wire)}) != nil {
+				return
+			}
+		case <-proc.ReplacedCh():
+			next := proc.Replacement()
+			nextCh, ok := s.kern.GetDebugChan(next.PID)
+			if !ok {
+				_ = enc.Encode(StreamEvent{Type: StreamEOF})
+				return
+			}
+			proc, debugCh, dropped = next, nextCh, 0
+		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// streamRecordedEvents sends the events a finished process has left on disk.
+func (s *Server) streamRecordedEvents(conn net.Conn, uuid string) {
+	path := s.resolveEventsPath(uuid)
+	if path == "" {
+		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "NOT_FOUND", Message: "process not found, or it has no recorded events"}})
+		return
+	}
+	writeResponse(conn, Response{OK: true})
+	ctx, stop := s.connContext(conn)
+	defer stop()
+
+	enc := json.NewEncoder(conn)
+	_, err := kernel.ScanEvents(path, func(ev kernel.SyscallEventDisk) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return enc.Encode(StreamEvent{Type: StreamSyscallEvent, Payload: marshalJSON(eventFromDisk(ev))})
+	})
+	if err != nil {
+		_ = enc.Encode(StreamEvent{Type: StreamError, Payload: marshalJSON(ErrorPayload{
+			Code: string(types.ErrInternal), Message: fmt.Sprintf("read events: %v", err)})})
+		return
 	}
 	_ = enc.Encode(StreamEvent{Type: StreamEOF})
 }
@@ -69,10 +131,12 @@ func (s *Server) handleAttachLog(conn net.Conn, rawPayload json.RawMessage) {
 	}
 
 	writeResponse(conn, Response{OK: true})
+	ctx, stop := s.connContext(conn)
+	defer stop()
 	enc := json.NewEncoder(conn)
 
 	// Replay history logs with timestamp tracking for dedup
-	var lastReplayedTs int64
+	var lastReplayed time.Duration
 	if histOK && len(history) > 0 {
 		for _, entry := range history {
 			lew := LogEntryToWire(entry)
@@ -81,20 +145,23 @@ func (s *Server) handleAttachLog(conn net.Conn, rawPayload json.RawMessage) {
 			if err := enc.Encode(se); err != nil {
 				return
 			}
-			lastReplayedTs = lew.TimestampMs
+			lastReplayed = entry.Timestamp
 		}
 	}
 
 	// Stream live logs (if process is still alive)
 	if logOK && logCh != nil {
-		for entry := range logCh {
-			lew := LogEntryToWire(entry)
-			if lew.TimestampMs <= lastReplayedTs {
-				continue // skip entries already replayed from history
+		for open := true; open; {
+			var entry types.LogEntry
+			select {
+			case entry, open = <-logCh:
+			case <-ctx.Done():
+				return
 			}
-			payload, _ := json.Marshal(lew)
-			se := StreamEvent{Type: StreamLogEntry, Payload: payload}
-			if err := enc.Encode(se); err != nil {
+			if !open || entry.Timestamp <= lastReplayed {
+				continue // ended, or already replayed from history
+			}
+			if err := enc.Encode(StreamEvent{Type: StreamLogEntry, Payload: marshalJSON(LogEntryToWire(entry))}); err != nil {
 				return
 			}
 		}

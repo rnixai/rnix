@@ -8,7 +8,7 @@ import (
 // 14.1-BENCH-001: WriteEvent 单次 < 100us
 func BenchmarkRecorderWriteEvent(b *testing.B) {
 	baseDir := b.TempDir()
-	rec, err := NewRecorder(baseDir, 1, "benchmark")
+	rec, err := NewRecorder(baseDir, 1, "", "benchmark")
 	if err != nil {
 		b.Fatalf("NewRecorder failed: %v", err)
 	}

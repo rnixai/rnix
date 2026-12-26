@@ -26,7 +26,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// 🔴 56-6-UNIT-014 (P1, AC6): ProcInfo.Synthetic 经 SaveProcInfo/LoadProcHistory
+// 🔴 56-6-UNIT-014 (P1, AC6): ProcInfo.Synthetic 经 SaveProcInfo/loadProcHistory
 // round-trip 保留。RED: procInfoDisk DTO 未接 Synthetic 字段 → 落盘即丢。
 // ---------------------------------------------------------------------------
 func TestATDD_56_6_UNIT_014_SyntheticFieldRoundTrips(t *testing.T) {
@@ -39,13 +39,13 @@ func TestATDD_56_6_UNIT_014_SyntheticFieldRoundTrips(t *testing.T) {
 	if err := SaveProcInfo(baseDir, info); err != nil {
 		t.Fatalf("SaveProcInfo: %v", err)
 	}
-	hist, err := LoadProcHistory(baseDir, 100)
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("LoadProcHistory: %v", err)
+		t.Fatalf("loadProcHistory: %v", err)
 	}
 	loaded := hist.FindByUUID("synth-rt-1")
 	if loaded == nil {
-		t.Fatal("AC6 FAIL: 合成节点未被 LoadProcHistory 加载")
+		t.Fatal("AC6 FAIL: 合成节点未被 loadProcHistory 加载")
 	}
 	if !loaded.Synthetic {
 		t.Error("AC6 FAIL: Synthetic 未 round-trip（procInfoDisk DTO 未持久化该字段）")
@@ -67,9 +67,9 @@ func TestATDD_56_6_UNIT_015_LegacySnapshotDefaultsSyntheticFalse(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "proc-info.json"), []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hist, err := LoadProcHistory(baseDir, 100)
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("LoadProcHistory: %v", err)
+		t.Fatalf("loadProcHistory: %v", err)
 	}
 	loaded := hist.FindByUUID("legacy-1")
 	if loaded == nil {
@@ -82,7 +82,7 @@ func TestATDD_56_6_UNIT_015_LegacySnapshotDefaultsSyntheticFalse(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // 🟢 56-6-UNIT-021 (P1, AC7 detail 降级前提 · GREEN-guard 不 skip): 合成节点有
-// steps.jsonl + proc-info.json 但无 process-meta.json → 仍能经 LoadProcHistory
+// steps.jsonl + proc-info.json 但无 process-meta.json → 仍能经 loadProcHistory
 // 加载并查询（detail-from-history 从 proc-info.json 构建、不读 process-meta.json）。
 // 护栏防"detail/history 强依赖 process-meta.json"回归。完整 TUI Detail 视图降级
 // 入手工验证（bubbletea 视图层不宜单测）。
@@ -101,9 +101,9 @@ func TestATDD_56_6_UNIT_021_SyntheticNodeLoadsWithoutProcessMeta(t *testing.T) {
 	if err := os.WriteFile(stepsPath, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hist, err := LoadProcHistory(baseDir, 100)
+	hist, err := loadProcHistory(baseDir, 100)
 	if err != nil {
-		t.Fatalf("AC7 FAIL: 缺 process-meta.json 致 LoadProcHistory 报错: %v", err)
+		t.Fatalf("AC7 FAIL: 缺 process-meta.json 致 loadProcHistory 报错: %v", err)
 	}
 	if hist.FindByUUID("synth-nometa") == nil {
 		t.Error("AC7 FAIL: 缺 process-meta.json 的合成节点应能从 proc-info.json 加载（Detail 降级前提）")

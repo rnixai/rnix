@@ -119,7 +119,7 @@ func (m dashboardModel) handleDebugMsg(msg tea.Msg) (dashboardModel, tea.Cmd, bo
 		// loadHistoricalStraceCmd captures PID/UUID at dispatch time. If the user
 		// (or periodic tick) switched to a different process before the response
 		// arrived, discard it to prevent overwriting the current process's events.
-		if msg.pid != m.selectedPID || (msg.uuid != "" && msg.uuid != m.selectedUUID) {
+		if m.isStaleResult(msg.pid, msg.uuid) {
 			return m, nil, true
 		}
 		// Historical events from disk are the authoritative complete set.
@@ -164,11 +164,13 @@ func (m *dashboardModel) debugTickCmds() []tea.Cmd {
 	// When the live stream ends, auto-reload complete events from disk.
 	// This ensures all events are shown even if some were missed during streaming
 	// (e.g., events emitted before dashboard attached, or dropped due to buffer full).
-	if streamClosed && !m.debugState.AutoReloaded && m.selectedPID != 0 {
+	if streamClosed && !m.debugState.AutoReloaded && m.hasProcessSelected() {
 		m.debugState.AutoReloaded = true
 		cmds = append(cmds, m.loadHistoricalStraceCmd())
 	}
-	if m.debugState.Mode && m.debugState.AttachedPID != m.selectedPID {
+	if m.debugState.Mode && m.isDebugAttached() {
+		m.debugState.AttachedPID = m.selectedPID // 0 once the process is reaped
+	} else if m.debugState.Mode {
 		m2, debugCmd := m.handleDebugPIDChange()
 		*m = m2
 		if debugCmd != nil {
@@ -176,6 +178,17 @@ func (m *dashboardModel) debugTickCmds() []tea.Cmd {
 		}
 	}
 	return cmds
+}
+
+// isDebugAttached reports whether the debug view shows the selected process.
+func (m dashboardModel) isDebugAttached() bool {
+	if m.debugState.AttachedUUID != "" && m.selectedUUID != "" {
+		return m.debugState.AttachedUUID == m.selectedUUID
+	}
+	if m.debugState.AttachedPID == 0 && m.debugState.AttachedUUID == "" {
+		return !m.hasProcessSelected()
+	}
+	return m.debugState.AttachedPID == m.selectedPID
 }
 
 // --- Mode lifecycle ---
@@ -194,12 +207,14 @@ func (m dashboardModel) enterDebugMode() (dashboardModel, tea.Cmd) {
 	m.debugState.AutoScroll = true
 	m.debugState.CtxProfile = nil
 	m.debugState.AttachedPID = m.selectedPID
+	m.debugState.AttachedUUID = m.selectedUUID
 	m.debugState.AutoReloaded = false
 	m.debugState.HistWatermark = 0
 	m.debugState.AutoScroll = true
 
 	if m.isSelectedProcessDead() {
-		return m, m.loadHistoricalStraceCmd()
+		// The periodic refresh covers live processes only.
+		return m, tea.Batch(m.loadHistoricalStraceCmd(), m.fetchDebugCtxProfileCmd())
 	}
 	// For running processes, load historical events from disk immediately
 	// (for events emitted before dashboard attached) AND start live stream
@@ -217,6 +232,7 @@ func (m dashboardModel) exitDebugMode() dashboardModel {
 	m.debugState.CtxProfile = nil
 	m.debugState.DeviceLatency = nil
 	m.debugState.AttachedPID = 0
+	m.debugState.AttachedUUID = ""
 	m.debugState.ScrollTop = 0
 	m.debugState.Cursor = 0
 	return m
@@ -422,12 +438,13 @@ func (m dashboardModel) handleDebugPIDChange() (dashboardModel, tea.Cmd) {
 	m.stopStraceStream()
 	// Story 38-5 PR11 Step 4(b) Phase 2: 9 字段状态重置一行委托·迁至 internal/dashboard/debug
 	m.debugState = dashboarddebug.HandlePIDChange(m.debugState, m.selectedPID)
+	m.debugState.AttachedUUID = m.selectedUUID
 
 	if !m.hasProcessSelected() {
 		return m, nil
 	}
 	if m.isSelectedProcessDead() {
-		return m, m.loadHistoricalStraceCmd()
+		return m, tea.Batch(m.loadHistoricalStraceCmd(), m.fetchDebugCtxProfileCmd())
 	}
 	return m, tea.Batch(m.loadHistoricalStraceCmd(), m.startStraceStreamCmd())
 }
@@ -473,17 +490,14 @@ func (m dashboardModel) renderDebugTimelineContent(width, height int) string {
 
 	filtered := m.filteredDebugEvents()
 
-	// Header — 固定身份段 `Events [DEBUG PID N]` 不可被截，intent 作为可裁剪尾巴。
+	// Header — 固定身份段 `Events [DEBUG PID N]`（历史进程为短 UUID） 不可被截，intent 作为可裁剪尾巴。
 	// truncW 不够容纳尾巴时优雅省略，避免长 intent 把 `]` 推出可视区。
 	debugLabel := lipgloss.NewStyle().Foreground(lipgloss.Color(ui.ColorWarning)).Bold(true).Render("DEBUG")
 	var agentName string
-	for _, p := range m.processes {
-		if p.PID == m.selectedPID {
-			agentName = p.Intent
-			break
-		}
+	if p := findSelectedProcess(&m); p != nil {
+		agentName = ui.SingleLine(p.Intent)
 	}
-	prefix := fmt.Sprintf("Events [%s PID %d]", debugLabel, m.selectedPID)
+	prefix := fmt.Sprintf("Events [%s %s]", debugLabel, procLabel(m.selectedPID, m.selectedUUID))
 	header := prefix
 	if agentName != "" {
 		remain := truncW - lipgloss.Width(prefix) - 1

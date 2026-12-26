@@ -11,6 +11,7 @@ import (
 	"strings"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/rnixai/rnix/agents"
@@ -160,11 +161,34 @@ func watchDisconnect(conn net.Conn, onClose func()) (stop func()) {
 	}
 }
 
+// connContext returns a context that ends when the client closes conn or the
+// daemon stops, for work nobody else waits for. The caller must call stop before
+// it reads from conn again, and before it returns.
+func (s *Server) connContext(conn net.Conn) (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stopWatch := watchDisconnect(conn, cancel)
+	go func() {
+		select {
+		case <-s.done:
+			cancel()
+			// A client that stopped reading must not hold up the shutdown.
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		stopWatch()
+	}
+}
+
 // ipcKernelSpawner adapts the real kernel to the shell.KernelSpawner interface.
 type ipcKernelSpawner struct {
 	kernel         *kernel.KernelImpl
 	agentLoader    AgentLoaderFunc
 	projectConfig  *config.ProjectConfig // per-spawn project config snapshot (nil = global only)
+	mu             sync.Mutex            // guards the next three: a parallel block spawns concurrently
+	started        int                   // spawns begun, used as pipeline index
 	pids           []types.PID
 	agentTemplates []string  // resolved agent template per stage (for cooperation recording)
 	pipelineTotal  int       // total stages in pipeline (set before Execute)
@@ -191,6 +215,11 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 		}
 	}
 
+	s.mu.Lock()
+	index := s.started
+	s.started++
+	s.mu.Unlock()
+
 	pid, err := s.kernel.Spawn(intent, agentInfo, kernel.SpawnOpts{
 		Model:            model,
 		Provider:         req.Provider,
@@ -199,15 +228,17 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 		ReasoningEffort:  req.ReasoningEffort,
 		Tools:            req.Tools,
 		ProjectConfig:    s.projectConfig,
-		PipelineIndex:    len(s.pids),
+		PipelineIndex:    index,
 		PipelineTotal:    s.pipelineTotal,
 		ParentPID:        s.parentPID,
 	})
 	if err != nil {
 		return "", 1, 0, err
 	}
+	s.mu.Lock()
 	s.pids = append(s.pids, pid)
 	s.agentTemplates = append(s.agentTemplates, resolvedAgent)
+	s.mu.Unlock()
 
 	proc, ok := s.kernel.GetProcess(pid)
 	if !ok {
@@ -235,7 +266,15 @@ func (s *ipcKernelSpawner) SpawnAndWait(ctx context.Context, req shell.SpawnRequ
 		}
 		_ = s.kernel.KillWithOrigin(pid, types.SIGTERM,
 			kernel.KillAttribution{Origin: types.KillOriginParentCascade, Requester: "pipeline-teardown"})
-		s.kernel.Reap(pid)
+		// Only an ended process can be reaped, and a CLI agent takes a while to
+		// end. The client does not have to wait for it.
+		go func() {
+			select {
+			case <-proc.TerminatedCh():
+				s.kernel.Reap(pid)
+			case <-time.After(teardownReapWait):
+			}
+		}()
 		return "", 1, 0, err
 	}
 	info, infoErr := s.kernel.GetProcInfo(pid)
@@ -258,6 +297,10 @@ func (s *ipcKernelSpawner) Wait(ctx context.Context, pid int) (int, error) {
 	s.kernel.Reap(proc.PID)
 	return exit.Code, nil
 }
+
+// teardownReapWait is how long a killed pipeline agent gets to end. Longer than
+// the grace period of the CLI drivers (20s).
+const teardownReapWait = 25 * time.Second
 
 // Compile-time check that ipcKernelSpawner implements shell.KernelSpawner.
 var _ shell.KernelSpawner = (*ipcKernelSpawner)(nil)
@@ -283,7 +326,7 @@ func (s *Server) handleExecScript(conn net.Conn, rawPayload json.RawMessage) {
 	}
 
 	// Build project config and project-aware loaders (Story 25.3)
-	projectCfg, agentLoaderFn, err := s.resolveProjectContext(req.ProjectDir, "")
+	projectCfg, agentLoaderFn, err := s.resolveProjectContext(req.ProjectDir, req.RnixEnv)
 	if err != nil {
 		writeResponse(conn, Response{OK: false, Error: &ErrorPayload{Code: "CONFIG_ERROR", Message: err.Error()}})
 		return
@@ -352,6 +395,9 @@ func (s *Server) handleExecScript(conn net.Conn, rawPayload json.RawMessage) {
 	go func() {
 		buf := make([]byte, 1)
 		conn.Read(buf) //nolint:errcheck // intentional: only care about close, not the value
+		if scriptCtx.Err() != nil {
+			return // finished or killed: agents it left behind must end, not pause
+		}
 		if _, err := s.kern.SignalTree(scriptPID, types.SIGPAUSE); err != nil {
 			log.Printf("[exec_script] SignalTree(SIGPAUSE) on CLI disconnect: pid=%d err=%v", scriptPID, err)
 		}

@@ -91,6 +91,7 @@ func runRunCmd(cmd *cobra.Command, args []string) error {
 		Env:        env,
 		ScriptDir:  scriptDir,
 		ProjectDir: projectDir,
+		RnixEnv:    os.Getenv("RNIX_ENV"),
 	}
 
 	sigCh := make(chan os.Signal, 2)

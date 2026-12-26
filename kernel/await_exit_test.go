@@ -176,7 +176,7 @@ func TestKillSuspended_ReleasesEverything(t *testing.T) {
 		t.Errorf("a dead process has suspend reason %q", p.SuspendReason)
 	}
 	info, ok := func() (vfs.ProcInfo, bool) {
-		h, err := LoadProcHistory(e.base, 10)
+		h, err := loadProcHistory(e.base, 10)
 		if err != nil {
 			return vfs.ProcInfo{}, false
 		}
@@ -315,7 +315,7 @@ func TestScriptRunner_ResumeAndRestart(t *testing.T) {
 	if q, ok := k.GetProcessByUUID(p.UUID); ok {
 		t.Errorf("a script that cannot continue came back as %s", q.GetState())
 	}
-	h, err := LoadProcHistory(e.base, 10)
+	h, err := loadProcHistory(e.base, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
