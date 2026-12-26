@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-26
+
+Theme: **Say What You Do** — limits and options that were silently ignored now take effect, failures are reported as failures, and the documentation matches the program.
+
+### Before You Upgrade
+
+- **Compose files are checked strictly.** An unknown or misspelled field is an error now. Remove it, or give your own fields the prefix `x-`.
+- **`timeout_ms` in compose files covers the whole run of a node**, including pauses. Raise values that were meant for a single request.
+- **`--max-steps` now stops claude and qwen too.** Raise it if your runs need more turns.
+- **Scripts that call rnix**: `kill`, `suspend`, `resume`, `strace`, `log`, `record` and `top` exit with 1 on failure, and `rnix skill list --json` reports the source `local` instead of `builtin`.
+- Coming from 0.18.0 or earlier, read the notes of the versions in between too. Records of finished processes are compressed since 0.19.0, and older versions cannot read them. From 0.15.0 or earlier: old `raw.jsonl` files are deleted when the new daemon starts, unless you turn that off.
+- Restart the daemon after upgrading (`rnix daemon stop`).
+
 ### Added
 
 - `rnix ps -a` shows past processes without a running daemon, `rnix strace` works
